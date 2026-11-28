@@ -94,6 +94,32 @@ describe("agy-fast --cli direct runner", () => {
     assert.match(sliceRes.stdout, /return a \+ b/);
     assert.match(sliceRes.stdout, /\[function\] greet/);
 
+    // 3b. Slice with symbol positional (`path::sym1,sym2`) and `--symbol path#sym`
+    const symCliRes = await runCliSubprocess(
+      ["slice", "src/math.ts::add,multiply", "--symbol", "src/greet.ts#greet"],
+      { cwd: tmpDir },
+    );
+    assert.equal(symCliRes.code, 0, symCliRes.stderr);
+    assert.match(symCliRes.stdout, /--- \[function\] add L1-L3/);
+    assert.match(symCliRes.stdout, /--- \[function\] multiply L5-L7/);
+    assert.match(symCliRes.stdout, /--- \[function\] greet L1-L3/);
+
+    // 3c. Slice with `#`-containing directory + spaced multi-range `lineRanges` and `::` symbol
+    await fs.mkdir(path.join(tmpDir, "src", "c#"), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, "src", "c#", "app.ts"),
+      ["export function ping() {", "  return 1;", "}", "// tail"].join("\n") + "\n",
+      "utf8",
+    );
+    const hashLineRangeRes = await runCliSubprocess(
+      ["slice", "src/c#/app.ts:1-1, 4-4", "src/c#/app.ts::ping"],
+      { cwd: tmpDir },
+    );
+    assert.equal(hashLineRangeRes.code, 0, hashLineRangeRes.stderr);
+    assert.match(hashLineRangeRes.stdout, /## Slice: src\/c#\/app\.ts/);
+    assert.match(hashLineRangeRes.stdout, /\/\/ tail/);
+    assert.match(hashLineRangeRes.stdout, /--- \[function\] ping L1-L3/);
+
     // 4. Search via shorthand flags (multiple queries in one call)
     const searchFlagsRes = await runCliSubprocess(
       ["search", "--text", "multiply", "--glob", "src/*.ts"],

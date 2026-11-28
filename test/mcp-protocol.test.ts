@@ -1714,21 +1714,28 @@ describe("MCP Stdio Server end-to-end", () => {
         { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "text", pattern: "absTargetFn", path: proj }] } } },
         { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "apply_edits", arguments: { verify: "   ", edits: [{ path: editFile, hunks: [{ target: "return 1;", replacement: "return 2;" }] }] } } },
         { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "run_checks", arguments: { commands: [{ command: `${JSON.stringify(process.execPath)} -e "console.log('ABS_OK')"`, cwd: proj }] } } },
-        // Mixed relative + absolute, or apply_edits with string verify without cwd, MUST still fail fast
+        // Explicit absolute read_slices.symbols (shorthand & object form) also succeed without cwd/roots
+        { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "read_slices", arguments: { symbols: [`${appFile}::absTargetFn`] } } },
+        { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "read_slices", arguments: { symbols: [{ path: appFile, names: ["absTargetFn"] }] } } },
+        // Mixed relative + absolute (including outlines + relative symbols), or apply_edits with string verify without cwd, MUST still fail fast
         { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "quick_outline", arguments: { paths: [appFile, "rel.ts"] } } },
         { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "apply_edits", arguments: { edits: [{ path: editFile, hunks: [{ target: "return 2;", replacement: "return 3;" }] }], verify: "echo hi" } } },
+        { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "read_slices", arguments: { outlines: [appFile], symbols: ["other.ts::beta"] } } },
+        { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "read_slices", arguments: { outlines: [appFile], symbols: [{ path: "other.ts", names: ["beta"] }] } } },
       ]);
       assert.equal(res.code, 0, res.stderr);
       const lines = res.stdout.trim().split("\n").map((l) => JSON.parse(l) as { id?: number; result?: { isError?: boolean; content?: Array<{ text?: string }> } });
-      for (const id of [2, 3, 4, 5, 6]) {
+      for (const id of [2, 3, 4, 5, 6, 9, 10]) {
         const r = lines.find((l) => l.id === id);
         assert.equal(r?.result?.isError, false, `Expected call id=${id} to succeed: ${r?.result?.content?.[0]?.text}`);
       }
       assert.match(lines.find((l) => l.id === 2)?.result?.content?.[0]?.text ?? "", /absTargetFn/);
       assert.match(lines.find((l) => l.id === 3)?.result?.content?.[0]?.text ?? "", /return 1;/);
       assert.match(lines.find((l) => l.id === 4)?.result?.content?.[0]?.text ?? "", /absTargetFn/);
+      assert.match(lines.find((l) => l.id === 9)?.result?.content?.[0]?.text ?? "", /--- \[function\] absTargetFn/);
+      assert.match(lines.find((l) => l.id === 10)?.result?.content?.[0]?.text ?? "", /--- \[function\] absTargetFn/);
       assert.match(await fs.readFile(editFile, "utf8"), /return 2;/);
-      for (const id of [7, 8]) {
+      for (const id of [7, 8, 11, 12]) {
         const r = lines.find((l) => l.id === id);
         assert.equal(r?.result?.isError, true, `Expected call id=${id} to fail fast`);
         assert.match(r?.result?.content?.[0]?.text ?? "", /'cwd' is required/i);

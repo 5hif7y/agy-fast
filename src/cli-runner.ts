@@ -60,7 +60,7 @@ export function formatCliUsage(): string {
     "",
     "Commands (aliases):",
     "  outline | quick_outline <file...> [--cwd <dir>] [--max-chars <N>]",
-    "  slice   | read_slices   <path:start-end,...> [--outline <file>] [--cwd <dir>]",
+    "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--cwd <dir>]",
     "  search  | batch_search  [--text <p>] [--regex <p>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
     "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
     "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>]",
@@ -285,6 +285,7 @@ const VALUE_LONG_FLAGS = new Set([
   "--context",
   "--max-results",
   "--outline",
+  "--symbol",
   "--concurrency",
   "--timeout",
   "--verify",
@@ -296,7 +297,7 @@ const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   batch_search:
     "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --max-chars --json --file --from-file --stdin",
   quick_outline: "--cwd --max-chars --json --file --from-file --stdin",
-  read_slices: "--cwd --outline -o --max-chars --json --file --from-file --stdin",
+  read_slices: "--cwd --outline -o --symbol -s --max-chars --json --file --from-file --stdin",
   apply_edits:
     "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
   run_checks:
@@ -318,6 +319,7 @@ interface ParsedCliOptions {
   trailingSearchMods: SearchQueryModifiers;
   // slice flags
   outlineFiles: string[];
+  symbolSpecs: string[];
   // check flags
   outputMode?: "compact" | "full";
   concurrency?: number;
@@ -340,6 +342,7 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
     implicitTypeQueryIndices: new Set<number>(),
     trailingSearchMods: {},
     outlineFiles: [],
+    symbolSpecs: [],
   };
   let pendingMods: SearchQueryModifiers = {};
   let pendingType: SearchQuery["type"] | undefined;
@@ -515,6 +518,10 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         opts.outlineFiles.push(consumeValue());
         continue;
       }
+      if (arg === "--symbol" || arg === "-s") {
+        opts.symbolSpecs.push(consumeValue());
+        continue;
+      }
     } else if (tool === "run_checks") {
       if (arg === "--compact") {
         opts.outputMode = "compact";
@@ -627,7 +634,8 @@ export async function runAgyFastCli(
     opts.searchQueries.length > 0 ||
     opts.outlineFiles.length > 0 ||
     opts.trailingSearchType !== undefined ||
-    Object.keys(opts.trailingSearchMods).length > 0;
+    Object.keys(opts.trailingSearchMods).length > 0 ||
+    opts.symbolSpecs.length > 0;
 
   let jsonInput: Record<string, unknown> | null = null;
   try {
@@ -804,16 +812,35 @@ export async function runAgyFastCli(
         ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
       };
     } else {
-      if (opts.positionals.length === 0 && opts.outlineFiles.length === 0) {
+      const autoSymbols: string[] = [...opts.symbolSpecs];
+      const lineRanges: string[] = [];
+      for (const pos of opts.positionals) {
+        const trimmedPos = pos.trim();
+        if (
+          trimmedPos.includes("::") ||
+          (trimmedPos.includes("#") &&
+            !/:\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*$/.test(trimmedPos))
+        ) {
+          autoSymbols.push(pos);
+        } else {
+          lineRanges.push(pos);
+        }
+      }
+      if (
+        lineRanges.length === 0 &&
+        opts.outlineFiles.length === 0 &&
+        autoSymbols.length === 0
+      ) {
         stderr.write(
-          "Error: 'slice' requires lineRanges specs (e.g. src/a.ts:1-60), --outline <file>, or JSON input.\n",
+          "Error: 'slice' requires lineRanges specs (e.g. src/a.ts:1-60), symbol specs (e.g. src/a.ts::fn), --outline <file>, --symbol <path::sym>, or JSON input.\n",
         );
         return 1;
       }
       payload = {
         cwd: effectiveCwd,
         ...(opts.outlineFiles.length > 0 ? { outlines: opts.outlineFiles } : {}),
-        ...(opts.positionals.length > 0 ? { lineRanges: opts.positionals } : {}),
+        ...(autoSymbols.length > 0 ? { symbols: autoSymbols } : {}),
+        ...(lineRanges.length > 0 ? { lineRanges } : {}),
         ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
       };
     }
