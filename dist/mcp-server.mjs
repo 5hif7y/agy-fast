@@ -5147,6 +5147,18 @@ function isAscii(text) {
   }
   return true;
 }
+function isWordBoundaryAt(rawTarget, idx) {
+  const next = idx + 1 < rawTarget.length ? rawTarget.charCodeAt(idx + 1) : 0;
+  const nextIsWord = next >= 97 && next <= 122 || next >= 65 && next <= 90 || next >= 48 && next <= 57;
+  if (!nextIsWord) return false;
+  if (idx <= 0) return true;
+  const prev = rawTarget.charCodeAt(idx - 1);
+  if (prev === 47 || prev === 45 || prev === 95 || prev === 46 || prev === 32) {
+    return true;
+  }
+  const cur = rawTarget.charCodeAt(idx);
+  return prev >= 97 && prev <= 122 && cur >= 65 && cur <= 90;
+}
 function subsequenceCost(needle, haystack) {
   if (!needle) return 2147483647;
   if (isAscii(needle) && isAscii(haystack)) {
@@ -5156,18 +5168,45 @@ function subsequenceCost(needle, haystack) {
     if (contiguousAt2 >= 0) {
       return contiguousAt2 === 0 ? -100 : -60 + Math.min(25, contiguousAt2);
     }
-    let cursor2 = 0;
-    let first2 = -1;
-    let last2 = -1;
+    const qLen = query2.length;
     const hLen = lowered2.length;
-    for (let i = 0; i < query2.length; i++) {
-      const targetCode = query2.charCodeAt(i);
-      while (cursor2 < hLen && lowered2.charCodeAt(cursor2) !== targetCode) cursor2++;
-      if (cursor2 === hLen) return void 0;
-      if (first2 < 0) first2 = cursor2;
-      last2 = cursor2++;
+    let bestCost;
+    let searchFrom = 0;
+    let attempts = 0;
+    while (searchFrom <= hLen - qLen && attempts < 64) {
+      const startPos = lowered2.indexOf(query2[0], searchFrom);
+      if (startPos < 0 || startPos > hLen - qLen) break;
+      attempts++;
+      searchFrom = startPos + 1;
+      let cursor2 = startPos + 1;
+      let prevMatch = startPos;
+      let consecutiveHits = 0;
+      let boundaryHits = isWordBoundaryAt(haystack, startPos) ? 1 : 0;
+      let failed = false;
+      for (let i = 1; i < qLen; i++) {
+        const targetCode = query2.charCodeAt(i);
+        while (cursor2 < hLen && lowered2.charCodeAt(cursor2) !== targetCode) cursor2++;
+        if (cursor2 === hLen) {
+          failed = true;
+          break;
+        }
+        if (cursor2 === prevMatch + 1) {
+          consecutiveHits++;
+        } else if (isWordBoundaryAt(haystack, cursor2)) {
+          boundaryHits++;
+        }
+        prevMatch = cursor2;
+        cursor2++;
+      }
+      if (failed) break;
+      const gapPenalty = Math.max(0, prevMatch - startPos + 1 - qLen) * 2;
+      const bonus = (startPos === 0 ? 8 : 0) + Math.min(24, consecutiveHits * 6 + boundaryHits * 5);
+      const cost = Math.max(-30, gapPenalty - bonus);
+      if (bestCost === void 0 || cost < bestCost) {
+        bestCost = cost;
+      }
     }
-    return Math.max(0, last2 - first2 + 1 - query2.length) - (first2 === 0 ? 20 : 0);
+    return bestCost;
   }
   const lowered = [...haystack.toLowerCase()];
   const query = [...needle.toLowerCase()];
@@ -5176,13 +5215,18 @@ function subsequenceCost(needle, haystack) {
     return contiguousAt === 0 ? -100 : -60 + Math.min(25, contiguousAt);
   }
   let cursor = 0;
-  let first = -1;
   let last = -1;
   for (const ch of query) {
     while (cursor < lowered.length && lowered[cursor] !== ch) cursor++;
     if (cursor === lowered.length) return void 0;
-    if (first < 0) first = cursor;
     last = cursor++;
+  }
+  let backCursor = last;
+  let first = last;
+  for (let i = query.length - 1; i >= 0; i--) {
+    const ch = query[i];
+    while (backCursor >= 0 && lowered[backCursor] !== ch) backCursor--;
+    first = backCursor--;
   }
   return Math.max(0, last - first + 1 - query.length) - (first === 0 ? 20 : 0);
 }
@@ -5190,26 +5234,36 @@ function scoreSubsequence(query, target) {
   const cost = subsequenceCost(query, target);
   return cost === void 0 ? -1 : Math.max(1, 1e3 - cost);
 }
-function fuzzyScorePath(query, candidatePosix) {
+function prepareFuzzyTokens(query) {
   const trimmed = query.trim().replace(/\\/g, "/");
-  if (!trimmed) return -1;
-  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (!trimmed) return [];
+  return trimmed.split(/\s+/).filter(Boolean).map((raw) => ({
+    raw,
+    lower: raw.toLowerCase(),
+    hasSlash: raw.includes("/")
+  }));
+}
+function scorePreparedTokens(tokens, candidatePosix) {
+  if (tokens.length === 0) return -1;
   const slashIdx = candidatePosix.lastIndexOf("/");
   const basename = slashIdx === -1 ? candidatePosix : candidatePosix.slice(slashIdx + 1);
+  const lowerBase = basename.toLowerCase();
   let totalScore = 0;
-  for (const token of tokens) {
-    const fullScore = scoreSubsequence(token, candidatePosix);
+  for (const tok of tokens) {
+    const fullScore = scoreSubsequence(tok.raw, candidatePosix);
     if (fullScore < 0) return -1;
-    const baseScore = !token.includes("/") ? scoreSubsequence(token, basename) : -1;
+    const baseScore = !tok.hasSlash ? scoreSubsequence(tok.raw, basename) : -1;
     totalScore += baseScore >= 0 ? Math.max(fullScore, baseScore + 45) : fullScore;
-    if (basename.toLowerCase() === token.toLowerCase()) totalScore += 60;
+    if (lowerBase === tok.lower) totalScore += 60;
   }
   return totalScore;
 }
 function rankFuzzyPaths(query, candidates, maxResults) {
+  const tokens = prepareFuzzyTokens(query);
+  if (tokens.length === 0) return { matches: [], totalMatched: 0 };
   const scored = [];
   for (const candidate of candidates) {
-    const score = fuzzyScorePath(query, candidate);
+    const score = scorePreparedTokens(tokens, candidate);
     if (score >= 0) scored.push({ path: candidate, score });
   }
   scored.sort((a, b) => b.score - a.score || a.path.length - b.path.length || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
@@ -5620,7 +5674,215 @@ function fileTypeMatcher(fileType) {
   const matchers = (resolveFileTypeGlobs(fileType) ?? []).map(globToRegExp);
   return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path5.basename(file)));
 }
-async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
+var ALWAYS_SAFE_RG_IDENTITY_ESCAPE_CHARS = /* @__PURE__ */ new Set([
+  "/",
+  "!",
+  '"',
+  "'",
+  ";",
+  ",",
+  "@",
+  "%",
+  "=",
+  "`",
+  "_"
+]);
+var OUTSIDE_CLASS_SAFE_RG_IDENTITY_ESCAPE_CHARS = /* @__PURE__ */ new Set([
+  ":",
+  "~",
+  "&"
+]);
+var ALL_SAFE_RG_IDENTITY_ESCAPE_CHARS = /* @__PURE__ */ new Set([
+  ...ALWAYS_SAFE_RG_IDENTITY_ESCAPE_CHARS,
+  ...OUTSIDE_CLASS_SAFE_RG_IDENTITY_ESCAPE_CHARS,
+  "#"
+]);
+var VALID_RG_LETTER_ESCAPES = /* @__PURE__ */ new Set([
+  "a",
+  "b",
+  "d",
+  "f",
+  "n",
+  "r",
+  "s",
+  "t",
+  "v",
+  "w",
+  "z",
+  "A",
+  "B",
+  "D",
+  "P",
+  "S",
+  "U",
+  "W",
+  "p",
+  "u",
+  "x"
+]);
+var RG_META_ESCAPE_CHARS = /* @__PURE__ */ new Set([
+  "\\",
+  ".",
+  "+",
+  "*",
+  "?",
+  "(",
+  ")",
+  "|",
+  "[",
+  "]",
+  "{",
+  "}",
+  "^",
+  "$",
+  "-",
+  "<",
+  ">"
+]);
+var RG_INLINE_FLAG_RE = /\(\?([imsUuRx]*)(?:-([imsUuRx]*))?([):])/y;
+function analyzeRgIdentityEscapes(pattern) {
+  if (!pattern.includes("\\")) {
+    return {
+      sanitized: pattern,
+      hasPreservedSafeIdentityEscape: false,
+      hasUnknownEscape: false
+    };
+  }
+  let out = "";
+  let xMode = false;
+  const xModeStack = [];
+  const classStack = [];
+  let hasPreservedSafeIdentityEscape = false;
+  let hasUnknownEscape = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (xMode && ch === "#") {
+      const nl = pattern.indexOf("\n", i);
+      if (nl === -1) {
+        out += pattern.slice(i);
+        break;
+      }
+      out += pattern.slice(i, nl + 1);
+      i = nl;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < pattern.length) {
+      const next = pattern[i + 1];
+      const inClass = classStack.length > 0;
+      if (inClass) {
+        const top = classStack[classStack.length - 1];
+        top.allowLeadingClose = false;
+        top.allowNegation = false;
+      }
+      const canStrip = ALWAYS_SAFE_RG_IDENTITY_ESCAPE_CHARS.has(next) || !inClass && OUTSIDE_CLASS_SAFE_RG_IDENTITY_ESCAPE_CHARS.has(next) && !(next === ":" && out.endsWith("(?")) || !inClass && !xMode && next === "#";
+      if (canStrip) {
+        out += next;
+        i += 1;
+        continue;
+      }
+      if (ALL_SAFE_RG_IDENTITY_ESCAPE_CHARS.has(next)) {
+        hasPreservedSafeIdentityEscape = true;
+      } else if (!RG_META_ESCAPE_CHARS.has(next) && !VALID_RG_LETTER_ESCAPES.has(next) && !(xMode && /\s/.test(next))) {
+        hasUnknownEscape = true;
+      }
+      out += ch + next;
+      i += 1;
+      continue;
+    }
+    if (classStack.length > 0) {
+      const top = classStack[classStack.length - 1];
+      if (xMode && /\s/.test(ch)) {
+        out += ch;
+        continue;
+      }
+      if (ch === "^" && top.allowNegation) {
+        top.allowNegation = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "]" && top.allowLeadingClose) {
+        top.allowLeadingClose = false;
+        top.allowNegation = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "[") {
+        top.allowLeadingClose = false;
+        top.allowNegation = false;
+        classStack.push({ allowLeadingClose: true, allowNegation: true });
+        out += ch;
+        continue;
+      }
+      if (ch === "]") {
+        classStack.pop();
+        out += ch;
+        continue;
+      }
+      top.allowLeadingClose = false;
+      top.allowNegation = false;
+      out += ch;
+      continue;
+    }
+    if (ch === "[") {
+      classStack.push({ allowLeadingClose: true, allowNegation: true });
+      out += ch;
+      continue;
+    }
+    if (ch === "(") {
+      RG_INLINE_FLAG_RE.lastIndex = i;
+      const flagMatch = RG_INLINE_FLAG_RE.exec(pattern);
+      if (flagMatch) {
+        const onFlags = flagMatch[1] ?? "";
+        const offFlags = flagMatch[2] ?? "";
+        const closer = flagMatch[3];
+        if (closer === ":") {
+          xModeStack.push(xMode);
+          if (onFlags.includes("x")) xMode = true;
+          if (offFlags.includes("x")) xMode = false;
+          out += flagMatch[0];
+          i += flagMatch[0].length - 1;
+          continue;
+        }
+        if (onFlags.length > 0 || offFlags.length > 0) {
+          if (onFlags.includes("x")) xMode = true;
+          if (offFlags.includes("x")) xMode = false;
+          out += flagMatch[0];
+          i += flagMatch[0].length - 1;
+          continue;
+        }
+      }
+      xModeStack.push(xMode);
+      out += ch;
+      continue;
+    }
+    if (ch === ")") {
+      if (xModeStack.length > 0) {
+        xMode = xModeStack.pop();
+      }
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  return {
+    sanitized: out,
+    hasPreservedSafeIdentityEscape,
+    hasUnknownEscape
+  };
+}
+function patternTargetsHiddenPath(raw) {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("!")) return false;
+  const norm = trimmed.replace(/\\/g, "/");
+  return /(?:^|[/{,(\s])\.(?!\.?(?:\/|$|,|\}|\)|\s))/.test(norm);
+}
+function shouldIncludeHidden(searchRoot, baseCwd, ...patterns) {
+  const relSearchRoot = toPosixPath(path5.relative(baseCwd, searchRoot));
+  if (patternTargetsHiddenPath(relSearchRoot)) return true;
+  return patterns.some((p) => patternTargetsHiddenPath(p));
+}
+async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternOverride) {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
   const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
   const summary = query.outputMode === "count" || query.outputMode === "files_with_matches";
@@ -5658,6 +5920,9 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
   }
   const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
   const args = ["--no-config", "--no-messages", "--max-filesize", "2M", "--crlf"];
+  if (shouldIncludeHidden(searchRoot, baseCwd, query.glob)) {
+    args.push("--hidden");
+  }
   if (query.multiline) args.push("--multiline", "--multiline-dotall");
   if (typeGlobs) {
     for (const glob of typeGlobs) args.push("--type-add", `agyfilter:${glob}`);
@@ -5678,22 +5943,13 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
   const rgSearchTarget = isInsideBaseCwd ? !relNative ? "." : relNative === "-" ? `.${path5.sep}-` : relNative : searchRoot;
   const rootSegments = isInsideBaseCwd ? relRoot ? relRoot.split("/") : [] : toPosixPath(searchRoot).split("/").filter(Boolean);
   const positiveGlob = query.glob && !query.glob.startsWith("!") ? query.glob : null;
-  for (const dir of [
-    "node_modules",
-    ".git",
-    "dist",
-    "build",
-    "target",
-    "coverage",
-    "__pycache__",
-    ".venv",
-    ".next"
-  ]) {
+  for (const dir of DEFAULT_IGNORE_DIRS) {
     if (!rootSegments.includes(dir) && !(positiveGlob && globTargetsDir(positiveGlob, dir))) {
       args.push(`--glob=!**/${dir}/**`);
     }
   }
   let rgTimedOut = false;
+  const rgPattern = patternOverride ?? query.pattern;
   const runRg = async (runArgs, opts) => {
     const remainingMs = getRemainingMs(budget.callDeadline);
     if (remainingMs <= 0) {
@@ -5730,7 +5986,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
       ...args,
       ...query.outputMode === "count" ? [query.multiline ? "--count-matches" : "--count", "--with-filename", "--null"] : ["--files-with-matches", "--null"],
       "--",
-      query.pattern,
+      rgPattern,
       rgSearchTarget
     ]);
     const files2 = [];
@@ -5780,7 +6036,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
       "--with-filename",
       "--null",
       "--",
-      query.pattern,
+      rgPattern,
       rgSearchTarget
     ]);
     const counted = [];
@@ -5840,7 +6096,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
         "--json",
         ...contextLines > 0 ? ["-C", String(contextLines)] : [],
         "--",
-        query.pattern,
+        rgPattern,
         ...chunk
       ],
       { allowPartialError: !isFileTarget }
@@ -6056,9 +6312,7 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     const relPosix = toPosixPath(path5.relative(baseCwd, searchRoot)) || path5.basename(searchRoot);
     targetFiles = globMatchesFile(relPosix) ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
   } else {
-    const includeHidden = Boolean(
-      rawGlob && !globNegated && patternTargetsHidden(rawGlob)
-    );
+    const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, query.glob);
     let ignoreDirs;
     if (rawGlob && !globNegated) {
       const targeted = [...DEFAULT_IGNORE_DIRS].filter(
@@ -6335,9 +6589,11 @@ async function runGlobQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const maxResults = clampInt(query.maxResults, 1, 300, 80);
   const pattern = query.pattern.trim() || "**/*";
   const matcher = globToRegExp(pattern);
+  const matchesType = fileTypeMatcher(query.fileType);
   const matchBasename = !pattern.includes("/");
-  const includeHidden = patternTargetsHidden(pattern);
+  const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, pattern);
   if (isFileTarget) {
+    if (!matchesType(searchRoot)) return "(no files matched)";
     const rel = toPosixPath(path5.relative(baseCwd, searchRoot)) || path5.basename(searchRoot);
     const base = path5.basename(searchRoot);
     const matched = matcher.test(rel) || matchBasename && matcher.test(base);
@@ -6360,6 +6616,7 @@ ${rel}` : fallback2.emptyMessage;
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
     fileFilter: (relPosix) => {
+      if (!matchesType(relPosix)) return false;
       if (matcher.test(relPosix)) return true;
       if (matchBasename) {
         const base = relPosix.split("/").pop() ?? relPosix;
@@ -6386,6 +6643,7 @@ ${rel}` : fallback2.emptyMessage;
       timeoutMs: fallbackRemainingMs,
       maxDirs: budget.walkMaxDirs,
       fileFilter: (relPosix) => {
+        if (!matchesType(relPosix)) return false;
         const base = relPosix.split("/").pop() ?? relPosix;
         return fallback.match(relPosix, base);
       }
@@ -6414,6 +6672,16 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const pattern = query.pattern.trim();
   if (!pattern) throw new Error("Fuzzy pattern must not be blank");
   const matchesType = fileTypeMatcher(query.fileType);
+  const globNegated = Boolean(query.glob && query.glob.startsWith("!"));
+  const rawGlob = query.glob ? globNegated ? query.glob.slice(1) : query.glob : null;
+  const globRe = rawGlob ? globToRegExp(rawGlob) : null;
+  const matchesCandidate = (relPosix) => {
+    if (!matchesType(relPosix)) return false;
+    if (!globRe) return true;
+    const hit = globRe.test(relPosix) || !rawGlob.includes("/") && globRe.test(relPosix.split("/").pop() ?? relPosix);
+    return globNegated ? !hit : hit;
+  };
+  const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, pattern, query.glob);
   const maxResults = clampInt(query.maxResults, 1, 200, 30);
   const walkRemainingMs = getEffectiveWalkTimeoutMs(budget);
   if (!isFileTarget && walkRemainingMs <= 0) {
@@ -6421,15 +6689,19 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   }
   const walked = isFileTarget ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false } : await walkFiles(searchRoot, {
     maxFiles: 8e3,
-    fileFilter: matchesType,
+    includeHidden,
+    fileFilter: matchesCandidate,
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs
   });
-  const candidates = walked.files.filter(matchesType).map((file) => relativeFile(baseCwd, path5.resolve(searchRoot, file)));
+  const candidates = walked.files.map((file) => relativeFile(baseCwd, path5.resolve(searchRoot, file))).filter((rel) => !isFileTarget || matchesCandidate(rel));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
   const budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
   if (matches.length === 0) {
-    return budgetHit ? "(no files matched before scan budget reached \u2014 narrow 'path')" : "(no files matched)";
+    if (budgetHit) {
+      return "(no files matched before scan budget reached \u2014 narrow 'path')";
+    }
+    return walked.truncated ? "(no files matched in first 8000 scanned files; narrow 'path' or 'fileType')" : "(no files matched)";
   }
   const body = matches.map((match) => match.path).join("\n");
   const budgetNote = budgetHit ? "; scan budget reached \u2014 narrow 'path'" : "";
@@ -6622,7 +6894,7 @@ function buildTruncatedNotice(shownMatches, totalMatches, shownFiles, totalFiles
   const filesLabel = shownFiles < totalFiles ? `across ${shownFiles} of ${totalFiles} files` : totalFiles === 1 ? "in 1 file" : `across ${totalFiles} files`;
   if (omittedContextOnly) {
     return `
-... [truncated: showed all ${shownMatches} ${shownMatches === 1 ? "match" : "matches"} ${filesLabel}; omitted context lines${maxResultsTruncated ? `; capped at ${totalMatches} matches` : ""}]`;
+... [truncated: showed all ${shownMatches} ${shownMatches === 1 ? "match" : "matches"} ${filesLabel}; omitted context lines${maxResultsTruncated ? `; capped at ${totalMatches} ${totalMatches === 1 ? "match" : "matches"}` : ""}]`;
   }
   return `
 ... [truncated: showed ${shownMatches} of ${totalLabel} matches ${filesLabel}]`;
@@ -6748,7 +7020,7 @@ function formatBudgetedContentSection(params) {
       shownFiles += 1;
     }
   } else {
-    const worstTruncNotice = measureCost(
+    const stdTruncNotice = measureCost(
       buildTruncatedNotice(
         actualTotalMatches,
         actualTotalMatches,
@@ -6758,6 +7030,20 @@ function formatBudgetedContentSection(params) {
         false
       )
     );
+    const ctxTruncNotice = totalContextCount > 0 ? measureCost(
+      buildTruncatedNotice(
+        actualTotalMatches,
+        actualTotalMatches,
+        totalFiles,
+        totalFiles,
+        maxResultsTruncated,
+        true
+      )
+    ) : stdTruncNotice;
+    const worstTruncNotice = {
+      chars: Math.max(stdTruncNotice.chars, ctxTruncNotice.chars),
+      bytes: Math.max(stdTruncNotice.bytes, ctxTruncNotice.bytes)
+    };
     const minOmittedNotice = totalFiles > 1 ? measureCost(
       `
 ... [+${totalFiles} more files; use outputMode: "files_with_matches"]`
@@ -6813,6 +7099,64 @@ function formatBudgetedContentSection(params) {
         }
       }
       break;
+    }
+    if (shownFiles === 0) {
+      const minimalTruncNotice = measureCost("\n... [truncated]");
+      const canOmitNoticeForSingleExactMatch = totalFiles === 1 && states[0].matchEntries.length === 1 && !maxResultsTruncated && totalContextCount > 0;
+      const fallbackReserves = [];
+      if (stdTruncNotice.chars < worstTruncNotice.chars || stdTruncNotice.bytes < worstTruncNotice.bytes) {
+        fallbackReserves.push(stdTruncNotice);
+      }
+      if (minimalTruncNotice.chars < stdTruncNotice.chars || minimalTruncNotice.bytes < stdTruncNotice.bytes) {
+        fallbackReserves.push(minimalTruncNotice);
+      }
+      if (canOmitNoticeForSingleExactMatch) {
+        fallbackReserves.push({ chars: 0, bytes: 0 });
+      }
+      const st = states[0];
+      const first = st.matchEntries[0];
+      const markerCost = measureCost(fileOmissionMarker(st.matchEntries.length - 1));
+      const omitReserves = totalFiles > 1 ? [minOmittedNotice, { chars: 0, bytes: 0 }] : [{ chars: 0, bytes: 0 }];
+      outer: for (const truncRes of fallbackReserves) {
+        for (const omitRes of omitReserves) {
+          const addChars = st.headerCost.chars + first.cost.chars + markerCost.chars;
+          const addBytes = st.headerCost.bytes + first.cost.bytes + markerCost.bytes;
+          if (usedChars + addChars + truncRes.chars + omitRes.chars <= charBudget && usedBytes + addBytes + truncRes.bytes + omitRes.bytes <= byteBudget) {
+            st.shownMatches = 1;
+            st.selectedLineNums.add(first.lineNumber);
+            usedChars += addChars;
+            usedBytes += addBytes;
+            shownMatches += 1;
+            shownFiles += 1;
+            break outer;
+          }
+          const availLineChars = charBudget - usedChars - st.headerCost.chars - markerCost.chars - truncRes.chars - omitRes.chars - 1;
+          const availLineBytes = byteBudget - usedBytes - st.headerCost.bytes - markerCost.bytes - truncRes.bytes - omitRes.bytes - 1;
+          const shrunk = fitShrunkMatchLine(
+            st.firstMatchLine,
+            availLineChars,
+            availLineBytes
+          );
+          if (shrunk) {
+            const shrunkCost = {
+              chars: 1 + shrunk.length,
+              bytes: 1 + Buffer.byteLength(shrunk, "utf8")
+            };
+            st.matchEntries[0] = {
+              ...st.matchEntries[0],
+              formatted: shrunk,
+              cost: shrunkCost
+            };
+            st.shownMatches = 1;
+            st.selectedLineNums.add(st.matchEntries[0].lineNumber);
+            usedChars += st.headerCost.chars + shrunkCost.chars + markerCost.chars;
+            usedBytes += st.headerCost.bytes + shrunkCost.bytes + markerCost.bytes;
+            shownMatches += 1;
+            shownFiles += 1;
+            break outer;
+          }
+        }
+      }
     }
     if (shownFiles === 0) {
       return null;
@@ -7007,9 +7351,41 @@ ${line.formatted}`);
       }
     }
   }
-  const result = `${parts.join("")}${omittedFilesLine}${truncLine}`;
-  if (result.length <= charBudget && Buffer.byteLength(result, "utf8") <= byteBudget) {
+  const bodyText = parts.join("");
+  const fitsBudget = (candidate) => candidate.length <= charBudget && Buffer.byteLength(candidate, "utf8") <= byteBudget;
+  const result = `${bodyText}${omittedFilesLine}${truncLine}`;
+  if (fitsBudget(result)) {
     return result;
+  }
+  if (omittedContextOnly) {
+    const compactTrunc = buildTruncatedNotice(
+      shownMatches,
+      actualTotalMatches,
+      shownFiles,
+      totalFiles,
+      maxResultsTruncated,
+      false
+    );
+    const compactResult = `${bodyText}${omittedFilesLine}${compactTrunc}`;
+    if (fitsBudget(compactResult)) {
+      return compactResult;
+    }
+  }
+  if (truncLine) {
+    const minimalTrunc = "\n... [truncated]";
+    const withOmitted = `${bodyText}${omittedFilesLine}${minimalTrunc}`;
+    if (fitsBudget(withOmitted)) {
+      return withOmitted;
+    }
+    if (omittedFilesLine) {
+      const withoutOmitted = `${bodyText}${minimalTrunc}`;
+      if (fitsBudget(withoutOmitted)) {
+        return withoutOmitted;
+      }
+    }
+  }
+  if (omittedContextOnly && !maxResultsTruncated && fitsBudget(bodyText)) {
+    return bodyText;
   }
   return null;
 }
@@ -7079,6 +7455,36 @@ ${out}` };
         } catch (err) {
           if (err instanceof Error && err.message.startsWith("rg spawn error:")) {
             res = await runTextOrRegexWithNode(query, searchRoot, baseCwd, budget);
+          } else if (err instanceof Error && query.type === "regex" && /unrecognized escape sequence/i.test(err.message)) {
+            const analysis = analyzeRgIdentityEscapes(query.pattern);
+            if (analysis.sanitized !== query.pattern) {
+              try {
+                res = await runTextOrRegexWithRg(
+                  query,
+                  searchRoot,
+                  baseCwd,
+                  budget,
+                  analysis.sanitized
+                );
+              } catch (retryErr) {
+                if (retryErr instanceof Error && retryErr.message.startsWith("rg spawn error:")) {
+                  res = await runTextOrRegexWithNode(query, searchRoot, baseCwd, budget);
+                } else if (retryErr instanceof Error && /unrecognized escape sequence/i.test(retryErr.message) && analysis.hasPreservedSafeIdentityEscape && !analysis.hasUnknownEscape) {
+                  res = await runTextOrRegexWithNode(
+                    { ...query, pattern: analysis.sanitized },
+                    searchRoot,
+                    baseCwd,
+                    budget
+                  );
+                } else {
+                  throw retryErr;
+                }
+              }
+            } else if (analysis.hasPreservedSafeIdentityEscape && !analysis.hasUnknownEscape) {
+              res = await runTextOrRegexWithNode(query, searchRoot, baseCwd, budget);
+            } else {
+              throw err;
+            }
           } else {
             throw err;
           }
@@ -7253,7 +7659,22 @@ async function runBatchSearch(input, options = {}) {
           charBudget,
           byteBudget
         });
-        return budgeted ?? ex.text;
+        if (budgeted !== null) return budgeted;
+        if (ex.contentResult.contextLines > 0) {
+          const matchOnlyFiles = ex.contentResult.files.map((fm) => ({
+            ...fm,
+            lines: fm.lines.filter((l) => l.isMatch)
+          })).filter((fm) => fm.lines.length > 0);
+          if (matchOnlyFiles.length > 0) {
+            return `${ex.header}
+${formatFileMatches(
+              matchOnlyFiles,
+              ex.contentResult.totalMatches,
+              ex.contentResult.truncated
+            )}`;
+          }
+        }
+        return ex.text;
       });
     }
     return fitSectionsToByteBudget(finalSections, targetMaxChars, targetMaxBytes, separator);
@@ -7309,10 +7730,6 @@ async function runBatchSearch(input, options = {}) {
     text: renderWithOptionalTip(maxChars, maxBytes, wasTruncated),
     isError: false
   };
-}
-function patternTargetsHidden(pattern) {
-  const normalized = pattern.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
-  return /(?:^|[/,{])\.[^./]/.test(normalized);
 }
 function globTargetsDir(glob, dir) {
   const normalized = glob.replace(/\\/g, "/").replace(/(^|[,{])(?:\.\/)+/g, "$1");
@@ -10725,6 +11142,10 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     const byteCap = Math.max(8, maxCmdBytes - 3);
     return `${sliceUtf8Bytes(sliceSafeChars(cmd, charCap), byteCap)}...`;
   };
+  const flattenOneLineCmd = (cmd) => cmd.replace(/[\r\n\t]+/g, " ").trim();
+  const sanitizeOneLineCmd = (cmd) => flattenOneLineCmd(cmd).replace(/`/g, "'");
+  const MAX_CMD_ECHO_CHARS = 276;
+  const MAX_CMD_ECHO_BYTES = 276;
   const formatNotRunBlock = (spec, availChars) => {
     const baseHeader = `## [NOT RUN] ${spec.name}`;
     const notRunBudgetTotal = failedCount > 0 ? Math.min(availChars, Math.floor(availChars * 0.35)) : availChars;
@@ -10736,23 +11157,24 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
       return baseHeader.length <= perNotRunShare || perNotRunShare < 16 ? baseHeader : `${sliceSafeChars(baseHeader, perNotRunShare - 3)}...`;
     }
     const perNotRunCap = Math.min(180, cmdRoom);
-    const shortCmd = capCmdDisplay(spec.command, perNotRunCap, perNotRunCap);
+    const shortCmd = capCmdDisplay(flattenOneLineCmd(spec.command), perNotRunCap, perNotRunCap);
     return `${baseHeader}
 $ ${shortCmd}`;
   };
   const formatCmdHeaderPrefix = (headerLine, cmd, blockCharShare, blockByteShare) => {
+    const singleLineCmd = flattenOneLineCmd(cmd);
     const fullPrefix = `${headerLine}
-$ ${cmd}
+$ ${singleLineCmd}
 `;
     const headerLineBytes = Buffer.byteLength(headerLine, "utf8");
     const fullPrefixBytes = Buffer.byteLength(fullPrefix, "utf8");
-    const maxPrefixChars = Math.max(
-      headerLine.length + 24,
-      Math.floor(blockCharShare * 0.35)
+    const maxPrefixChars = Math.min(
+      headerLine.length + 280,
+      Math.max(headerLine.length + 24, Math.floor(blockCharShare * 0.35))
     );
-    const maxPrefixBytes = Math.max(
-      headerLineBytes + 24,
-      Math.floor(blockByteShare * 0.35)
+    const maxPrefixBytes = Math.min(
+      headerLineBytes + 280,
+      Math.max(headerLineBytes + 24, Math.floor(blockByteShare * 0.35))
     );
     if (fullPrefix.length <= maxPrefixChars && fullPrefixBytes <= maxPrefixBytes) {
       return fullPrefix;
@@ -10765,7 +11187,7 @@ $ ${cmd}
     }
     const maxCmdChars = Math.max(20, maxPrefixChars - headerLine.length - 4);
     const maxCmdBytes = Math.max(20, maxPrefixBytes - headerLineBytes - 4);
-    const displayCmd = capCmdDisplay(cmd, maxCmdChars, maxCmdBytes);
+    const displayCmd = capCmdDisplay(singleLineCmd, maxCmdChars, maxCmdBytes);
     return `${headerLine}
 $ ${displayCmd}
 `;
@@ -10778,8 +11200,13 @@ $ ${displayCmd}
     }
     const badge = result.error ? "ERROR" : result.timedOut ? "TIMEOUT" : passed ? "PASS" : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
     const headerLine = `## [${badge}] ${spec.name} (${result.durationMs}ms)`;
+    const echoCmd = capCmdDisplay(
+      flattenOneLineCmd(spec.command),
+      MAX_CMD_ECHO_CHARS,
+      MAX_CMD_ECHO_BYTES
+    );
     const fullPrefix = `${headerLine}
-$ ${spec.command}
+$ ${echoCmd}
 `;
     const combined = [
       normalizeTerminalOutput(result.stdout),
@@ -10790,6 +11217,7 @@ $ ${spec.command}
     return {
       notRun: false,
       spec,
+      echoCmd,
       headerLine,
       fullPrefix,
       rawBody,
@@ -10819,7 +11247,8 @@ $ ${spec.command}
           maxChars: 300
         });
         const compactHeader = `- [PASS ${result.durationMs}ms] ${spec.name}`;
-        const fullBlock = `${compactHeader} (\`${spec.command}\`): ${meta.text}`;
+        const safePassCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
+        const fullBlock = `${compactHeader} (\`${safePassCmd}\`): ${meta.text}`;
         compactPassPrepared.push({
           index: i,
           compactHeader,
@@ -10831,8 +11260,13 @@ $ ${spec.command}
       }
       const badge = result.error ? "ERROR" : result.timedOut ? "TIMEOUT" : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
       const badgeLine = `## [${badge} ${result.durationMs}ms] ${spec.name}`;
+      const echoCmd = capCmdDisplay(
+        flattenOneLineCmd(spec.command),
+        MAX_CMD_ECHO_CHARS,
+        MAX_CMD_ECHO_BYTES
+      );
       const header = `${badgeLine}
-$ ${spec.command}
+$ ${echoCmd}
 `;
       const prepared = prepareCompactCommandOutput({
         stdout: result.stdout,
@@ -10847,6 +11281,7 @@ $ ${spec.command}
       compactFailPrepared.push({
         index: i,
         spec,
+        echoCmd,
         badgeLine,
         header,
         prepared,
@@ -10907,7 +11342,7 @@ $ ${spec.command}
         fullModeTruncated = true;
         const prefix = formatCmdHeaderPrefix(
           entry.headerLine,
-          entry.spec.command,
+          entry.echoCmd,
           charShare,
           byteShare
         );
@@ -11024,7 +11459,7 @@ $ ${spec.command}
           const pass1BodyBytes = Buffer.byteLength(entry.pass1Body, "utf8");
           const effectiveHeader = formatCmdHeaderPrefix(
             entry.badgeLine,
-            entry.spec.command,
+            entry.echoCmd,
             blockCharBudget,
             blockByteBudget
           );

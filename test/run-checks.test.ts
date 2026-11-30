@@ -1208,7 +1208,7 @@ describe("run_checks", () => {
       const longArgPad = "arg_".repeat(180);
       const allPassSpillRes = await runChecks({
         outputMode: "compact",
-        maxChars: 8000,
+        maxChars: 1500,
         concurrency: 4,
         commands: Array.from({ length: 12 }, (_, i) => ({
           name: `suite-${String(i + 1).padStart(2, "0")}`,
@@ -1216,7 +1216,7 @@ describe("run_checks", () => {
         })),
       });
       assert.equal(allPassSpillRes.isError, false);
-      assert.ok(allPassSpillRes.text.length <= 8000, `got ${allPassSpillRes.text.length} chars`);
+      assert.ok(allPassSpillRes.text.length <= 1500, `got ${allPassSpillRes.text.length} chars`);
       assert.ok(
         Buffer.byteLength(allPassSpillRes.text, "utf8") <= 8_800,
         `Expected <= 8800B, got ${Buffer.byteLength(allPassSpillRes.text, "utf8")}B`,
@@ -1310,6 +1310,79 @@ describe("run_checks", () => {
       if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
       else process.env.GEMINI_HOME = prevGeminiHome;
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("caps and sanitizes long/multiline inline scripts in [PASS], [FAIL], and full mode without starving sibling failures", async () => {
+    const prevSpill = process.env.AGY_FAST_SPILL;
+    process.env.AGY_FAST_SPILL = "off";
+    try {
+      const inlinePassCmd =
+        process.platform === "win32"
+          ? `${nodeBin} -e "const payload = '${"z".repeat(1600)}'; console.log('INLINE_OK');"`
+          : `${nodeBin} -e "\nconst payload = '${"z".repeat(1600)}';\nconsole.log('INLINE_OK');\n"`;
+      const passRes = await runChecks({
+        outputMode: "compact",
+        maxChars: 4000,
+        commands: [{ name: "inline-pass", command: inlinePassCmd }],
+      });
+      assert.equal(passRes.isError, false);
+      const passLines = passRes.text.trim().split("\n");
+      // Header + blank separator + 1 single-line PASS bullet
+      assert.equal(passLines.length, 3, `Expected 1-line PASS bullet, got:\n${passRes.text}`);
+      assert.ok(passLines[2]!.length < 350, `Expected compact PASS bullet < 350 chars, got ${passLines[2]!.length}`);
+      assert.match(passLines[2]!, /INLINE_OK/);
+
+      // Long failing inline script must cap its echoed command in pass1Block measurement so
+      // it does NOT waste ~1,300+ chars of water-fill budget at a sibling failure's expense.
+      const inlineFailCmd =
+        process.platform === "win32"
+          ? `${nodeBin} -e "const payload = '${"z".repeat(1600)}'; console.error('LONG_SCRIPT_ERR'); process.exit(1);"`
+          : `${nodeBin} -e "\nconst payload = '${"z".repeat(1600)}';\nconsole.error('LONG_SCRIPT_ERR');\nprocess.exit(1);\n"`;
+      const siblingFailCmd = `${nodeBin} -e "console.error('SIBLING_HEAD_MARKER'); for (let i = 0; i < 18; i++) console.error('SIBLING_LINE_' + i + '_' + 'k'.repeat(40)); console.error('SIBLING_TAIL_MARKER'); process.exit(1);"`;
+
+      const failRes = await runChecks({
+        outputMode: "compact",
+        maxChars: 1600,
+        commands: [
+          { name: "long-inline-fail", command: inlineFailCmd },
+          { name: "sibling-fail", command: siblingFailCmd },
+        ],
+      });
+      assert.equal(failRes.isError, false);
+      assert.ok(failRes.text.length <= 1600, `Expected <= 1600 chars, got ${failRes.text.length}`);
+      const failBlocks = failRes.text.split("\n\n");
+      const longFailBlock = failBlocks.find((b) => b.includes("long-inline-fail")) ?? "";
+      const siblingFailBlock = failBlocks.find((b) => b.includes("sibling-fail")) ?? "";
+      const longFailCmdLine = longFailBlock.split("\n")[1] ?? "";
+      assert.ok(
+        longFailCmdLine.startsWith("$ ") && longFailCmdLine.length <= 290,
+        `Expected capped single-line $ command <= 290 chars, got (${longFailCmdLine.length}): ${longFailCmdLine}`,
+      );
+      assert.match(longFailBlock, /LONG_SCRIPT_ERR/);
+      assert.match(siblingFailBlock, /SIBLING_HEAD_MARKER/);
+      assert.match(siblingFailBlock, /SIBLING_TAIL_MARKER/);
+      assert.ok(
+        siblingFailBlock.length >= 800,
+        `Expected sibling failure to receive reclaimed water-fill budget (>= 800 chars), got ${siblingFailBlock.length}:\n${failRes.text}`,
+      );
+
+      // outputMode: "full" also bounds long inline command echoes
+      const fullRes = await runChecks({
+        outputMode: "full",
+        maxChars: 4000,
+        commands: [{ name: "inline-full", command: inlinePassCmd }],
+      });
+      assert.equal(fullRes.isError, false);
+      const fullCmdLine = fullRes.text.split("\n\n")[1]?.split("\n")[1] ?? "";
+      assert.ok(
+        fullCmdLine.startsWith("$ ") && fullCmdLine.length <= 290,
+        `Expected capped full-mode $ command <= 290 chars, got (${fullCmdLine.length}): ${fullCmdLine}`,
+      );
+      assert.match(fullRes.text, /INLINE_OK/);
+    } finally {
+      if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
+      else process.env.AGY_FAST_SPILL = prevSpill;
     }
   });
 });

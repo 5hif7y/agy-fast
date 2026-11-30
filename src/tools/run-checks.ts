@@ -384,6 +384,15 @@ export async function runChecks(
     return `${sliceUtf8Bytes(sliceSafeChars(cmd, charCap), byteCap)}...`;
   };
 
+  const flattenOneLineCmd = (cmd: string): string =>
+    cmd.replace(/[\r\n\t]+/g, " ").trim();
+
+  const sanitizeOneLineCmd = (cmd: string): string =>
+    flattenOneLineCmd(cmd).replace(/`/g, "'");
+
+  const MAX_CMD_ECHO_CHARS = 276;
+  const MAX_CMD_ECHO_BYTES = 276;
+
   const formatNotRunBlock = (spec: NormalizedCommand, availChars: number): string => {
     const baseHeader = `## [NOT RUN] ${spec.name}`;
     const notRunBudgetTotal =
@@ -400,7 +409,7 @@ export async function runChecks(
         : `${sliceSafeChars(baseHeader, perNotRunShare - 3)}...`;
     }
     const perNotRunCap = Math.min(180, cmdRoom);
-    const shortCmd = capCmdDisplay(spec.command, perNotRunCap, perNotRunCap);
+    const shortCmd = capCmdDisplay(flattenOneLineCmd(spec.command), perNotRunCap, perNotRunCap);
     return `${baseHeader}\n$ ${shortCmd}`;
   };
 
@@ -410,16 +419,17 @@ export async function runChecks(
     blockCharShare: number,
     blockByteShare: number,
   ): string => {
-    const fullPrefix = `${headerLine}\n$ ${cmd}\n`;
+    const singleLineCmd = flattenOneLineCmd(cmd);
+    const fullPrefix = `${headerLine}\n$ ${singleLineCmd}\n`;
     const headerLineBytes = Buffer.byteLength(headerLine, "utf8");
     const fullPrefixBytes = Buffer.byteLength(fullPrefix, "utf8");
-    const maxPrefixChars = Math.max(
-      headerLine.length + 24,
-      Math.floor(blockCharShare * 0.35),
+    const maxPrefixChars = Math.min(
+      headerLine.length + 280,
+      Math.max(headerLine.length + 24, Math.floor(blockCharShare * 0.35)),
     );
-    const maxPrefixBytes = Math.max(
-      headerLineBytes + 24,
-      Math.floor(blockByteShare * 0.35),
+    const maxPrefixBytes = Math.min(
+      headerLineBytes + 280,
+      Math.max(headerLineBytes + 24, Math.floor(blockByteShare * 0.35)),
     );
     if (fullPrefix.length <= maxPrefixChars && fullPrefixBytes <= maxPrefixBytes) {
       return fullPrefix;
@@ -431,7 +441,7 @@ export async function runChecks(
     }
     const maxCmdChars = Math.max(20, maxPrefixChars - headerLine.length - 4);
     const maxCmdBytes = Math.max(20, maxPrefixBytes - headerLineBytes - 4);
-    const displayCmd = capCmdDisplay(cmd, maxCmdChars, maxCmdBytes);
+    const displayCmd = capCmdDisplay(singleLineCmd, maxCmdChars, maxCmdBytes);
     return `${headerLine}\n$ ${displayCmd}\n`;
   };
 
@@ -454,7 +464,12 @@ export async function runChecks(
                 ? "PASS"
                 : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
           const headerLine = `## [${badge}] ${spec.name} (${result.durationMs}ms)`;
-          const fullPrefix = `${headerLine}\n$ ${spec.command}\n`;
+          const echoCmd = capCmdDisplay(
+            flattenOneLineCmd(spec.command),
+            MAX_CMD_ECHO_CHARS,
+            MAX_CMD_ECHO_BYTES,
+          );
+          const fullPrefix = `${headerLine}\n$ ${echoCmd}\n`;
           const combined = [
             normalizeTerminalOutput(result.stdout),
             normalizeTerminalOutput(result.stderr),
@@ -468,6 +483,7 @@ export async function runChecks(
           return {
             notRun: false as const,
             spec,
+            echoCmd,
             headerLine,
             fullPrefix,
             rawBody,
@@ -491,6 +507,7 @@ export async function runChecks(
   interface CompactFailEntry {
     index: number;
     spec: NormalizedCommand;
+    echoCmd: string;
     badgeLine: string;
     header: string;
     prepared: PreparedCompactCommandOutput;
@@ -517,7 +534,8 @@ export async function runChecks(
           maxChars: 300,
         });
         const compactHeader = `- [PASS ${result.durationMs}ms] ${spec.name}`;
-        const fullBlock = `${compactHeader} (\`${spec.command}\`): ${meta.text}`;
+        const safePassCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
+        const fullBlock = `${compactHeader} (\`${safePassCmd}\`): ${meta.text}`;
         compactPassPrepared.push({
           index: i,
           compactHeader,
@@ -534,7 +552,12 @@ export async function runChecks(
           ? "TIMEOUT"
           : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
       const badgeLine = `## [${badge} ${result.durationMs}ms] ${spec.name}`;
-      const header = `${badgeLine}\n$ ${spec.command}\n`;
+      const echoCmd = capCmdDisplay(
+        flattenOneLineCmd(spec.command),
+        MAX_CMD_ECHO_CHARS,
+        MAX_CMD_ECHO_BYTES,
+      );
+      const header = `${badgeLine}\n$ ${echoCmd}\n`;
 
       // Prepare & fold ONCE per failing command to measure true folded size
       const prepared = prepareCompactCommandOutput({
@@ -550,6 +573,7 @@ export async function runChecks(
       compactFailPrepared.push({
         index: i,
         spec,
+        echoCmd,
         badgeLine,
         header,
         prepared,
@@ -629,7 +653,7 @@ export async function runChecks(
         fullModeTruncated = true;
         const prefix = formatCmdHeaderPrefix(
           entry.headerLine,
-          entry.spec.command,
+          entry.echoCmd,
           charShare,
           byteShare,
         );
@@ -765,7 +789,7 @@ export async function runChecks(
 
           const effectiveHeader = formatCmdHeaderPrefix(
             entry.badgeLine,
-            entry.spec.command,
+            entry.echoCmd,
             blockCharBudget,
             blockByteBudget,
           );
