@@ -30,6 +30,28 @@ const BIN_SHIM_SPECS = [
   { name: "agy-fast", relTarget: path.join("scripts", "install.mjs") },
   { name: "agy-fast-mcp", relTarget: path.join("dist", "mcp-server.mjs") },
 ];
+const DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
+const DEFAULT_CHECK_INTERVAL_HOURS = 4;
+const CONTROL_CHAR_RE = /[\0\r\n]/;
+const REPO_RESET_TOKENS = new Set(["default", "none", "clear"]);
+const CONFIG_PREFERENCE_KEYS = [
+  "autoUpdate",
+  "checkIntervalHours",
+  "channel",
+  "repoUrl",
+  "editsFormat",
+  "toolLoading",
+];
+const KNOWN_COMMANDS = new Set([
+  "install",
+  "update",
+  "config",
+  "mcp-config",
+  "uninstall",
+  "status",
+  "doctor",
+]);
+let configWriteSeq = 0;
 
 const RUNTIME_FILES = [
   "plugin.json",
@@ -128,24 +150,189 @@ async function readJsonSafe(filePath) {
   }
 }
 
-async function writeUpdaterConfigFile(patch) {
+function parseAutoUpdateMode(raw) {
+  if (typeof raw !== "string") return "";
+  const norm = raw.trim().toLowerCase();
+  if (norm === "auto" || norm === "on" || norm === "1" || norm === "true") {
+    return "auto";
+  }
+  if (norm === "notify" || norm === "check") {
+    return "notify";
+  }
+  if (norm === "off" || norm === "0" || norm === "false" || norm === "disabled") {
+    return "off";
+  }
+  return "";
+}
+
+function parseIntervalHours(raw, { allowString = true } = {}) {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw < 0.01) return null;
+    return Math.max(0.01, Math.min(24 * 30, raw));
+  }
+  if (allowString && typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const parsed = Number.parseFloat(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0.01) return null;
+    return Math.max(0.01, Math.min(24 * 30, parsed));
+  }
+  return null;
+}
+
+function parseUpdateChannel(raw) {
+  if (typeof raw !== "string") return "";
+  const norm = raw.trim().toLowerCase();
+  if (norm === "release" || norm === "stable") return "release";
+  if (norm === "main" || norm === "nightly" || norm === "edge") return "main";
+  return "";
+}
+
+function parseRepoUrlValue(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("-") || CONTROL_CHAR_RE.test(trimmed)) {
+    return "";
+  }
+  return trimmed;
+}
+
+function parseEditsFormat(raw) {
+  if (typeof raw !== "string") return "";
+  const norm = raw.trim().toLowerCase();
+  return norm === "auto" || norm === "array" || norm === "string" ? norm : "";
+}
+
+function resolveEffectiveConfig(cfg = {}, env = process.env) {
+  const savedAutoUpdate = parseAutoUpdateMode(cfg.autoUpdate) || null;
+  const savedInterval = parseIntervalHours(cfg.checkIntervalHours, { allowString: false });
+  const savedChannel = parseUpdateChannel(cfg.channel) || null;
+  const savedRepoUrl = parseRepoUrlValue(cfg.repoUrl) || null;
+  const savedEditsFormat = parseEditsFormat(cfg.editsFormat) || null;
+  const savedToolLoading = parseToolLoadingValue(cfg.toolLoading) || null;
+
+  const envAutoUpdate = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
+  const envInterval = parseIntervalHours(env.AGY_FAST_UPDATE_INTERVAL_HOURS, {
+    allowString: true,
+  });
+  const envChannel = parseUpdateChannel(env.AGY_FAST_UPDATE_CHANNEL);
+  const envRepoUrl = parseRepoUrlValue(env.AGY_FAST_REPO);
+  const envEditsFormat = parseEditsFormat(env.AGY_FAST_EDITS_FORMAT);
+  const envToolLoading = parseToolLoadingValue(env.AGY_FAST_TOOL_LOADING);
+
+  const saved = {
+    autoUpdate: savedAutoUpdate,
+    checkIntervalHours: savedInterval,
+    channel: savedChannel,
+    repoUrl: savedRepoUrl,
+    editsFormat: savedEditsFormat,
+    toolLoading: savedToolLoading,
+  };
+
+  const effective = {
+    autoUpdate: envAutoUpdate || savedAutoUpdate || "notify",
+    checkIntervalHours: envInterval ?? savedInterval ?? DEFAULT_CHECK_INTERVAL_HOURS,
+    channel: envChannel || savedChannel || "release",
+    repoUrl: envRepoUrl || savedRepoUrl || DEFAULT_REPO_URL,
+    editsFormat: envEditsFormat || savedEditsFormat || "auto",
+    toolLoading: envToolLoading || savedToolLoading || "eager",
+  };
+
+  const envOverrides = {};
+  if (envAutoUpdate) envOverrides.autoUpdate = "AGY_FAST_AUTO_UPDATE";
+  if (envInterval !== null) envOverrides.checkIntervalHours = "AGY_FAST_UPDATE_INTERVAL_HOURS";
+  if (envChannel) envOverrides.channel = "AGY_FAST_UPDATE_CHANNEL";
+  if (envRepoUrl) envOverrides.repoUrl = "AGY_FAST_REPO";
+  if (envEditsFormat) envOverrides.editsFormat = "AGY_FAST_EDITS_FORMAT";
+  if (envToolLoading) envOverrides.toolLoading = "AGY_FAST_TOOL_LOADING";
+
+  return { saved, effective, envOverrides };
+}
+
+async function writeUpdaterConfigFile(patch, { deleteKeys = [] } = {}) {
   const cacheDir = getUpdaterCacheDir();
   const cfgPath = path.join(cacheDir, "config.json");
-  await fs.mkdir(cacheDir, { recursive: true });
-  const existing = (await readJsonSafe(cfgPath)) || {};
-  const merged = { ...existing, ...patch };
-  const tmpPath = `${cfgPath}.tmp.${process.pid}.${Date.now()}`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
-  try {
-    await fs.rename(tmpPath, cfgPath);
-  } catch {
-    try {
-      await fs.copyFile(tmpPath, cfgPath);
-    } finally {
-      await fs.rm(tmpPath, { force: true }).catch(() => {});
+  const cacheStat = await lstatSafe(cacheDir);
+  if (cacheStat) {
+    if (cacheStat.isSymbolicLink()) {
+      throw new Error(`Refusing to write config inside symlinked cache directory: ${cacheDir}`);
+    }
+    if (!cacheStat.isDirectory()) {
+      throw new Error(`Refusing to write config: cache path is not a directory: ${cacheDir}`);
+    }
+  } else {
+    await fs.mkdir(
+      cacheDir,
+      process.platform === "win32" ? { recursive: true } : { recursive: true, mode: 0o700 },
+    );
+    const createdStat = await lstatSafe(cacheDir);
+    if (!createdStat || createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
+      throw new Error(`Refusing to write config inside unsafe cache directory: ${cacheDir}`);
     }
   }
+
+  const cfgStat = await lstatSafe(cfgPath);
+  if (cfgStat) {
+    if (cfgStat.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlinked config file: ${cfgPath}`);
+    }
+    if (!cfgStat.isFile()) {
+      throw new Error(`Refusing to overwrite non-file config path: ${cfgPath}`);
+    }
+  }
+
+  const existing = (await readJsonSafe(cfgPath)) || {};
+  const merged = { ...existing, ...patch };
+  for (const key of deleteKeys) {
+    delete merged[key];
+  }
+  const tmpPath = `${cfgPath}.tmp.${process.pid}.${Date.now()}.${++configWriteSeq}`;
+  try {
+    await fs.writeFile(
+      tmpPath,
+      `${JSON.stringify(merged, null, 2)}\n`,
+      process.platform === "win32" ? { encoding: "utf8" } : { encoding: "utf8", mode: 0o600 },
+    );
+    try {
+      await fs.rename(tmpPath, cfgPath);
+    } catch {
+      const retryStat = await lstatSafe(cfgPath);
+      if (retryStat && retryStat.isSymbolicLink()) {
+        throw new Error(`Refusing to overwrite symlinked config file: ${cfgPath}`);
+      }
+      await fs.copyFile(tmpPath, cfgPath);
+      await fs.rm(tmpPath, { force: true }).catch(() => {});
+    }
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
   return { cfgPath, config: merged };
+}
+
+function matchFlag(arg, flagName) {
+  return arg === flagName || arg.startsWith(`${flagName}=`);
+}
+
+function consumeFlagValue(args, i, flagName, allowEmpty = false, missingMessage = "") {
+  const arg = args[i];
+  const isEqualsForm = arg.startsWith(`${flagName}=`);
+  const value = isEqualsForm ? arg.slice(flagName.length + 1) : args[i + 1];
+  const nextIdx = isEqualsForm ? i : i + 1;
+  const errMsg = missingMessage || `Missing value after ${flagName}`;
+  if (value === undefined) {
+    throw new Error(errMsg);
+  }
+  if (!isEqualsForm && value.startsWith("-")) {
+    throw new Error(errMsg);
+  }
+  if (!allowEmpty && !value.trim()) {
+    throw new Error(errMsg);
+  }
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new Error(`Invalid control character in value for ${flagName}`);
+  }
+  return { value, nextIdx };
 }
 
 function parseArgs(argv) {
@@ -157,6 +344,8 @@ function parseArgs(argv) {
   let skipEnable = false;
   let skipAcp = false;
   let quiet = false;
+  let json = false;
+  let reset = false;
   let showHelp = false;
   let checkOnly = false;
   let promptUpdate = false;
@@ -166,6 +355,7 @@ function parseArgs(argv) {
   let intervalHours = null;
   let channel = "";
   let repoUrl = "";
+  let clearRepoUrl = false;
   let editsFormat = "";
   let toolLoading = "";
   let mcpHost = "";
@@ -188,100 +378,165 @@ function parseArgs(argv) {
       skipAcp = true;
     } else if (a === "--quiet" || a === "-q") {
       quiet = true;
+    } else if (a === "--json") {
+      json = true;
+    } else if (a === "--reset") {
+      reset = true;
     } else if (a === "--check") {
       checkOnly = true;
     } else if (a === "--prompt" || a === "--interactive" || a === "-i") {
       promptUpdate = true;
-    } else if (a === "--skip-version") {
-      const next = args[i + 1];
-      if (!next || next.startsWith("-")) {
+    } else if (matchFlag(a, "--skip-version")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--skip-version",
+        false,
+        "Missing version after --skip-version (expected e.g. 0.3.0 or 'none' to clear)",
+      );
+      i = nextIdx;
+      const trimmedVer = value.trim();
+      if (trimmedVer.startsWith("-")) {
         throw new Error(
           "Missing version after --skip-version (expected e.g. 0.3.0 or 'none' to clear)",
         );
       }
-      skipVersion = args[++i].trim();
+      skipVersion = trimmedVer;
     } else if (a === "--force") {
       force = true;
-    } else if (a === "--auto-update") {
-      const next = args[i + 1];
-      if (!next || !["auto", "notify", "off"].includes(next.toLowerCase())) {
+    } else if (matchFlag(a, "--auto-update")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--auto-update",
+        false,
+        "Invalid value after --auto-update (expected: auto | notify | off)",
+      );
+      i = nextIdx;
+      const norm = value.trim().toLowerCase();
+      if (!["auto", "notify", "off"].includes(norm)) {
         throw new Error("Invalid value after --auto-update (expected: auto | notify | off)");
       }
-      autoUpdate = args[++i].toLowerCase();
-    } else if (a === "--interval") {
-      const next = args[i + 1];
-      const parsed = Number.parseFloat(next || "");
+      autoUpdate = norm;
+    } else if (matchFlag(a, "--interval")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--interval",
+        false,
+        "Invalid value after --interval (expected hours between 1 and 720)",
+      );
+      i = nextIdx;
+      const parsed = Number(value.trim());
       if (!Number.isFinite(parsed) || parsed < 1 || parsed > 720) {
         throw new Error("Invalid value after --interval (expected hours between 1 and 720)");
       }
       intervalHours = parsed;
-      i++;
-    } else if (a === "--channel") {
-      const next = args[i + 1];
-      if (!next || !["release", "main"].includes(next.toLowerCase())) {
+    } else if (matchFlag(a, "--channel")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--channel",
+        false,
+        "Invalid value after --channel (expected: release | main)",
+      );
+      i = nextIdx;
+      const norm = value.trim().toLowerCase();
+      if (!["release", "main"].includes(norm)) {
         throw new Error("Invalid value after --channel (expected: release | main)");
       }
-      channel = args[++i].toLowerCase();
-    } else if (a === "--repo") {
-      const next = args[i + 1];
-      if (!next || next.startsWith("-")) {
-        throw new Error("Missing repository URL after --repo");
+      channel = norm;
+    } else if (matchFlag(a, "--repo")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--repo",
+        false,
+        "Missing repository URL after --repo",
+      );
+      i = nextIdx;
+      const trimmedRepo = value.trim();
+      if (REPO_RESET_TOKENS.has(trimmedRepo.toLowerCase())) {
+        repoUrl = "";
+        clearRepoUrl = true;
+      } else {
+        if (!trimmedRepo || trimmedRepo.startsWith("-") || CONTROL_CHAR_RE.test(trimmedRepo)) {
+          throw new Error(`Invalid repository URL after --repo: ${value}`);
+        }
+        repoUrl = trimmedRepo;
+        clearRepoUrl = false;
       }
-      repoUrl = args[++i];
-    } else if (a === "--edits-format") {
-      const next = args[i + 1];
-      if (!next || !["auto", "array", "string"].includes(next.toLowerCase())) {
+    } else if (matchFlag(a, "--edits-format")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--edits-format",
+        false,
+        "Invalid value after --edits-format (expected: auto | array | string)",
+      );
+      i = nextIdx;
+      const norm = value.trim().toLowerCase();
+      if (!["auto", "array", "string"].includes(norm)) {
         throw new Error(
           "Invalid value after --edits-format (expected: auto | array | string)",
         );
       }
-      editsFormat = args[++i].toLowerCase();
-    } else if (a === "--tool-loading") {
-      const next = args[i + 1];
-      if (!next || !["eager", "lazy"].includes(next.toLowerCase())) {
+      editsFormat = norm;
+    } else if (matchFlag(a, "--tool-loading")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--tool-loading",
+        false,
+        "Invalid value after --tool-loading (expected: eager | lazy)",
+      );
+      i = nextIdx;
+      const norm = value.trim().toLowerCase();
+      if (!["eager", "lazy"].includes(norm)) {
         throw new Error(
           "Invalid value after --tool-loading (expected: eager | lazy)",
         );
       }
-      toolLoading = args[++i].toLowerCase();
-    } else if (a === "--host" || a.startsWith("--host=")) {
-      const next = a.startsWith("--host=") ? a.slice("--host=".length) : args[i + 1];
-      if (!next || (!a.startsWith("--host=") && next.startsWith("-"))) {
-        throw new Error(
-          `Missing value after --host (expected: ${SUPPORTED_MCP_CONFIG_HOSTS.join(" | ")})`,
-        );
-      }
-      if (!a.startsWith("--host=")) i++;
-      const normalizedHost = next.trim().toLowerCase();
+      toolLoading = norm;
+    } else if (matchFlag(a, "--host")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--host",
+        false,
+        `Missing value after --host (expected: ${SUPPORTED_MCP_CONFIG_HOSTS.join(" | ")})`,
+      );
+      i = nextIdx;
+      const normalizedHost = value.trim().toLowerCase();
       if (!SUPPORTED_MCP_CONFIG_HOSTS.includes(normalizedHost)) {
         throw new Error(
-          `Invalid value after --host '${next}' (expected: ${SUPPORTED_MCP_CONFIG_HOSTS.join(" | ")})`,
+          `Invalid value after --host '${value}' (expected: ${SUPPORTED_MCP_CONFIG_HOSTS.join(" | ")})`,
         );
       }
       mcpHost = normalizedHost;
-    } else if (a === "--tools" || a.startsWith("--tools=")) {
-      const next = a.startsWith("--tools=") ? a.slice("--tools=".length) : args[i + 1];
-      if (next === undefined || (!a.startsWith("--tools=") && next.startsWith("-"))) {
-        throw new Error(
-          `Missing value after --tools (valid tools: ${EXPECTED_MCP_TOOLS.join(", ")})`,
-        );
-      }
-      if (!a.startsWith("--tools=")) i++;
-      mcpToolsRaw = next;
-    } else if (a === "--schema-compat" || a.startsWith("--schema-compat=")) {
-      const next = a.startsWith("--schema-compat=")
-        ? a.slice("--schema-compat=".length)
-        : args[i + 1];
-      if (!next || (!a.startsWith("--schema-compat=") && next.startsWith("-"))) {
-        throw new Error(
-          "Missing value after --schema-compat (expected: standard | minimal)",
-        );
-      }
-      if (!a.startsWith("--schema-compat=")) i++;
-      const normalizedCompat = next.trim().toLowerCase();
+    } else if (matchFlag(a, "--tools")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--tools",
+        true,
+        `Missing value after --tools (valid tools: ${EXPECTED_MCP_TOOLS.join(", ")})`,
+      );
+      i = nextIdx;
+      mcpToolsRaw = value;
+    } else if (matchFlag(a, "--schema-compat")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--schema-compat",
+        false,
+        "Missing value after --schema-compat (expected: standard | minimal)",
+      );
+      i = nextIdx;
+      const normalizedCompat = value.trim().toLowerCase();
       if (!["standard", "minimal"].includes(normalizedCompat)) {
         throw new Error(
-          `Invalid value after --schema-compat '${next}' (expected: standard | minimal)`,
+          `Invalid value after --schema-compat '${value}' (expected: standard | minimal)`,
         );
       }
       schemaCompat = normalizedCompat;
@@ -289,29 +544,49 @@ function parseArgs(argv) {
       printRules = true;
     } else if (a === "--bin-shim") {
       binShim = true;
-    } else if (a === "--bin-shim-dir" || a.startsWith("--bin-shim-dir=")) {
-      const next = a.startsWith("--bin-shim-dir=")
-        ? a.slice("--bin-shim-dir=".length)
-        : args[i + 1];
-      if (!next || !next.trim() || (!a.startsWith("--bin-shim-dir=") && next.startsWith("-"))) {
-        throw new Error("Missing directory path after --bin-shim-dir");
-      }
-      if (!a.startsWith("--bin-shim-dir=")) i++;
-      binShimDir = path.resolve(expandHomePrefix(next.trim()));
+    } else if (matchFlag(a, "--bin-shim-dir")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--bin-shim-dir",
+        false,
+        "Missing directory path after --bin-shim-dir",
+      );
+      i = nextIdx;
+      binShimDir = path.resolve(expandHomePrefix(value.trim()));
       binShim = true;
-    } else if (a === "--target") {
-      const next = args[i + 1];
-      if (!next || next.startsWith("-")) {
-        throw new Error("Missing directory path after --target");
-      }
-      targetDir = path.resolve(args[++i]);
+    } else if (matchFlag(a, "--target")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--target",
+        false,
+        "Missing directory path after --target",
+      );
+      i = nextIdx;
+      targetDir = path.resolve(value);
     } else if (a === "--project") {
       const next = args[i + 1];
-      if (next && !next.startsWith("-")) {
+      if (next !== undefined && !next.startsWith("-")) {
+        if (!next.trim()) {
+          throw new Error("Missing directory path after --project");
+        }
+        if (CONTROL_CHAR_RE.test(next)) {
+          throw new Error("Invalid control character in value for --project");
+        }
         projectDir = path.resolve(args[++i]);
       } else {
         projectDir = process.cwd();
       }
+    } else if (a.startsWith("--project=")) {
+      const { value } = consumeFlagValue(
+        args,
+        i,
+        "--project",
+        false,
+        "Missing directory path after --project",
+      );
+      projectDir = path.resolve(value);
     } else if (!a.startsWith("-")) {
       positional.push(a);
     } else {
@@ -344,6 +619,8 @@ function parseArgs(argv) {
     skipEnable,
     skipAcp,
     quiet,
+    json,
+    reset,
     showHelp,
     checkOnly,
     promptUpdate,
@@ -353,6 +630,7 @@ function parseArgs(argv) {
     intervalHours,
     channel,
     repoUrl,
+    clearRepoUrl,
     editsFormat,
     toolLoading,
     mcpHost,
@@ -364,6 +642,103 @@ function parseArgs(argv) {
   };
 }
 
+function validateCommandOptions(opts) {
+  if (!KNOWN_COMMANDS.has(opts.command)) {
+    throw new Error(`Unknown command: ${opts.command}. Run with --help for usage.`);
+  }
+
+  if (
+    opts.command !== "mcp-config" &&
+    (opts.mcpHost || opts.mcpToolsRaw !== null || opts.schemaCompat || opts.printRules)
+  ) {
+    throw new Error(
+      "--host, --tools, --schema-compat, and --rules are only supported with the 'mcp-config' command.",
+    );
+  }
+
+  const updateOnlyFlags = [];
+  if (opts.checkOnly) updateOnlyFlags.push("--check");
+  if (opts.promptUpdate) updateOnlyFlags.push("--prompt");
+  if (opts.skipVersion) updateOnlyFlags.push("--skip-version");
+  if (opts.force) updateOnlyFlags.push("--force");
+  if (updateOnlyFlags.length > 0 && opts.command !== "update") {
+    throw new Error(
+      `${updateOnlyFlags.join(", ")} ${updateOnlyFlags.length === 1 ? "is" : "are"} only supported with the 'update' command.`,
+    );
+  }
+  if (opts.command === "update") {
+    if (opts.promptUpdate && opts.checkOnly) {
+      throw new Error("--prompt cannot be combined with --check.");
+    }
+    if (opts.skipVersion && (opts.checkOnly || opts.promptUpdate || opts.force)) {
+      throw new Error(
+        "--skip-version cannot be combined with --check, --prompt, or --force.",
+      );
+    }
+  }
+
+  if (opts.reset && opts.command !== "config") {
+    throw new Error("--reset is only supported with the 'config' command.");
+  }
+
+  const configMutationFlags = [];
+  if (opts.autoUpdate) configMutationFlags.push("--auto-update");
+  if (opts.intervalHours !== null) configMutationFlags.push("--interval");
+  if (opts.channel) configMutationFlags.push("--channel");
+  if (opts.repoUrl || opts.clearRepoUrl) configMutationFlags.push("--repo");
+  if (opts.editsFormat) configMutationFlags.push("--edits-format");
+
+  if (
+    configMutationFlags.length > 0 &&
+    !["install", "update", "config"].includes(opts.command)
+  ) {
+    throw new Error(
+      `${configMutationFlags.join(", ")} ${configMutationFlags.length === 1 ? "is" : "are"} only supported with 'install', 'update', or 'config'.`,
+    );
+  }
+  if (
+    opts.toolLoading &&
+    !["install", "update", "config", "mcp-config"].includes(opts.command)
+  ) {
+    throw new Error(
+      "--tool-loading is only supported with 'install', 'update', 'config', or 'mcp-config'.",
+    );
+  }
+  if (opts.reset && (configMutationFlags.length > 0 || opts.toolLoading)) {
+    throw new Error(
+      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading).",
+    );
+  }
+
+  if (opts.useLink && opts.command !== "install") {
+    throw new Error("--link is only supported with the 'install' command.");
+  }
+  if (opts.skipEnable && opts.command !== "install" && opts.command !== "uninstall") {
+    throw new Error(
+      "--no-enable is only supported with the 'install' or 'uninstall' commands.",
+    );
+  }
+  if (
+    opts.skipAcp &&
+    !["install", "update", "config", "uninstall", "status", "doctor"].includes(opts.command)
+  ) {
+    throw new Error("--no-acp is not supported with the 'mcp-config' command.");
+  }
+  if (opts.json && !["doctor", "status", "config"].includes(opts.command)) {
+    throw new Error(
+      "--json is only supported with the 'doctor', 'status', or 'config' commands.",
+    );
+  }
+  if (
+    (opts.binShim || opts.binShimDir) &&
+    !["install", "update", "status", "doctor", "uninstall"].includes(opts.command)
+  ) {
+    throw new Error(
+      "--bin-shim and --bin-shim-dir are only supported with install, update, status, doctor, and uninstall.",
+    );
+  }
+}
+
 function printHelp() {
   console.log(`agy-fast installer
 
@@ -373,20 +748,20 @@ Usage:
 Commands:
   install      Install agy-fast plugin (default)
   update       Check for and apply plugin updates from GitHub releases
-  config       View or persist auto-update preferences
+  config       View, persist, or reset preferences
   mcp-config   Print standard MCP JSON config snippet (or generic rules via --rules)
   uninstall    Remove installed agy-fast plugin
   status       Check installation and run live health checks
   doctor       Alias for status
   mcp          Start standalone MCP stdio server (forwards extra args)
 
-Options:
+Options (all value flags accept both '--flag value' and '--flag=value'):
   --project [dir]               Install/update <dir>/.agents/plugins/agy-fast
   --target <dir>                Use a custom plugin directory
-  --link                        Create a symlink to this repository (dev mode)
-  --bin-shim                    (install/update) Expose agy-fast & agy-fast-mcp in an existing user PATH dir (e.g. ~/.local/bin)
+  --link                        (install) Create a symlink to this repository (dev mode)
+  --bin-shim                    (install, update) Expose agy-fast & agy-fast-mcp in an existing user PATH dir (e.g. ~/.local/bin)
   --bin-shim-dir <dir>          Install, inspect, or remove bin shims in <dir> (implies --bin-shim)
-  --no-enable                   Skip running 'agy plugin enable agy-fast'
+  --no-enable                   (install, uninstall) Skip running 'agy plugin enable/disable'
   --no-acp                      Skip syncing isolated T3 Code ACP / GEMINI_HOME profiles
   --check                       (update) Check for newer versions without applying
   --prompt, --interactive, -i   (update) Check GitHub and ask before updating ([y]es/[n]o/[s]kip)
@@ -395,10 +770,12 @@ Options:
   --auto-update notify|auto|off Configure background update mode (default notify)
   --interval <hours>            Configure background check interval in hours (default 4)
   --channel release|main        Configure update channel (default release)
-  --repo <url>                  Override git repository URL for updates
+  --repo <url|default>          Override git repository URL ('default'/'none'/'clear' resets)
   --edits-format auto|array|string
                                 Configure apply_edits.edits schema preference (default auto)
   --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default eager)
+  --reset                       (config) Clear persisted preferences in config.json
+  --json                        (doctor, status, config) Emit structured JSON output
   --host <target>               (mcp-config) Target JSON format: mcp-only | json | generic | antigravity
   --schema-compat standard|minimal
                                 (mcp-config) Include --schema-compat=minimal in emitted args
@@ -2029,9 +2406,16 @@ async function inspectLocalAntigravityStorage() {
 async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
   const deadlineMs = Date.now() + HOST_HYGIENE_SCAN_BUDGET_MS;
   const home = getHomeDir();
-  const geminiRoot = process.env.GEMINI_HOME?.trim()
-    ? path.resolve(expandHomePath(process.env.GEMINI_HOME.trim()))
-    : path.join(home, ".gemini");
+  const defaultGeminiRoot = path.join(home, ".gemini");
+  const customGeminiHomeRaw = process.env.GEMINI_HOME?.trim() || "";
+  const geminiRoot = customGeminiHomeRaw
+    ? path.resolve(expandHomePath(customGeminiHomeRaw))
+    : defaultGeminiRoot;
+  const isCustomGeminiHome =
+    Boolean(customGeminiHomeRaw) &&
+    toComparePath(await canonicalizeExistingPath(geminiRoot)) !==
+      toComparePath(await canonicalizeExistingPath(defaultGeminiRoot));
+  const globalRulePrefix = isCustomGeminiHome ? "$GEMINI_HOME" : "~/.gemini";
 
   // 1. Check workspace & global rule files against Antigravity 24,000 B cap
   //    (verified on Desktop v2.34-v2.36 / CLI v1.5.x, rules.go:736)
@@ -2070,7 +2454,7 @@ async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
   }
   for (const globalName of ["AGENTS.md", "GEMINI.md"]) {
     ruleCandidates.push({
-      label: `~/.gemini/${globalName}`,
+      label: `${globalRulePrefix}/${globalName}`,
       filePath: path.join(geminiRoot, globalName),
     });
   }
@@ -2181,51 +2565,146 @@ async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
 }
 
 async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
+  const emitJson = Boolean(doctorOpts.json);
+  const printText = !quiet && !emitJson;
   const nodeVer = checkNodeVersion();
   const hasRg = hasCommand("rg", ["--version"]);
   const hasAgy = hasCommand("agy", ["--version"]);
-  const exists = await pathExists(targetDir);
+  const dstLstat = await lstatSafe(targetDir);
 
   const report = {
+    ok: false,
     nodeVersion: nodeVer,
     ripgrep: hasRg,
     agyCli: hasAgy,
     targetDir,
-    installed: exists,
+    installed: Boolean(dstLstat),
+    brokenSymlink: false,
+    notDirectory: false,
+    error: null,
+    mcpError: null,
+    hookError: null,
+    version: null,
     mcpTools: [],
     hookLatencyMs: null,
     hookBytes: null,
+    toolLoading: null,
+    hostCompat: null,
+    updater: null,
     agyValidated: null,
+    isolatedProfiles: [],
+    binShims: [],
     localStorage: null,
     hostHygiene: null,
   };
 
-  if (!exists) {
-    if (!quiet) {
+  if (!dstLstat) {
+    if (emitJson) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else if (printText) {
       console.log(`agy-fast is not installed at: ${targetDir}`);
+    }
+    return { ok: false, report };
+  }
+
+  let dstStat = null;
+  let dstStatErr = null;
+  try {
+    dstStat = await fs.stat(targetDir);
+  } catch (err) {
+    dstStatErr = err;
+  }
+
+  if (!dstStat) {
+    const isSymlink = dstLstat.isSymbolicLink();
+    let linkTarget = "";
+    if (isSymlink) {
+      try {
+        linkTarget = await fs.readlink(targetDir);
+      } catch {
+        // Ignore readlink failure
+      }
+      report.brokenSymlink = true;
+      report.error = linkTarget
+        ? `Broken symlink at ${targetDir} -> ${linkTarget} (${dstStatErr?.code || "target missing"})`
+        : `Broken symlink at ${targetDir} (${dstStatErr instanceof Error ? dstStatErr.message : String(dstStatErr || "target missing")})`;
+    } else {
+      report.error = `Cannot access ${targetDir}: ${dstStatErr instanceof Error ? dstStatErr.message : String(dstStatErr)}`;
+    }
+    if (emitJson) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else if (printText) {
+      console.log(`agy-fast installation is broken at: ${targetDir}`);
+      console.log(`  - Error       : ${report.error}`);
+    }
+    return { ok: false, report };
+  }
+
+  if (!dstStat.isDirectory()) {
+    report.notDirectory = true;
+    report.error = `Plugin path is not a directory: ${targetDir}`;
+    if (emitJson) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else if (printText) {
+      console.log(`agy-fast installation is invalid at: ${targetDir}`);
+      console.log(`  - Error       : ${report.error}`);
     }
     return { ok: false, report };
   }
 
   const mcpPath = path.join(targetDir, "dist", "mcp-server.mjs");
   const hookPath = path.join(targetDir, "dist", "session-start.mjs");
-  const mcpCheck = await verifyMcpServerLive(mcpPath);
-  const hookCheck = await verifySessionStartLive(hookPath, targetDir);
+  let mcpCheck = { protocolVersion: null, tools: [], applyEditsSchemaType: "unknown" };
+  try {
+    const mcpStat = await fs.stat(mcpPath);
+    if (!mcpStat.isFile()) {
+      report.mcpError = `MCP server entrypoint is not a file: ${mcpPath}`;
+    } else {
+      mcpCheck = await verifyMcpServerLive(mcpPath);
+    }
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      report.mcpError = `Missing MCP server entrypoint: ${mcpPath}`;
+    } else {
+      report.mcpError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  let hookCheck = { durationMs: null, bytes: 0 };
+  try {
+    const hookStat = await fs.stat(hookPath);
+    if (!hookStat.isFile()) {
+      report.hookError = `SessionStart hook entrypoint is not a file: ${hookPath}`;
+    } else {
+      hookCheck = await verifySessionStartLive(hookPath, targetDir);
+    }
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      report.hookError = `Missing SessionStart hook entrypoint: ${hookPath}`;
+    } else {
+      report.hookError = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   report.mcpTools = mcpCheck.tools;
   report.hookLatencyMs = hookCheck.durationMs;
-  report.hookBytes = hookCheck.bytes;
+  report.hookBytes = report.hookError ? null : hookCheck.bytes;
 
   if (hasAgy) {
-    const valRes = spawnCliSync("agy", ["plugin", "validate", "--strict", targetDir], {
-      encoding: "utf8",
-      timeout: 10_000,
-    });
-    report.agyValidated = !valRes.error && valRes.status === 0;
-    report.agyValidateOutput = [valRes.error?.message, valRes.stdout, valRes.stderr]
-      .filter((s) => typeof s === "string" && s.trim())
-      .join("\n")
-      .trim();
+    try {
+      const valRes = spawnCliSync("agy", ["plugin", "validate", "--strict", targetDir], {
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      report.agyValidated = !valRes.error && valRes.status === 0;
+      report.agyValidateOutput = [valRes.error?.message, valRes.stdout, valRes.stderr]
+        .filter((s) => typeof s === "string" && s.trim())
+        .join("\n")
+        .trim();
+    } catch (err) {
+      report.agyValidated = false;
+      report.agyValidateOutput = err instanceof Error ? err.message : String(err);
+    }
   }
 
   const manifest = await readJsonSafe(path.join(targetDir, "plugin.json"));
@@ -2235,32 +2714,13 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const statePath = await getUpdaterStatePath(targetDir);
   const updaterCfg = (await readJsonSafe(path.join(cacheDir, "config.json"))) || {};
   const updaterState = (await readJsonSafe(statePath)) || {};
-  const effectiveAutoMode =
-    process.env.AGY_FAST_AUTO_UPDATE?.trim().toLowerCase() ||
-    updaterCfg.autoUpdate ||
-    "notify";
-  const effectiveInterval =
-    process.env.AGY_FAST_UPDATE_INTERVAL_HOURS?.trim() ||
-    updaterCfg.checkIntervalHours ||
-    4;
-  const effectiveChannel =
-    process.env.AGY_FAST_UPDATE_CHANNEL?.trim().toLowerCase() ||
-    updaterCfg.channel ||
-    "release";
-  const rawEnvEditsFormat = process.env.AGY_FAST_EDITS_FORMAT?.trim().toLowerCase() || "";
-  const validEnvEditsFormat = ["auto", "array", "string"].includes(rawEnvEditsFormat)
-    ? rawEnvEditsFormat
-    : "";
-  const validCfgEditsFormat =
-    typeof updaterCfg.editsFormat === "string" &&
-    ["auto", "array", "string"].includes(updaterCfg.editsFormat.trim().toLowerCase())
-      ? updaterCfg.editsFormat.trim().toLowerCase()
-      : "";
-  const effectiveEditsFormat = validEnvEditsFormat || validCfgEditsFormat || "auto";
-  const effectiveToolLoading =
-    parseToolLoadingValue(process.env.AGY_FAST_TOOL_LOADING || "") ||
-    parseToolLoadingValue(updaterCfg.toolLoading) ||
-    "eager";
+  const { saved, effective, envOverrides } = resolveEffectiveConfig(updaterCfg, process.env);
+  const effectiveAutoMode = effective.autoUpdate;
+  const effectiveInterval = effective.checkIntervalHours;
+  const effectiveChannel = effective.channel;
+  const effectiveRepoUrl = effective.repoUrl;
+  const effectiveEditsFormat = effective.editsFormat;
+  const effectiveToolLoading = effective.toolLoading;
   const installedMcpCfg = await readJsonSafe(path.join(targetDir, "mcp_config.json"));
   const installedToolsMap =
     installedMcpCfg?.mcpServers?.fast?.tools &&
@@ -2270,6 +2730,9 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const eagerToolCount = EXPECTED_MCP_TOOLS.filter(
     (t) => installedToolsMap?.[t]?.eager === true,
   ).length;
+  const toolLoadingMismatch =
+    (effectiveToolLoading === "lazy" && eagerToolCount > 0) ||
+    (effectiveToolLoading === "eager" && eagerToolCount < EXPECTED_MCP_TOOLS.length);
   const rawHostOverride = process.env.AGY_FAST_HOST?.trim() || "";
   const validHostOverride =
     /^(?:cli|desktop|app|antigravity|ide|unknown)(?:[@\-/\s]v?\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)?$/i.test(
@@ -2287,6 +2750,63 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
         ),
       )
     : [];
+
+  const availCmp = updaterState.availableVersion
+    ? compareSemverSimple(updaterState.availableVersion, installedVersion)
+    : null;
+  const hasFreshSemverUpdate =
+    Boolean(updaterState.availableVersion) && (availCmp === null || availCmp > 0);
+  const skipCmp = updaterState.skippedVersion
+    ? compareSemverSimple(updaterState.skippedVersion, installedVersion)
+    : null;
+  const hasActiveSkip =
+    Boolean(updaterState.skippedVersion) && (skipCmp === null || skipCmp > 0);
+  const hasMainUpdate =
+    !updaterState.availableVersion &&
+    Boolean(updaterState.availableCommit) &&
+    updaterState.availableCommit !== updaterState.lastAppliedCommit;
+  const hasUnskippedSemverUpdate =
+    hasFreshSemverUpdate &&
+    (!hasActiveSkip || updaterState.availableVersion !== updaterState.skippedVersion);
+  const updaterEnvOverrides = Object.fromEntries(
+    Object.entries(envOverrides).filter(([k]) =>
+      ["autoUpdate", "checkIntervalHours", "channel", "repoUrl"].includes(k),
+    ),
+  );
+
+  report.version = installedVersion;
+  report.toolLoading = {
+    effective: effectiveToolLoading,
+    saved: saved.toolLoading,
+    eagerCount: eagerToolCount,
+    expectedCount: EXPECTED_MCP_TOOLS.length,
+    mismatch: toolLoadingMismatch,
+    ...(envOverrides.toolLoading ? { envOverride: envOverrides.toolLoading } : {}),
+  };
+  report.hostCompat = {
+    editsFormat: effectiveEditsFormat,
+    activeEditsSchemaType: mcpCheck.applyEditsSchemaType,
+    host: hostEnvLabel,
+    ...(envOverrides.editsFormat ? { envOverride: envOverrides.editsFormat } : {}),
+  };
+  report.updater = {
+    mode: effectiveAutoMode,
+    intervalHours: effectiveInterval,
+    channel: effectiveChannel,
+    repoUrl: effectiveRepoUrl,
+    isCustomRepo: effectiveRepoUrl !== DEFAULT_REPO_URL,
+    envOverrides: updaterEnvOverrides,
+    lastCheckAt: updaterState.lastCheckAt || null,
+    availableVersion: hasUnskippedSemverUpdate ? updaterState.availableVersion : null,
+    availableRef: hasMainUpdate ? updaterState.availableRef || "main" : null,
+    availableCommit: hasMainUpdate ? updaterState.availableCommit : null,
+    availableReleaseUrl:
+      (hasUnskippedSemverUpdate || hasMainUpdate) && updaterState.availableReleaseUrl
+        ? updaterState.availableReleaseUrl
+        : null,
+    skippedVersion: hasActiveSkip ? updaterState.skippedVersion : null,
+    lastError: updaterState.lastError || null,
+  };
   report.isolatedProfiles = isolatedProfiles;
   report.localStorage = doctorOpts.checkStorage
     ? await inspectLocalAntigravityStorage()
@@ -2300,12 +2820,39 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     : await collectBinShimStatuses(targetDir, doctorOpts.binShimDir || "");
   report.binShims = binShims;
 
+  const isSymlinkInstall = dstLstat.isSymbolicLink();
+  const isGitCloneInstall =
+    !isSymlinkInstall && (await pathExists(path.join(targetDir, ".git")));
+  const installKind = isSymlinkInstall ? "symlink" : isGitCloneInstall ? "git-clone" : "copied";
+  const isNonGlobalTarget =
+    (await canonicalizeEntryComparePath(targetDir)) !==
+    (await canonicalizeEntryComparePath(getGlobalPluginDir()));
+
   const missingTools = EXPECTED_MCP_TOOLS.filter((t) => !mcpCheck.tools.includes(t));
   const hasAllExpectedTools = missingTools.length === 0;
   const hasLocalRules =
     report.agyValidated === false ? await hasLocalRuleFiles(targetDir) : false;
+  const hasBrokenIsolated = isolatedProfiles.some((iso) => iso.status === "broken");
+  const hasBrokenBinShims =
+    Boolean(doctorOpts.checkBinShims) &&
+    binShims.some((b) => b.status === "broken");
+  const probeErrors = [report.mcpError, report.hookError].filter(Boolean);
+  if (probeErrors.length > 0) {
+    report.error = probeErrors.join("; ");
+  }
+  const ok =
+    !report.mcpError &&
+    !report.hookError &&
+    hasAllExpectedTools &&
+    hookCheck.bytes > 0 &&
+    !hasBrokenIsolated &&
+    !hasBrokenBinShims &&
+    (report.agyValidated === null || report.agyValidated === true);
+  report.ok = ok;
 
-  if (!quiet) {
+  if (emitJson) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else if (printText) {
     console.log("agy-fast health check:");
     console.log(`  - Plugin path : ${targetDir}`);
     console.log(`  - Version     : v${installedVersion}`);
@@ -2315,40 +2862,52 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     );
     console.log(
       `  - MCP server  : ${
-        hasAllExpectedTools
-          ? `OK (${mcpCheck.tools.length} tools: ${mcpCheck.tools.join(", ")})`
-          : `FAILED (missing: ${missingTools.join(", ")}; found: ${mcpCheck.tools.join(", ") || "none"})`
+        report.mcpError
+          ? `FAILED (${report.mcpError})`
+          : hasAllExpectedTools
+            ? `OK (${mcpCheck.tools.length} tools: ${mcpCheck.tools.join(", ")})`
+            : `FAILED (missing: ${missingTools.join(", ")}; found: ${mcpCheck.tools.join(", ") || "none"})`
       }`,
     );
     console.log(
       `  - Tool loading: ${effectiveToolLoading} (${eagerToolCount}/${EXPECTED_MCP_TOOLS.length} tools eager in mcp_config.json)`,
     );
+    if (toolLoadingMismatch) {
+      const installerScriptPath = path.join(targetDir, "scripts", "install.mjs");
+      const targetFlag = isNonGlobalTarget ? ` --target "${targetDir}"` : "";
+      if (envOverrides.toolLoading) {
+        if (installKind === "symlink" || installKind === "git-clone") {
+          console.log(
+            `      Hint: AGY_FAST_TOOL_LOADING=${effectiveToolLoading} differs from mcp_config.json (${installKind} install is not rewritten automatically; unset env or edit mcp_config.json manually).`,
+          );
+        } else {
+          console.log(
+            `      Hint: AGY_FAST_TOOL_LOADING=${effectiveToolLoading} overrides mcp_config.json; unset it or run 'node "${installerScriptPath}" config --tool-loading ${effectiveToolLoading}${targetFlag}' to persist & sync.`,
+          );
+        }
+      } else if (installKind === "symlink" || installKind === "git-clone") {
+        console.log(
+          `      Hint: toolLoading='${effectiveToolLoading}' differs from mcp_config.json (skipped automatic rewrite for ${installKind} install; edit mcp_config.json manually or reinstall as a copied install).`,
+        );
+      } else {
+        console.log(
+          `      Hint: run 'node "${installerScriptPath}" config --tool-loading ${effectiveToolLoading}${targetFlag}' to sync mcp_config.json.`,
+        );
+      }
+    }
     console.log(
       `  - Host compat : editsFormat=${effectiveEditsFormat} (active edits schema: ${mcpCheck.applyEditsSchemaType}; host=${hostEnvLabel})`,
     );
     console.log(
-      `  - SessionStart: ${hookCheck.bytes > 0 ? "OK" : "EMPTY (FAILED)"} (${hookCheck.durationMs}ms, ${hookCheck.bytes} bytes)`,
+      `  - SessionStart: ${
+        report.hookError
+          ? `FAILED (${report.hookError})`
+          : `${hookCheck.bytes > 0 ? "OK" : "EMPTY (FAILED)"} (${hookCheck.durationMs}ms, ${hookCheck.bytes} bytes)`
+      }`,
     );
-    const availCmp = updaterState.availableVersion
-      ? compareSemverSimple(updaterState.availableVersion, installedVersion)
-      : null;
-    const hasFreshSemverUpdate =
-      Boolean(updaterState.availableVersion) && (availCmp === null || availCmp > 0);
-    const skipCmp = updaterState.skippedVersion
-      ? compareSemverSimple(updaterState.skippedVersion, installedVersion)
-      : null;
-    const hasActiveSkip =
-      Boolean(updaterState.skippedVersion) && (skipCmp === null || skipCmp > 0);
-    const hasMainUpdate =
-      !updaterState.availableVersion &&
-      Boolean(updaterState.availableCommit) &&
-      updaterState.availableCommit !== updaterState.lastAppliedCommit;
 
     const checkParts = [];
-    if (
-      hasFreshSemverUpdate &&
-      (!hasActiveSkip || updaterState.availableVersion !== updaterState.skippedVersion)
-    ) {
+    if (hasUnskippedSemverUpdate) {
       checkParts.push(`update available: v${updaterState.availableVersion}`);
     } else if (hasMainUpdate) {
       checkParts.push(
@@ -2369,9 +2928,11 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     console.log(
       `  - Auto-update : ${effectiveAutoMode} (interval: ${effectiveInterval}h, channel: ${effectiveChannel}; ${checkParts.join("; ")})`,
     );
+    if (effectiveRepoUrl !== DEFAULT_REPO_URL) {
+      console.log(`      Repo   : ${effectiveRepoUrl}`);
+    }
     if (
-      (hasFreshSemverUpdate || hasMainUpdate) &&
-      (!hasActiveSkip || updaterState.availableVersion !== updaterState.skippedVersion) &&
+      (hasUnskippedSemverUpdate || hasMainUpdate) &&
       updaterState.availableReleaseUrl
     ) {
       console.log(`      Release: ${updaterState.availableReleaseUrl}`);
@@ -2494,16 +3055,6 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     }
   }
 
-  const hasBrokenIsolated = isolatedProfiles.some((iso) => iso.status === "broken");
-  const hasBrokenBinShims =
-    Boolean(doctorOpts.checkBinShims) &&
-    binShims.some((b) => b.status === "broken");
-  const ok =
-    hasAllExpectedTools &&
-    hookCheck.bytes > 0 &&
-    !hasBrokenIsolated &&
-    !hasBrokenBinShims &&
-    (report.agyValidated === null || report.agyValidated === true);
   return { ok, report };
 }
 
@@ -2640,17 +3191,20 @@ async function runInstall(opts) {
     opts.intervalHours !== null ||
     opts.channel ||
     opts.repoUrl ||
+    opts.clearRepoUrl ||
     opts.editsFormat ||
     opts.toolLoading
   ) {
     const patch = {};
+    const deleteKeys = [];
     if (opts.autoUpdate) patch.autoUpdate = opts.autoUpdate;
     if (opts.intervalHours !== null) patch.checkIntervalHours = opts.intervalHours;
     if (opts.channel) patch.channel = opts.channel;
     if (opts.repoUrl) patch.repoUrl = opts.repoUrl;
+    if (opts.clearRepoUrl) deleteKeys.push("repoUrl");
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
-    await writeUpdaterConfigFile(patch);
+    await writeUpdaterConfigFile(patch, { deleteKeys });
   }
 
   let shimInstallRes = null;
@@ -2683,52 +3237,115 @@ async function runInstall(opts) {
 }
 
 async function runConfig(opts) {
-  const patch = {};
-  if (opts.autoUpdate) patch.autoUpdate = opts.autoUpdate;
-  if (opts.intervalHours !== null) patch.checkIntervalHours = opts.intervalHours;
-  if (opts.channel) patch.channel = opts.channel;
-  if (opts.repoUrl) patch.repoUrl = opts.repoUrl;
-  if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
-  if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
-
   let cfgPath = path.join(getUpdaterCacheDir(), "config.json");
+  const prevCfg = (await readJsonSafe(cfgPath)) || {};
+  const prevRepoUrl = parseRepoUrlValue(prevCfg.repoUrl);
+  const clearedCustomRepo =
+    Boolean(prevRepoUrl) &&
+    prevRepoUrl !== DEFAULT_REPO_URL &&
+    (opts.reset || opts.clearRepoUrl);
+
   let cfg;
-  if (Object.keys(patch).length > 0) {
-    const res = await writeUpdaterConfigFile(patch);
+  if (opts.reset) {
+    const res = await writeUpdaterConfigFile({}, { deleteKeys: CONFIG_PREFERENCE_KEYS });
     cfgPath = res.cfgPath;
     cfg = res.config;
   } else {
-    cfg = (await readJsonSafe(cfgPath)) || {};
+    const patch = {};
+    const deleteKeys = [];
+    if (opts.autoUpdate) patch.autoUpdate = opts.autoUpdate;
+    if (opts.intervalHours !== null) patch.checkIntervalHours = opts.intervalHours;
+    if (opts.channel) patch.channel = opts.channel;
+    if (opts.repoUrl) patch.repoUrl = opts.repoUrl;
+    if (opts.clearRepoUrl) deleteKeys.push("repoUrl");
+    if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
+    if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
+
+    if (Object.keys(patch).length > 0 || deleteKeys.length > 0) {
+      const res = await writeUpdaterConfigFile(patch, { deleteKeys });
+      cfgPath = res.cfgPath;
+      cfg = res.config;
+    } else {
+      cfg = prevCfg;
+    }
   }
 
+  const { effective, envOverrides } = resolveEffectiveConfig(cfg, process.env);
+  const resolvedDst = path.resolve(opts.targetDir);
+
   let appliedToolLoadingNote = "";
-  if (opts.toolLoading) {
-    const resolvedDst = path.resolve(opts.targetDir);
-    const applyRes = await applyToolLoadingToCopiedPluginDir(resolvedDst, opts.toolLoading);
+  const targetToolLoading = opts.toolLoading || (opts.reset ? effective.toolLoading : "");
+  if (targetToolLoading) {
+    const applyRes = await applyToolLoadingToCopiedPluginDir(resolvedDst, targetToolLoading);
     if (applyRes.applied) {
       const isGlobalTarget = !opts.isProject && !opts.isCustomTarget;
       if (isGlobalTarget && !opts.skipAcp) {
         const isolatedTargets = await discoverIsolatedPluginDirs(resolvedDst);
         for (const iso of isolatedTargets) {
-          await applyToolLoadingToCopiedPluginDir(iso.pluginDir, opts.toolLoading);
+          await applyToolLoadingToCopiedPluginDir(iso.pluginDir, targetToolLoading);
         }
       }
-      appliedToolLoadingNote = `Applied '${opts.toolLoading}' mode to ${path.join(resolvedDst, "mcp_config.json")} (start a new session to take effect).`;
+      appliedToolLoadingNote = `Applied '${targetToolLoading}' mode to ${path.join(resolvedDst, "mcp_config.json")} (start a new session to take effect).`;
     } else if (applyRes.reason === "symlink" || applyRes.reason === "git-clone") {
-      appliedToolLoadingNote = `Saved toolLoading='${opts.toolLoading}' in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is a ${applyRes.reason}; edit manually or reinstall as a copied install).`;
+      appliedToolLoadingNote = opts.reset
+        ? `Reset toolLoading to '${targetToolLoading}' in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is a ${applyRes.reason}; edit manually or reinstall as a copied install).`
+        : `Saved toolLoading='${targetToolLoading}' in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is a ${applyRes.reason}; edit manually or reinstall as a copied install).`;
+    } else if (applyRes.reason === "missing") {
+      appliedToolLoadingNote = opts.reset
+        ? `Reset toolLoading to '${targetToolLoading}' in config.json (plugin not yet installed at ${resolvedDst}; will apply on next install/update).`
+        : `Saved toolLoading='${targetToolLoading}' in config.json (plugin not yet installed at ${resolvedDst}; will apply on next install/update).`;
+    } else if (applyRes.reason === "invalid-mcp-config") {
+      appliedToolLoadingNote = opts.reset
+        ? `Reset toolLoading to '${targetToolLoading}' in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is missing or invalid).`
+        : `Saved toolLoading='${targetToolLoading}' in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is missing or invalid).`;
     }
   }
 
-  if (!opts.quiet) {
-    console.log(`agy-fast updater config (${cfgPath}):`);
-    console.log(`  - autoUpdate        : ${cfg.autoUpdate || "notify"}`);
-    console.log(`  - checkIntervalHours: ${cfg.checkIntervalHours || 4}`);
-    console.log(`  - channel           : ${cfg.channel || "release"}`);
-    console.log(`  - repoUrl           : ${cfg.repoUrl || "https://github.com/INK-Q/agy-fast.git"}`);
-    console.log(`  - editsFormat       : ${cfg.editsFormat || "auto"}`);
-    console.log(`  - toolLoading       : ${cfg.toolLoading || "eager"}`);
+  let tagPinNote = "";
+  if (clearedCustomRepo) {
+    const statePath = await getUpdaterStatePath(resolvedDst);
+    const updaterState = await readJsonSafe(statePath);
+    const knownTags =
+      updaterState?.knownTagCommits &&
+      typeof updaterState.knownTagCommits === "object" &&
+      !Array.isArray(updaterState.knownTagCommits)
+        ? Object.keys(updaterState.knownTagCommits)
+        : [];
+    if (knownTags.length > 0) {
+      tagPinNote = `Note: ${knownTags.length} existing tag pin(s) remain in ${statePath}; remove or edit that file if switching between repositories with diverged release tags.`;
+    }
+  }
+
+  if (opts.json) {
+    const payload = {
+      configPath: cfgPath,
+      saved: cfg,
+      effective,
+      envOverrides,
+      ...(appliedToolLoadingNote ? { appliedToolLoadingNote } : {}),
+      ...(tagPinNote ? { tagPinNote } : {}),
+    };
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+  } else if (!opts.quiet) {
+    const envNote = (key) =>
+      envOverrides[key] ? ` (overridden by ${envOverrides[key]} env)` : "";
+    console.log(`agy-fast config (${cfgPath}):`);
+    console.log(`  - autoUpdate        : ${effective.autoUpdate}${envNote("autoUpdate")}`);
+    console.log(
+      `  - checkIntervalHours: ${effective.checkIntervalHours}${envNote("checkIntervalHours")}`,
+    );
+    console.log(`  - channel           : ${effective.channel}${envNote("channel")}`);
+    console.log(`  - repoUrl           : ${effective.repoUrl}${envNote("repoUrl")}`);
+    console.log(`  - editsFormat       : ${effective.editsFormat}${envNote("editsFormat")}`);
+    console.log(`  - toolLoading       : ${effective.toolLoading}${envNote("toolLoading")}`);
+    if (opts.reset) {
+      console.log("  Reset persisted preferences in config.json.");
+    }
     if (appliedToolLoadingNote) {
       console.log(`  ${appliedToolLoadingNote}`);
+    }
+    if (tagPinNote) {
+      console.log(`  ${tagPinNote}`);
     }
   }
 }
@@ -2827,7 +3444,11 @@ async function runUpdate(opts) {
 
   const baseArgs = ["--plugin-dir", resolvedDst];
   if (opts.channel) baseArgs.push("--channel", opts.channel);
-  if (opts.repoUrl) baseArgs.push("--repo", opts.repoUrl);
+  if (opts.repoUrl) {
+    baseArgs.push("--repo", opts.repoUrl);
+  } else if (opts.clearRepoUrl) {
+    baseArgs.push("--repo", DEFAULT_REPO_URL);
+  }
 
   const installerScriptPath = path.join(resolvedDst, "scripts", "install.mjs");
   let parsed = null;
@@ -3323,6 +3944,16 @@ async function runMcpConfig(opts) {
   process.stdout.write(renderMcpConfigSnippet(host, entry.posix, opts, tools));
 }
 
+let parsedJsonErrorMode = null;
+
+function wantsJsonErrorFallback(argv) {
+  if (parsedJsonErrorMode !== null) return parsedJsonErrorMode;
+  const args = argv.slice(2);
+  if (!args.includes("--json")) return false;
+  const firstCmd = args.find((a) => KNOWN_COMMANDS.has(a));
+  return firstCmd === "doctor" || firstCmd === "status" || firstCmd === "config";
+}
+
 async function main() {
   if (process.argv[2] === "mcp") {
     const mcpServerPath = path.join(REPO_ROOT, "dist", "mcp-server.mjs");
@@ -3342,23 +3973,9 @@ async function main() {
     return;
   }
 
-  if (
-    opts.command !== "mcp-config" &&
-    (opts.mcpHost || opts.mcpToolsRaw !== null || opts.schemaCompat || opts.printRules)
-  ) {
-    throw new Error(
-      "--host, --tools, --schema-compat, and --rules are only supported with the 'mcp-config' command.",
-    );
-  }
-
-  if (
-    (opts.binShim || opts.binShimDir) &&
-    !["install", "update", "status", "doctor", "uninstall"].includes(opts.command)
-  ) {
-    throw new Error(
-      "--bin-shim and --bin-shim-dir are only supported with install, update, status, doctor, and uninstall.",
-    );
-  }
+  parsedJsonErrorMode =
+    Boolean(opts.json) && ["doctor", "status", "config"].includes(opts.command);
+  validateCommandOptions(opts);
 
   switch (opts.command) {
     case "install":
@@ -3387,6 +4004,7 @@ async function main() {
         binShimDir: opts.binShimDir,
         checkBinShims: true,
         skipBinShims: Boolean(opts.isProject && !opts.binShimDir),
+        json: opts.json,
       });
       if (!ok) process.exitCode = 1;
       break;
@@ -3422,7 +4040,11 @@ export {
 
 if (isDirectExecution()) {
   main().catch((err) => {
-    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
+    const msg = err instanceof Error ? err.message : String(err);
+    if (wantsJsonErrorFallback(process.argv)) {
+      process.stdout.write(`${JSON.stringify({ ok: false, error: msg }, null, 2)}\n`);
+    }
+    console.error(`Error: ${msg}`);
+    process.exitCode = 1;
   });
 }

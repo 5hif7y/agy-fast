@@ -1579,4 +1579,84 @@ rl.on("line", (line) => {
     assert.match(hijackedCheck.message, /possible tag hijack or force re-tag/i);
     assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
   });
+
+  it("accepts --flag=value in dist/updater.mjs while strictly rejecting empty, leading-dash, and control-char values as JSON errors", async () => {
+    const eqHome = path.join(rootTmp, "home-eq-flags");
+    const pluginDir = path.join(eqHome, ".gemini", "config", "plugins", "agy-fast");
+    const cacheDir = path.join(eqHome, ".gemini", "cache", "agy-fast");
+    await copyRuntimeFixture(pluginDir, "0.2.0", "release-0.2.0");
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: eqHome,
+      USERPROFILE: eqHome,
+      AGY_FAST_CACHE_DIR: cacheDir,
+    };
+    delete env.GEMINI_HOME;
+    delete env.ANTIGRAVITY_APP_DATA_DIR;
+    delete env.AGY_FAST_REPO;
+
+    // 1. Valid --flag=value across --plugin-dir, --channel, --repo, and --skip-version
+    const checkOut = execFileSync(
+      process.execPath,
+      [
+        UPDATER_DIST,
+        "--check",
+        "--json",
+        `--plugin-dir=${pluginDir}`,
+        "--channel=release",
+        `--repo=${originRepoUrl}`,
+      ],
+      { env, encoding: "utf8" },
+    );
+    const checkParsed = JSON.parse(checkOut) as { status?: string; latestVersion?: string };
+    assert.equal(checkParsed.status, "available");
+    assert.equal(checkParsed.latestVersion, "0.3.0");
+
+    const skipOut = execFileSync(
+      process.execPath,
+      [UPDATER_DIST, "--json", `--plugin-dir=${pluginDir}`, "--skip-version=0.3.0"],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(JSON.parse(skipOut).status, "skipped-version");
+    assert.equal((await readUpdateState(env, pluginDir)).skippedVersion, "0.3.0");
+
+    // 2. Reject empty, missing/leading-dash, control-char, and invalid values with JSON error envelope
+    for (const badArgs of [
+      ["--plugin-dir=", "--json"],
+      ["--channel=", "--json"],
+      ["--channel=bogus", "--json"],
+      ["--repo=", "--json"],
+      ["--repo=--upload-pack=evil", "--json"],
+      ["--repo=https://example.com/a\nfoo", "--json"],
+      ["--skip-version=", "--json"],
+      ["--skip-version=-0.3.0", "--json"],
+      ["--plugin-dir", "--json"],
+      ["--channel", "--json"],
+      ["--repo", "--json"],
+    ]) {
+      let exitCode = 0;
+      let stdout = "";
+      try {
+        stdout = execFileSync(process.execPath, [UPDATER_DIST, ...badArgs], {
+          env,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (err: unknown) {
+        const e = err as { status?: number; stdout?: string };
+        exitCode = e.status ?? 1;
+        stdout = e.stdout ?? "";
+      }
+      assert.notEqual(exitCode, 0, `Expected non-zero exit for ${badArgs.join(" ")}`);
+      const parsed = JSON.parse(stdout.trim()) as {
+        status?: string;
+        message?: string;
+        error?: string;
+      };
+      assert.equal(parsed.status, "error");
+      assert.ok(parsed.message && parsed.message.length > 0);
+      assert.ok(parsed.error && parsed.error.length > 0);
+    }
+  });
 });
