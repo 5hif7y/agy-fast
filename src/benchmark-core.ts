@@ -3711,27 +3711,36 @@ export function formatUsageSplitMarkdown(split: UsageSplitMetrics): string {
     `| Multimodal >=180k turns (media) | ${fmtSplitMultimodal(overall)} | ${fmtSplitMultimodal(wo)} | ${fmtSplitMultimodal(wf)} | - |`,
   ];
 
-  const mainSplit = split.bySessionKind?.main;
-  if (hasMixedSessionKinds && mainSplit && mainSplit.overall.sessions > 0) {
-    const mo = mainSplit.overall;
-    const mwo = mainSplit.withoutAgyFast;
-    const mwf = mainSplit.withAgyFast;
+  const appendSessionKindTable = (
+    heading: string,
+    bucket: UsageSplitBucket | undefined,
+  ): void => {
+    if (!hasMixedSessionKinds || !bucket || bucket.overall.sessions <= 0) return;
+    const ko = bucket.overall;
+    const kwo = bucket.withoutAgyFast;
+    const kwf = bucket.withAgyFast;
+    const delta = (before: number, after: number): string =>
+      kwo.sessions > 0 && kwf.sessions > 0 ? formatDelta(before, after) : "-";
     lines.push(
       "",
-      "## Main Sessions Only (Apples-to-Apples)",
+      heading,
       "",
       "| Metric | Overall | Without agy-fast | With agy-fast | With vs Without |",
       "| :--- | ---: | ---: | ---: | ---: |",
-      `| Sessions | ${mo.sessions} | ${mwo.sessions} | ${mwf.sessions} | - |`,
-      `| LLM turns | ${mo.llmTurns} | ${mwo.llmTurns} | ${mwf.llmTurns} | - |`,
-      `| Logical ops (agy-fast avg packing) | ${formatLogicalOpsCell(mo)} | ${mwo.totalLogicalOps} | ${formatLogicalOpsCell(mwf)} | - |`,
-      `| LLM turns / 10 logical ops | ${mo.turnsPer10LogicalOps.toFixed(2)} | ${mwo.turnsPer10LogicalOps.toFixed(2)} | ${mwf.turnsPer10LogicalOps.toFixed(2)} | ${formatDelta(mwo.turnsPer10LogicalOps, mwf.turnsPer10LogicalOps)} |`,
-      `| Effective throughput (tok/s) | ${mo.effectiveTps.toFixed(1)} | ${mwo.effectiveTps.toFixed(1)} | ${mwf.effectiveTps.toFixed(1)} | ${formatDelta(mwo.effectiveTps, mwf.effectiveTps)} |`,
-      `| Average context (tokens) | ${mo.avgContextTokens.toLocaleString("en-US")} | ${mwo.avgContextTokens.toLocaleString("en-US")} | ${mwf.avgContextTokens.toLocaleString("en-US")} | ${formatDelta(mwo.avgContextTokens, mwf.avgContextTokens)} |`,
-      `| Prompt Cache hit rate | ${pct(mo.avgCacheHitRate)} | ${pct(mwo.avgCacheHitRate)} | ${pct(mwf.avgCacheHitRate)} | ${formatDelta(mwo.avgCacheHitRate, mwf.avgCacheHitRate)} |`,
-      `| Turn gaps > 60s | ${pct(mo.over60sGapRatio)} | ${pct(mwo.over60sGapRatio)} | ${pct(mwf.over60sGapRatio)} | ${formatDelta(mwo.over60sGapRatio, mwf.over60sGapRatio)} |`,
+      `| Sessions | ${ko.sessions} | ${kwo.sessions} | ${kwf.sessions} | - |`,
+      `| LLM turns | ${ko.llmTurns} | ${kwo.llmTurns} | ${kwf.llmTurns} | - |`,
+      `| Logical ops (agy-fast avg packing) | ${formatLogicalOpsCell(ko)} | ${kwo.totalLogicalOps} | ${formatLogicalOpsCell(kwf)} | - |`,
+      `| LLM turns / 10 logical ops | ${ko.turnsPer10LogicalOps.toFixed(2)} | ${kwo.turnsPer10LogicalOps.toFixed(2)} | ${kwf.turnsPer10LogicalOps.toFixed(2)} | ${delta(kwo.turnsPer10LogicalOps, kwf.turnsPer10LogicalOps)} |`,
+      `| Effective throughput (tok/s) | ${ko.effectiveTps.toFixed(1)} | ${kwo.effectiveTps.toFixed(1)} | ${kwf.effectiveTps.toFixed(1)} | ${delta(kwo.effectiveTps, kwf.effectiveTps)} |`,
+      `| Average context (tokens) | ${ko.avgContextTokens.toLocaleString("en-US")} | ${kwo.avgContextTokens.toLocaleString("en-US")} | ${kwf.avgContextTokens.toLocaleString("en-US")} | ${delta(kwo.avgContextTokens, kwf.avgContextTokens)} |`,
+      `| Prompt Cache hit rate | ${pct(ko.avgCacheHitRate)} | ${pct(kwo.avgCacheHitRate)} | ${pct(kwf.avgCacheHitRate)} | ${delta(kwo.avgCacheHitRate, kwf.avgCacheHitRate)} |`,
+      `| Turn gaps > 60s | ${pct(ko.over60sGapRatio)} | ${pct(kwo.over60sGapRatio)} | ${pct(kwf.over60sGapRatio)} | ${delta(kwo.over60sGapRatio, kwf.over60sGapRatio)} |`,
     );
-  }
+  };
+
+  appendSessionKindTable("## Main Sessions Only (Apples-to-Apples)", split.bySessionKind?.main);
+  appendSessionKindTable("## Subagent Sessions Only", split.bySessionKind?.subagent);
+  appendSessionKindTable("## Swarm Worker Sessions Only", split.bySessionKind?.swarm);
 
   return lines.join("\n");
 }

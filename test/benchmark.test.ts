@@ -2530,12 +2530,22 @@ describe("benchmark analyzer & CLI", () => {
     assert.equal(split.bySessionKind.swarm.withAgyFast.agyFastLogicalOps, 7);
     assert.equal(split.bySessionKind.swarm.withAgyFast.totalLogicalOps, 8);
 
-    // Verify markdown renders session types, logical ops, turns/10 ops, and Main Sessions Only apples-to-apples table
+    // Verify markdown renders session types, logical ops, turns/10 ops, and per-kind stratified tables
     const md = formatUsageSplitMarkdown(split);
     assert.match(md, /\| Session types \(main \/ subagent \/ swarm\) \| 2 \/ 1 \/ 1 \| 1 \/ 1 \/ 0 \| 1 \/ 0 \/ 1 \| - \|/);
     assert.match(md, /\| Logical ops \(agy-fast avg packing\) \| 30 \(agy-fast: 23, 2\.88x avg\) \| 6 \| 24 \(agy-fast: 23, 2\.88x avg\) \| - \|/);
     assert.match(md, /## Main Sessions Only \(Apples-to-Apples\)/);
     assert.match(md, /\| LLM turns \/ 10 logical ops \| 3\.50 \| 10\.00 \| 1\.88 \| -81\.2% \|/);
+    assert.match(md, /## Subagent Sessions Only/);
+    assert.match(md, /## Swarm Worker Sessions Only/);
+    // Single-sided subagent/swarm buckets must render "-" instead of misleading -100.0%/n/a deltas
+    const subagentSection = md.slice(md.indexOf("## Subagent Sessions Only"), md.indexOf("## Swarm Worker Sessions Only"));
+    assert.match(subagentSection, /\| Sessions \| 1 \| 1 \| 0 \| - \|/);
+    assert.match(subagentSection, /\| LLM turns \/ 10 logical ops \| 5\.00 \| 5\.00 \| 0\.00 \| - \|/);
+    const swarmSection = md.slice(md.indexOf("## Swarm Worker Sessions Only"));
+    assert.match(swarmSection, /\| Sessions \| 1 \| 0 \| 1 \| - \|/);
+    assert.match(swarmSection, /\| Logical ops \(agy-fast avg packing\) \| 8 \(agy-fast: 7, 2\.33x avg\) \| 0 \| 8 \(agy-fast: 7, 2\.33x avg\) \| - \|/);
+    assert.match(swarmSection, /\| LLM turns \/ 10 logical ops \| 1\.25 \| 0\.00 \| 1\.25 \| - \|/);
 
     // Verify CLI --split-usage --json emits bySessionKind end-to-end
     const splitCliJson = JSON.parse(
