@@ -20,17 +20,17 @@
 [![Glama MCP Server](https://glama.ai/mcp/servers/INK-Q/agy-fast/badges/score.svg)](https://glama.ai/mcp/servers/INK-Q/agy-fast)
 [![HOL Guard Verified](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dink-q%252Fagy-fast%26metric%3Dscore&style=flat-square&labelColor=0F172A)](https://hol.org/registry/plugins/ink-q%2Fagy-fast?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=ink-q%2Fagy-fast&ref=plugin-author-5dc88d78)
 
-[English](README.md) · [簡體中文](README.zh-CN.md) · 繁體中文 · [快速開始](#快速開始) · [實測資料](#實測資料) · [MCP 工具](#5-個核心-mcp-工具) · [效能分析報告](docs/ANALYSIS_REPORT.zh-CN.md) · [更新日誌](CHANGELOG.md)
+[English](README.md) · [簡體中文](README.zh-CN.md) · 繁體中文 · [日本語](README.ja.md) · [快速開始](#快速開始) · [實測資料](#實測資料) · [MCP 工具](#5-個核心-mcp-工具) · [效能分析報告](docs/ANALYSIS_REPORT.zh-CN.md) · [安全審批分析](docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md) · [更新日誌](CHANGELOG.md)
 
 </div>
 
 <br />
 
-**`agy-fast`** 是一款面向 **Google Antigravity**（CLI `agy`、Desktop 2.0 與 IDE）的零依賴、合規本機 [MCP](https://modelcontextprotocol.io/) 加速外掛。它透過單次本機呼叫合併高頻程式碼搜尋、多語言符號大綱擷取、跨檔案原子編輯與並行建置／測試，並在工作階段啟動時注入 `<50 ms` 的工作區快照，顯著降低任務耗時、Token 折算額度與上傳流量——同時**完全無侵入**，不影響 Antigravity 原生介面、Diff 差異比較視窗、檔案修改列表、檢查點或安全驗證。
+**`agy-fast`** 是一款面向 **Google Antigravity**（CLI `agy`、Desktop 2.0 與 IDE）的零依賴、合規本機 [MCP](https://modelcontextprotocol.io/) 加速外掛。它透過單次本機呼叫合併高頻程式碼搜尋、多語言符號大綱擷取、跨檔案原子編輯與並行建置／測試，並在工作階段啟動時注入 `<50 ms` 的工作區快照，顯著降低任務耗時、Token 折算額度與上傳流量——僅基於官方擴充介面運作，不修改用戶端程式，也不繞過 Antigravity 的內建安全驗證。
 
-| 每 10 次操作所需的模型回合數 | 綜合折算 Token 額度 | 工具回傳的上傳位元組 | 磁碟寫入溢出與原生 UI 影響 |
+| 每 10 次操作所需的模型回合數 | 綜合折算 Token 額度 | 工具回傳的上傳位元組 | 磁碟寫入溢出與用戶端侵入 |
 | :---: | :---: | :---: | :---: |
-| **-33.7%**<br><sub>`≥150k` 長上下文 `-38.2%` · 子代理 `-58.8%`</sub> | **-31.5%**<br><sub>`≥150k` 長上下文 `-36.5%` · 子代理 `-54.0%`</sub> | **-39.7%**<br><sub>未命中快取新增輸入 `-53.7%`</sub> | **0**<br><sub>`≤8.8 KB` 硬上限 · 原生 Diff 與 UI 零影響</sub> |
+| **-33.7%**<br><sub>`≥150k` 長上下文 `-38.2%` · 子代理 `-58.8%`</sub> | **-31.5%**<br><sub>`≥150k` 長上下文 `-36.5%` · 子代理 `-54.0%`</sub> | **-39.7%**<br><sub>未命中快取新增輸入 `-53.7%`</sub> | **0**<br><sub>`≤8.8 KB` 硬上限 · 零用戶端補丁</sub> |
 
 <p align="center">
   <img src="assets/demo-before-after-zh.gif" alt="agy-fast 加速前後多檔案任務實測比較：6 輪 48.2s 降至 2 輪 14.1s，零磁碟溢寫" width="100%" />
@@ -159,8 +159,8 @@ node scripts/install.mjs install --project /path/to/your-repo
 | **原生外掛清單** | [`plugin.json`](plugin.json) | 符合官方規範的中繼資料，通過 `agy plugin validate --strict` 零警告驗證 |
 | **本機常駐 MCP 服務** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | 在本機常駐執行，在 `agy-fast_fast` 下以急載入（`"eager": true`）暴露 5 個強型別合併工具 |
 | **工作階段啟動快照鉤子** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | 僅在 `SessionStart` 執行一次（`~35–50 ms`，內建 `250 ms` 掃描熔斷與系統/使用者目錄黑名單），注入 `≤1.5 KB` 專案/Git/目錄快照 |
-| **工具路由與衛生規則** | [`rules/AGENTS.md`](rules/AGENTS.md) | 約 `6.2 KB` 精簡路由規則，內聯參數簽名（支援自訂 `rules/AGENTS.local.md`，需帶 `trigger: always_on` frontmatter，更新與重新安裝自動保留） |
-| **背景自動更新器** | [`dist/updater.mjs`](dist/updater.mjs) | 4 小時分離式背景檢查，先暫存執行 MCP 冒煙驗證再原子替換 |
+| **工具路由與衛生規則** | [`rules/AGENTS.md`](rules/AGENTS.md) | 約 `6.3 KB` 精簡路由規則，內聯參數簽名（支援自訂 `rules/AGENTS.local.md`，需帶 `trigger: always_on` frontmatter，更新與重新安裝自動保留） |
+| **背景更新檢查器** | [`dist/updater.mjs`](dist/updater.mjs) | 4 小時分離式背景檢查（**預設僅 `notify` 提醒**，按需顯式開啟 `auto` 並先執行暫存 MCP 冒煙驗證再原子替換） |
 | **離線基準測試工具** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | 本機解析 `transcript.jsonl` 並輸出單次指標或前後 A/B 比較 |
 
 ## 實測資料
@@ -188,7 +188,28 @@ node scripts/install.mjs install --project /path/to/your-repo
 
 - **邏輯操作正規化**：1 次含 5 個查詢的 `batch_search` 計 5 個操作，1 次含 6 處 hunk + `verify` 的 `apply_edits` 計 7 個操作，內建 `read_file`/`edit_file`/`run_command` 計 1 個操作，確保按「同等實際工作量」公平比較。
 - **多權重敏感性驗證**：標準權重（未快取輸入 `1.0` : 快取讀 `0.1` : 輸出 `5.0`）下主工作階段省 **31.5%**（`≥150k` 長上下文省 **36.5%**）；換用保守快取折扣（`1 : 0.25 : 4` → **-25.8%**）或高輸出權重（`1 : 0.1 : 8` → **-29.4%**）結論一致。
-- **固定 Prompt 開銷**：`rules/AGENTS.md` + `SessionStart` 快照每工作階段合計僅增加 **~1.7k tokens**（第 2 輪起命中快取，每輪約 `170` eq tokens）；只要省掉 **1 次多餘輪次**（`~44k` eq tokens）或 1 次大檔案盲讀即可回本 **20 倍以上**。
+- **固定 Prompt 開銷**：`rules/AGENTS.md`（`~6.3 KB`）+ 5 個急載入工具 Schema（`~5.2 KB`）+ `SessionStart` 快照（`≤1.5 KB`）每工作階段合計增加 **~3k tokens**（第 2 輪起命中快取，每輪約 `300` eq tokens）；只要省掉 **1 次多餘輪次**（`~44k` eq tokens）或 1 次大檔案盲讀即可回本 **10 倍以上**。
+
+</details>
+
+<details>
+<summary>Prompt Cache 前綴對齊實測（628 工作階段 / 27,423 連續輪次，含圖+文並行與多模態對照）</summary>
+
+基於本機 **628 場脫敏真實工作階段** 中 **27,423 輪連續對話**（同模型、非壓縮、輪次間隔 `≤60s`、上輪上下文 `≥10k`；**前綴對齊率** = `sum(cache_read_tokens) / sum(上輪總上下文)`）：
+
+| 場景分類（`gap ≤ 60s`，非壓縮） | 樣本輪數 (`n`) | **前綴對齊率** | 快取命中率 | `≥95%` 對齊 | 部分斷檔 (`<90%`) | 歸零失效 (`0%`) | 回應耗時 P50 / P90 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **啟用 `agy-fast` · 全部連續輪次** | 7,247 | **99.1%** | 96.8% | 95.7% | **0.4%** | **0.5%** | 14.0s / 65.0s |
+| **未啟用 `agy-fast` · 全部連續輪次** | 20,176 | **97.9%** | 95.2% | 73.8% | **5.1%** | **1.1%** | 10.0s / 34.0s |
+| 啟用 `agy-fast` · 純文字 | 6,227 | **99.1%** | 96.8% | 98.4% | 0.4% | 0.6% | 14.0s / 64.0s |
+| 未啟用 `agy-fast` · 純文字 | 14,739 | **98.2%** | 95.3% | 82.8% | 6.5% | 0.9% | 9.0s / 30.0s |
+| **啟用 `agy-fast` · 圖+文並行輪次** | **74** | **100.0%** | 91.1% | **100.0%** | **0.0%** | **0.0%** | 17.0s / 125.0s |
+| **未啟用 `agy-fast` · 圖+文並行輪次** | **190** | **97.6%** | 93.9% | 96.3% | 0.5% | 2.1% | 23.0s / 64.0s |
+| 啟用 `agy-fast` · 進圖後後續輪（`<150k` / `≥150k`） | 258 / 528 | **99.4% / 99.5%** | 92.3% / 98.3% | 91.9% / 99.6% | 1.6% / 0.0% | 0.0% / 0.4% | 19.0s / 20.0s *(P50)* |
+| 未啟用 `agy-fast` · 進圖後後續輪（`<150k` / `≥150k`） | 2,083 / 2,953 | **97.3% / 97.2%** | 92.1% / 95.7% | 93.6% / 97.0% | 2.0% / 0.8% | 1.5% / 1.8% | 12.0s / 15.0s *(P50)* |
+
+- **無 MCP 引入的前綴失配**：固定 `tools/list` 順序 + 僅在 `USER_INPUT` 之後觸發一次的 `SessionStart` 快照，使工作階段內前綴對齊率保持在 **99.1%–100.0%**，即便同輪並行呼叫 `read_file(圖片)` 與文字工具也不會打斷前綴對齊。
+- **為什麼 Rule 3 仍按 `150k` 分級**：圖+文並行會顯著拉高尾部耗時（`P50 19–26s`，`P90 74–125s`），進而推高後續跨過 `60s` 快取窗的失效機率（全間隔 `≥150k` 含圖輪次歸零失效率 `6.0%` vs 純文字 `3.2%`），並在批次多圖 `>180k` 時誘發連續歸零雪崩。建議 `<150k` 看圖時避免與慢速 `run_checks` 同輪並行，且視覺微調結束轉入長編碼前執行一次 `/compact`。完整 `T+1` 與 `<150k / ≥150k` 細分資料見 [`docs/ANALYSIS_REPORT.zh-CN.md`](docs/ANALYSIS_REPORT.zh-CN.md)。
 
 </details>
 
@@ -230,11 +251,11 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 
 ### 2. `apply_edits` — 原子多處/跨檔案編輯 + 內聯驗證
 - **單次最多 50 個檔案**：預設全記憶體預驗證後原子寫入（任意失配或重疊均不改動磁碟）；大批次可傳 `bestEffort: true` 按檔案原子提交成功項，並對失敗項自動回傳最相近程式碼行與行號漂移提示，便於精準重試。
-- **無損保留檔案屬性**：保留 CRLF/混合換行符、UTF-8 BOM、檔案權限與軟連結；支援 `startLine`/`endLine`（全檔案唯一匹配且偏移 `≤50` 行時自動糾偏）、`replaceAll`、`create`/`overwrite`、`dryRun` 與可選 `+-2` 行緊湊差異輸出 `diff: true`。
+- **工作區寫入邊界與屬性保留**：預設強制寫入路徑與 `verify.cwd` 位於目前工作區 `cwd` 內（攔截 `../`、工作區外絕對路徑、軟連結逃逸與 `.git` 中繼資料；確需跨工作區寫入可顯式設 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`）；無損保留 CRLF/混合換行符、UTF-8 BOM、檔案權限與工作區內軟連結；支援 `startLine`/`endLine`（全檔案唯一匹配且偏移 `≤50` 行時自動糾偏）、`replaceAll`、`create`/`overwrite`、`dryRun` 與可選 `+-2` 行緊湊差異輸出 `diff: true`。
 - **可選內聯 `verify`**：寫入檔案後直接執行建置/型別檢查/測試指令，自動過濾 Pino/Bunyan info JSON 與 Maven 尾註噪聲，保留核心報錯根因。
 
 ### 3. `quick_outline` — 極簡多語言符號大綱擷取
-- **扁平參數，單次最多 40 個檔案** *（推薦 10–20 個/批）*：僅需傳入扁平 `paths: string[]` 即可擷取起止行號，覆蓋 **TypeScript / JavaScript** *（含 Fastify/Express 路由與測試塊）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript（`.gd`）**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown** 與 **JSON / YAML**，搭配並行呼叫的內建 `read_file` 使用。
+- **扁平參數，單次最多 40 個檔案** *（推薦 10–20 個/批）*：僅需傳入扁平 `paths: string[]` 即可擷取起止行號，覆蓋 **TypeScript / JavaScript** *（含 Fastify/Express 路由與測試塊）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript（`.gd`）**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown** 與 **JSON / YAML**，搭配並行呼叫的內建 `read_file` 使用。*（零依賴正規表達式/詞法啟發式索引，非完整 AST/LSP；遇到複雜巨集或動態語法可能漏符號，定位為快速導覽索引，修改關鍵耦合程式碼請搭配 `read_file` 完整閱讀上下文。）*
 
 ### 4. `read_slices` — 符號大綱 + 精確行段切片
 - **大綱與小切片合一**：支援同等 15 種格式符號大綱（支援單檔案廣度優先水填充分配），並可在同一次請求中順帶讀取少量小行段（總輸出維持 `≤8.8 KB` UTF-8 上限）；大段正文讀取自動引導至並行內建 `read_file`。
@@ -290,27 +311,29 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 
 > 在本機複製目錄中，也可直接使用 `./install.sh <子指令>`（macOS/Linux）或 `.\install.ps1 <子指令>`（Windows）執行相同的外掛管理子指令（`doctor`、`update`、`config`、`uninstall`）。
 
-### 零啟動延遲的背景自動更新
+### 零啟動延遲的背景更新檢查（預設僅提醒）
 
-- **0 ms 啟動阻塞**：每 **4 小時**在 `SessionStart` 輸出快照*之後*，非同步拉起完全分離的背景更新行程（`dist/updater.mjs`）。
-- **先驗證、再原子替換**：優先透過 `git ls-remote --tags`（無 `git` 時回退 GitHub Releases API）偵測新版本，複製至隔離暫存目錄並完成 **MCP 即時冒煙驗證**後，再按檔案原子替換；損壞版本會被自動攔截，且使用者自訂的 `rules/AGENTS.local.md`（需帶 `---\ntrigger: always_on\n---` YAML frontmatter 以便 Antigravity 載入，已加入 `.gitignore`）在自動更新與手動重新安裝時均會被完整保留。
-- **安全保護**：常規複製安裝與乾淨的直接 `git clone` 安裝會自動更新；`--link` 開發軟連結與有未提交改動的儲存庫**絕不覆蓋**（僅提示有新版本）。更新完成後將在下一次新工作階段開頭展示一次性提示。
+- **0 ms 啟動阻塞，預設絕不靜默替換程式碼**：每 **4 小時**在 `SessionStart` 輸出快照*之後*，非同步拉起完全分離的背景檢查行程（`dist/updater.mjs`）。預設處於 **`notify`（僅提醒）模式**——僅偵測 GitHub Release 標籤並在下一次新工作階段開頭顯示一次性提醒，**不會**在背景靜默覆蓋本機 `dist/*.mjs` 或 `rules/AGENTS.md`；需更新時手動執行 `update` / `update --prompt`，或顯式執行 `config --auto-update auto` 開啟自動更新。
+- **先驗證、再原子替換（更新時）**：剝離 annotated tag（`^{}`）取得真實 commit SHA 並持久化 `knownTagCommits` 防 tag 劫持（強制攔截同版本 force re-tag，含 `--force`），在隔離暫存目錄強制 LF 檢出後 fail-closed 驗證複製的 `HEAD`、核對 GitHub Release `SHA256SUMS.txt` 摘要並完成 **MCP 即時冒煙驗證**，最後按檔案原子替換；損壞或遭竄改的版本會被自動攔截，且使用者自訂的 `rules/AGENTS.local.md`（需帶 `---\ntrigger: always_on\n---` YAML frontmatter 以便 Antigravity 載入，已加入 `.gitignore`）在更新與手動重新安裝時均會被完整保留。
+- **安全保護**：即使開啟 `auto`，`--link` 開發軟連結與有未提交改動的儲存庫也**絕不覆蓋**（僅提示）。隨時可透過 `config --auto-update off` 或 `AGY_FAST_AUTO_UPDATE=off` 完全關閉聯網檢查。
 
 <details>
 <summary>環境變數覆蓋與更新生效說明</summary>
 
 | 環境變數 | 可選值 / 預設值 | 說明 |
 | :--- | :--- | :--- |
-| `AGY_FAST_AUTO_UPDATE` | `auto` *（預設）* \| `notify` \| `off` | 覆蓋已儲存的自動更新模式 |
+| `AGY_FAST_AUTO_UPDATE` | `notify` *（預設）* \| `auto` \| `off` | 覆蓋已儲存的更新模式（`notify` 僅檢查提醒；`auto` 顯式開啟背景自動更新；`off` 關閉檢查） |
+| `AGY_FAST_REQUIRE_CHECKSUMS` | `0` *（預設）* \| `1` | 設為 `1` 時，強制要求目標 GitHub Release 必須提供並通過 `SHA256SUMS.txt` 驗證（只要 Release 附帶了 `SHA256SUMS.txt`，預設一律嚴格校對全部執行階段檔案與 commit SHA） |
 | `AGY_FAST_UPDATE_INTERVAL_HOURS` | `4` *（預設；`0.01..720`；CLI `--interval` 為 `1..720`）* | 背景檢查間隔（小時） |
 | `AGY_FAST_UPDATE_CHANNEL` | `release` *（預設）* \| `main` | 跟蹤穩定發版標籤或 `main` 分支 |
 | `AGY_FAST_REPO` | Git 儲存庫網址 | 自訂鏡像或 Fork 儲存庫網址 |
 | `AGY_FAST_TOOL_LOADING` | `eager` *（預設）* \| `lazy` | 覆蓋安裝/更新時寫入 `mcp_config.json` 的 MCP 工具載入模式（亦支援 `config --tool-loading`） |
 | `AGY_FAST_CACHE_DIR` | 目錄路徑 *（預設 `~/.gemini/cache/agy-fast`）* | 覆蓋本機快取目錄（存放 `config.json`、更新狀態、鎖檔與超限 `spills/` 溢寫檔案） |
 | `AGY_FAST_SPILL` | `1` *（預設）* \| `0` \| `off` | 開啟/關閉超限結果自動溢寫至 `<cache>/spills/`（針對截斷的 `run_checks` / `apply_edits(verify)` / `batch_search` 保存完整輸出；單檔上限 2 MiB、最多保留 20 份 FIFO 輪替） |
+| `AGY_FAST_ALLOW_OUTSIDE_CWD` | `0` *（預設）* \| `1` | 預設禁止 `apply_edits` 向工作區 `cwd` 之外寫入檔案或指定 `verify.cwd`（含軟連結逃逸）；僅在確需跨工作區寫入時顯式設為 `1` |
 | `AGY_FAST_EDITS_FORMAT` | `auto` *（預設）* \| `array` \| `string` | 控制 `apply_edits.edits` 參數格式策略（`auto` 在支援 `"eager": true` 的 CLI ≥1.5.8、桌面版 2.0、IDE 與第三方用戶端統一走省 token 的強型別原生陣列，在舊版懶載入 CLI 1.5.0–1.5.7 自動切換為 JSON 陣列字串以防 `[]` 丟參；伺服器端一律相容兩種格式） |
 | `AGY_FAST_HOST` | 如 `cli@1.5.14`、`ide@2.7.0`、`desktop@2.34.0` | 手動覆蓋自動探測到的 Antigravity 宿主端型別與版本 |
-| `AGY_FAST_TOOLS` | 逗號分隔工具名 *（預設全部 5 個）* | 僅暴露指定的 MCP 工具子集（亦支援 `--tools <列表>`） |
+| `AGY_FAST_TOOLS` | 逗號分隔工具名 *（預設全部 5 個）* | 僅暴露指定的 MCP 工具子集（亦支援 `--tools <列表>`；如 `batch_search,quick_outline,read_slices` 純唯讀模式） |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *（預設）* \| `minimal` | 從 `tools/list` 剝離數值/陣列範圍約束關鍵字（`minimum`/`maximum`/`minItems`/`maxItems`），配合嚴格 JSON Schema 子集宿主（亦支援 `--schema-compat=minimal`，執行階段驗證不受影響） |
 
 **更新生效提示：** 新版 `rules/AGENTS.md` 與 `dist/session-start.mjs` 在下一次開啟新工作階段時自動生效；Antigravity Desktop 2.0 / IDE 若需立即重新整理常駐 MCP 伺服器，重新載入視窗或重啟一次即可。
@@ -320,16 +343,25 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 ## 合規與安全
 
 - **嚴格遵守官方介面**：僅使用 Antigravity 官方文件定義的外掛擴充功能機制（`plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`）。
-- **完全無侵入**：絕不影響 Antigravity 本身的表現與原生行為，**Diff 差異比較視窗**、**檔案修改列表**、檢查點與內建工具均保持原樣工作。
+- **工作區寫入邊界、`.git` 防護與安全原子寫盤**：`apply_edits` 預設將寫入路徑與 `verify.cwd` 嚴格限制在目前工作區 `cwd` 內（攔截 `../`、工作區外絕對路徑、軟連結／目錄軟連結逃逸與 `.git` 內部中繼資料；跨工作區寫入需顯式設定 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`），行程內提交嚴格序列化並在寫盤前拒絕外部並行修改或軟連結掉包，同時在 `rules/AGENTS.md` 中明示唯讀 Plan Mode 禁止呼叫寫入工具。
+- **防 Tag 劫持、`SHA256SUMS.txt` 驗證與 SLSA 建置溯源（`v0.3.4+`）**：背景更新檢查預設 **`notify` 僅提醒**（`auto` 需顯式開啟，`off` 可完全關閉聯網檢查）並顯示目標 commit SHA 與 GitHub compare diff 連結；更新器剝離 annotated tag（`^{}`）並持久化 `knownTagCommits` 硬攔截同版本 tag 劫持／force re-tag（含 `--force`），複製後 fail-closed 核驗 `HEAD` 並以常數時間 `timingSafeEqual` 驗證 Release `SHA256SUMS.txt` 摘要（跨平台強制 LF 檢出，支援 `AGY_FAST_REQUIRE_CHECKSUMS=1` 強制模式）；CI／Release 工作流程將全部 Action 鎖定為 40 位元 commit SHA 並自動發布 SLSA 建置溯源證明（`actions/attest-build-provenance`）。
+- **最小權限純唯讀與專案級隔離**：隨時可透過 `--tools batch_search,quick_outline,read_slices`（或 `AGY_FAST_TOOLS`）將 MCP 伺服器收斂為純唯讀工具集，或以 `--project` 僅在指定儲存庫啟用。
 - **不篡改安全與程式檔案**：不修改用戶端程式檔案，不繞過、不停用任何內建安全評估機制或認證流程。
-- **零每步阻塞鉤子**：不註冊 `PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation` 或 `Stop` 鉤子。
-- **失敗放行啟動鉤子**：`SessionStart` 遇到不可讀目錄或異常輸入時回傳 `{}` 並正常退出，絕不阻斷工作階段啟動。
-- **本機優先且原始碼透明**：全部 MCP 工具與基準測試均在本機離線執行，零程式碼或日誌上傳；預建置 `dist/*.mjs` 產物不混淆，每一行執行程式碼均可直接審計。
+- **零每步阻塞鉤子與失敗放行啟動**：不註冊 `PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation` 或 `Stop` 鉤子；`SessionStart` 遇到不可讀目錄或異常輸入時回傳 `{}` 並正常退出，絕不阻斷工作階段啟動。
+- **本機優先、零執行階段依賴與 2 分鐘獨立自查**：全部 MCP 工具與基準測試均在本機離線執行，零程式碼或日誌上傳且零執行階段 `dependencies`；預建置 `dist/*.mjs` 不混淆且可由 `src/` 逐位元組重現。完整 2 分鐘獨立審計指南見 [`SECURITY.md`](SECURITY.md)（`npm run build && git diff --exit-code -- dist/`、`SHA256SUMS.txt` 與 `gh attestation verify`）。
 
 ## 常見問題
 
-### 安裝 `agy-fast` 會影響 Antigravity 的原生介面、Diff 視窗或檔案修改列表嗎？
-不會。`agy-fast` 完全執行在官方本機 Stdio MCP 與 `SessionStart` 外掛介面之上，不修改用戶端程式，也不會干擾 Antigravity 原生的 Diff 差異比較視窗、檔案修改列表、檢查點、內建工具或安全驗證。
+### 安裝 `agy-fast` 會影響 Antigravity 的原生介面、Diff 視窗、檔案修改列表或檢查點嗎？
+- **原生介面、Git Diff 與檔案修改列表**：`agy-fast` 不修改用戶端程式，寫入磁碟的改動會被 Antigravity 基於 Git／檔案系統的**檔案修改列表**與 **Git Diff 差異比較視窗**正常感知。
+- **原生 `edit_file` 單步 Diff 與工具級檢查點（重要權衡）**：由於 `apply_edits` 在外部標準 MCP Node 行程中直接透過 `fs.writeFile` + 原子 `fs.rename` 寫盤，**不會**與內建 `edit_file` 同等粒度地掛接每一步的 inline diff 卡片、逐 hunk 接受／拒絕介面或工具步級檢查點。若你更看重原生逐處審閱或僅需純唯讀加速，可透過 `--tools batch_search,quick_outline,read_slices`（或加上 `run_checks`）排除 `apply_edits`，讓全部寫入操作留在原生 `edit_file`。
+
+### 已知權衡與安全邊界：哪些場景適合安裝、哪些建議自訂？
+`agy-fast` 面向**中大型多檔案編碼工作階段**設計，安裝前建議了解以下明確權衡：
+- **全域常駐上下文稅（`~11.5 KB` / 約 3k tokens）**：`rules/AGENTS.md`（`~6.3 KB`）+ 5 個急載入工具 Schema（`~5.2 KB`）會常駐系統提示詞。若你的 Antigravity 日常包含大量純寫作／閒聊等非編碼對話，建議改用 **`--project /path/to/repo` 按專案安裝**而非全域安裝，或搭配 `--tool-loading lazy` / `--tools` 按需裁剪。
+- **最小權限純唯讀模式**：如果不希望 MCP 行程擁有寫檔案或執行 Shell 指令權限，可用 `--tools batch_search,quick_outline,read_slices`（或 `AGY_FAST_TOOLS`）僅暴露唯讀工具。
+- **啟發式大綱定位與日誌防遺失**：`quick_outline` 為零依賴正規表達式／詞法快速索引（非完整 AST/LSP，複雜巨集或動態語法可能漏符號，關鍵修改請搭配 `read_file` 看上下文）；`run_checks` / `verify` / `batch_search` 超過 `8.8 KB` 內聯上限時會自動將完整原文溢寫至 `<cache>/spills/`（末尾附 `Full output saved:` 路徑），不會因中段折疊遺失關鍵排錯線索。
+- **預設無靜默更新**：背景檢查預設僅 `notify` 提醒，不會靜默拉取遠端程式碼覆蓋本機檔案，除非手動執行 `update` 或主動執行 `config --auto-update auto`。
 
 ### 除了提速，`agy-fast` 還能省 Token 額度和上傳流量嗎？
 可以。在連續 10 天脫敏真實編碼日誌實測中，單次 MCP 呼叫平均打包約 4.9 個操作，使每 10 次操作的模型輪次降低 **33.7%**、綜合折算 Token 額度降低 **31.5%**（`≥150k` 長上下文省 **36.5%**，子代理省 **54.0%**）、工具回傳的上傳位元組降低 **39.7%**，且 `>60s` 卡頓輪次從 **31.2% 降至 7.4%**。
@@ -339,7 +371,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 
 ### `agy-fast` 會觸發自訂 Agent 4x 扣額或增加背景安全複審開銷嗎？為什麼極小任務沒呼叫 MCP 工具？
 - **不觸發 4x 自訂 Agent 扣額**：`agy-fast` **不含任何自訂 Agent**（`agents 0`），僅提供 5 個 MCP 工具、零審查的 `SessionStart` 鉤子與路由規則。
-- **將序列安全審查壓成 `1/N`**：在 Antigravity `v2.35+` / `v2.36+` 背景安全監控下，內建 `read_file` 屬白名單放行（0 次審查），而 MCP 工具、原生 `edit_file` / `write_file` 與 shell 指令每次都會序列觸發 `sir_flash_lite` 複核（約 `1.1–1.5 s`）。`agy-fast` 將 N 次編輯/檢查合併為 1 次 `apply_edits` 或 `run_checks`，同步將延遲、序列安全審查次數及誤升 Stage 3 的機率降為 `1/N`。
+- **將序列安全審查壓成 `1/N`（適用 Antigravity Desktop `v2.35–v2.36` / CLI `v1.5.x`）**：Antigravity 採用三級串聯安全審核（第一層本機白名單 `agy_tool_safety` `~15 µs` → 第二層雲端輕量 LLM `sir_flash_lite` `~1.1–1.5 s` → 高風險升級第三層 `severe_internal_risks_agy` `~5–6 s`）。內建 `read_file` 命中第一層本機白名單（0 次雲端審核），而**官方內建寫入／代理工具（`edit_file` / `write_file` / `webview_browser` / `invoke_subagent`）與 MCP 工具一樣**均在第一層標記為 `unsupported_tool` 並由第二層 `sir_flash_lite` 完整解析參數語意後放行。`agy-fast` 將 N 次編輯／檢查合併為 1 次 `apply_edits` 或 `run_checks`，同步將延遲、雲端審查次數與升級第三層風險壓成 `1/N`。完整脫敏實測見 [`docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md`](docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md)。
 - **小任務 vs 多檔案任務**：在僅 1–2 個檔案、5–6 次工具呼叫的極小任務裡，規則會主動留在免審 `read_file` 與原生單條工具上，主要靠 `SessionStart` 快照與並行讀取提速；多檔案、多查詢或跨處修改工作階段才會自動啟動 MCP 批次處理。
 
 ### 前端 / UI 開發者須知：`agy-fast` 會禁止主代理直接看截圖或設計稿嗎？
@@ -359,7 +391,7 @@ Override Rule 3: Always allow direct image reads in the main session for UI/desi
 同時支援 **Antigravity CLI（`agy`）**、**Antigravity Desktop 2.0** 與 **Antigravity IDE**，相容 **macOS、Linux 與 Windows**。僅需 **Node.js >= 20** 且零執行階段依賴（可選安裝 `ripgrep`/`rg`，缺失時自動回退純 Node.js）。
 
 ### `agy-fast` 會向外部上傳程式碼或工作階段日誌嗎？
-不會。全部 5 個 MCP 工具、`SessionStart` 快照以及離線基準測試均 100% 在本機執行。唯一的可選外網動作是每 4 小時檢查一次 GitHub 公開 Release 標籤以支援自動更新，可隨時透過 `config --auto-update off` 或 `AGY_FAST_AUTO_UPDATE=off` 完全關閉。
+不會。全部 5 個 MCP 工具、`SessionStart` 快照以及離線基準測試均 100% 在本機執行。唯一的可選外網動作是預設僅提醒（`notify`）的背景更新檢查，每 4 小時檢查一次 GitHub 公開 Release 標籤（除非手動執行 `update` 或顯式開啟 `config --auto-update auto`，絕不更動本機檔案），也可隨時透過 `config --auto-update off` 或 `AGY_FAST_AUTO_UPDATE=off` 完全關閉。
 
 ### 如何驗證本機加速效果或徹底解除安裝？
 執行 `node dist/benchmark.mjs analyze --local --split-usage` 即可純離線統計本機日誌的前後比較。隨時可執行 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` 一鍵乾淨解除安裝。
@@ -436,3 +468,14 @@ npm run validate    # 執行 `agy plugin validate --strict .`
 ## 開源協議
 
 [MIT](LICENSE)
+
+## 致謝
+
+感謝以下社群精選清單收錄 **`agy-fast`**：
+
+[![Mentioned in Awesome Harness Engineering](https://img.shields.io/badge/awesome-harness--engineering-FC60A8?style=flat-square&labelColor=0F172A)](https://github.com/ai-boost/awesome-harness-engineering)
+[![Mentioned in Awesome MCP Servers](https://img.shields.io/badge/awesome-mcp--servers-FC60A8?style=flat-square&labelColor=0F172A)](https://github.com/TensorBlock/awesome-mcp-servers)
+[![Mentioned in Awesome AI Plugins](https://img.shields.io/badge/awesome-ai--plugins-FC60A8?style=flat-square&labelColor=0F172A)](https://github.com/hashgraph-online/awesome-ai-plugins)
+[![Mentioned in Awesome Antigravity Plugins](https://img.shields.io/badge/awesome-antigravity--plugins-FC60A8?style=flat-square&labelColor=0F172A)](https://github.com/biTQ-m/awesome-antigravity-plugins)
+[![Mentioned in Awesome Antigravity](https://img.shields.io/badge/awesome-antigravity-FC60A8?style=flat-square&labelColor=0F172A)](https://github.com/MichaelZelbel/awesome-antigravity)
+[![Mentioned in Awesome Antigravity Tools](https://img.shields.io/badge/awesome-antigravity--tools-FC60A8?style=flat-square&labelColor=0F172A)](https://github.com/wllzhang/awesome-antigravity-tools)

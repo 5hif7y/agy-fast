@@ -700,6 +700,61 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
 
 // src/utils/snapshot.ts
 var DEFAULT_SCAN_TIMEOUT_MS = 250;
+var ANTIGRAVITY_RULE_FILE_MAX_BYTES = 24e3;
+var WORKSPACE_RULE_FILES = ["AGENTS.md", "GEMINI.md", "CLAUDE.md"];
+var WORKSPACE_RULE_DIRS = [
+  ".agent/rules",
+  ".agents/rules",
+  ".gemini/rules"
+];
+async function detectOversizedWorkspaceRuleFiles(workspaceDir, options = {}) {
+  const limitBytes = typeof options.limitBytes === "number" && Number.isFinite(options.limitBytes) && options.limitBytes > 0 ? Math.trunc(options.limitBytes) : ANTIGRAVITY_RULE_FILE_MAX_BYTES;
+  const scanTimeoutMs = typeof options.scanTimeoutMs === "number" && Number.isFinite(options.scanTimeoutMs) ? Math.max(1, Math.trunc(options.scanTimeoutMs)) : DEFAULT_SCAN_TIMEOUT_MS;
+  const deadlineMs = performance.now() + scanTimeoutMs;
+  if (await isHomeOrSystemRoot(workspaceDir, deadlineMs)) {
+    return [];
+  }
+  const candidateRelPaths = [...WORKSPACE_RULE_FILES];
+  const dirResults = await Promise.all(
+    WORKSPACE_RULE_DIRS.map(async (relDir) => {
+      const res = await raceWithDeadline(
+        fs.readdir(path3.join(workspaceDir, relDir), { withFileTypes: true }),
+        deadlineMs
+      );
+      if (!res.ok) return [];
+      return res.value.filter((e) => e.isFile() && /\.md$/i.test(e.name)).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 16).map((e) => `${relDir.replace(/\\/g, "/")}/${e.name}`);
+    })
+  );
+  for (const list of dirResults) {
+    candidateRelPaths.push(...list);
+  }
+  const statResults = await Promise.all(
+    candidateRelPaths.map(async (relPath) => {
+      if (performance.now() >= deadlineMs) return null;
+      const res = await raceWithDeadline(
+        fs.stat(path3.join(workspaceDir, relPath)),
+        deadlineMs
+      );
+      if (!res.ok || !res.value.isFile() || res.value.size <= limitBytes) {
+        return null;
+      }
+      return {
+        relPath,
+        bytes: res.value.size,
+        truncatedBytes: res.value.size - limitBytes
+      };
+    })
+  );
+  return statResults.filter((item) => item !== null).sort((a, b) => b.bytes - a.bytes || a.relPath.localeCompare(b.relPath));
+}
+function formatRuleLimitNotice(oversized, limitBytes = ANTIGRAVITY_RULE_FILE_MAX_BYTES) {
+  if (oversized.length === 0) return null;
+  const top = oversized[0];
+  const sizeKb = (top.bytes / 1024).toFixed(1);
+  const truncKb = (top.truncatedBytes / 1024).toFixed(1);
+  const extra = oversized.length > 1 ? ` (+${oversized.length - 1} more)` : "";
+  return `[agy-fast rule-limit] ${top.relPath} is ${sizeKb}KB (>${limitBytes}B cap on Antigravity Desktop v2.34-v2.36 / CLI v1.5.x; tail ~${truncKb}KB silently truncated${extra} \u2014 read tail via read_file if needed & advise splitting).`;
+}
 var HARDENED_GIT_BASE_ARGS = [
   "--no-optional-locks",
   "-c",
@@ -1842,6 +1897,7 @@ function compareSemver(a, b) {
   }
   return 0;
 }
+var MAX_CHECKSUMS_BYTES = 64 * 1024;
 function parseAutoUpdateMode(raw) {
   if (!raw) return null;
   const norm = raw.trim().toLowerCase();
@@ -1916,7 +1972,7 @@ async function resolveUpdaterSettings(env = process.env) {
   const cfg = await readUpdaterConfig(env);
   const envMode = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
   const cfgMode = parseAutoUpdateMode(cfg.autoUpdate);
-  const mode = envMode ?? cfgMode ?? "auto";
+  const mode = envMode ?? cfgMode ?? "notify";
   const envHours = Number.parseFloat(env.AGY_FAST_UPDATE_INTERVAL_HOURS ?? "");
   const rawHours = Number.isFinite(envHours) && envHours >= 0.01 ? envHours : typeof cfg.checkIntervalHours === "number" && cfg.checkIntervalHours >= 0.01 ? cfg.checkIntervalHours : DEFAULT_CHECK_INTERVAL_HOURS;
   const checkIntervalHours = Math.max(0.01, Math.min(24 * 30, rawHours));
@@ -2139,15 +2195,19 @@ async function main() {
       writeAndExit("{}\n");
       return;
     }
-    const snapshot = await buildWorkspaceSnapshot(workspaceDir, {
-      maxChars: MAX_SNAPSHOT_BYTES,
-      maxBytes: MAX_SNAPSHOT_BYTES,
-      gitTimeoutMs: 800
-    });
+    const [snapshot, oversizedRuleFiles] = await Promise.all([
+      buildWorkspaceSnapshot(workspaceDir, {
+        maxChars: MAX_SNAPSHOT_BYTES,
+        maxBytes: MAX_SNAPSHOT_BYTES,
+        gitTimeoutMs: 800
+      }),
+      detectOversizedWorkspaceRuleFiles(workspaceDir).catch(() => [])
+    ]);
     if (!snapshot) {
       writeAndExit("{}\n");
       return;
     }
+    const ruleLimitNotice = formatRuleLimitNotice(oversizedRuleFiles);
     let updateNotice = null;
     try {
       const settings = await resolveUpdaterSettings();
@@ -2192,7 +2252,7 @@ async function main() {
       compatNotice = formatSessionStartCompatNotice(hostCompat);
     } catch {
     }
-    const trailingNotices = [compatNotice, updateNotice].filter(
+    const trailingNotices = [ruleLimitNotice, compatNotice, updateNotice].filter(
       (n) => Boolean(n)
     );
     let messageText = snapshot;

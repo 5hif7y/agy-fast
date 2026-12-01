@@ -34,9 +34,12 @@ export const UPDATER_OPTIONAL_FILES = [
   "README.md",
   "README.zh-CN.md",
   "README.zh-TW.md",
+  "README.ja.md",
   "CHANGELOG.md",
   "docs/ANALYSIS_REPORT.md",
   "docs/ANALYSIS_REPORT.zh-CN.md",
+  "docs/SAFETY_MONITOR_ANALYSIS.md",
+  "docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md",
 ] as const;
 
 export type AutoUpdateMode = "auto" | "notify" | "off";
@@ -89,6 +92,8 @@ export interface UpdateState {
   notifiedAppliedVersion?: string;
   notifiedAvailableVersion?: string;
   notifiedAvailableCommit?: string;
+  /** Pin previously observed semver release tags -> commit SHAs to detect tag hijacking / force re-tagging. */
+  knownTagCommits?: Record<string, string>;
   lastError?: string;
 }
 
@@ -103,6 +108,8 @@ export interface RemoteVersionInfo {
   ref: string;
   version: string | null;
   commitSha?: string;
+  /** Unpeeled annotated/signed tag object SHA (used only for pre-v0.3.4 state migration). */
+  tagObjectSha?: string;
   releaseUrl?: string;
   publishedAt?: string;
   source: "git-tags" | "git-main" | "github-api";
@@ -118,6 +125,8 @@ export interface UpdateRunOptions {
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   fetchFn?: typeof fetch;
+  /** Optional explicit SHA256SUMS.txt payload (used by tests or offline verification). */
+  checksumsText?: string;
 }
 
 export interface UpdateRunResult {
@@ -133,6 +142,8 @@ export interface UpdateRunResult {
   latestRef?: string;
   commitSha?: string;
   releaseUrl?: string;
+  compareUrl?: string;
+  checksumVerified?: boolean;
   publishedAt?: string;
   installKind: InstallKind;
   message: string;
@@ -253,8 +264,11 @@ export function compareSemver(a: string, b: string): number {
 
 export function pickLatestSemverTag(
   lsRemoteOutput: string,
-): { tag: string; version: string; commitSha: string } | null {
-  let best: { tag: string; version: string; commitSha: string } | null = null;
+): { tag: string; version: string; commitSha: string; tagObjectSha?: string } | null {
+  const candidates = new Map<
+    string,
+    { tag: string; version: string; directSha?: string; peeledSha?: string }
+  >();
   for (const rawLine of lsRemoteOutput.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -262,16 +276,365 @@ export function pickLatestSemverTag(
     if (parts.length < 2) continue;
     const sha = parts[0]!;
     const ref = parts[1]!;
-    if (!ref.startsWith("refs/tags/") || ref.endsWith("^{}")) continue;
-    const tag = ref.slice("refs/tags/".length);
+    if (!ref.startsWith("refs/tags/")) continue;
+    const isPeeled = ref.endsWith("^{}");
+    const tag = isPeeled
+      ? ref.slice("refs/tags/".length, -3)
+      : ref.slice("refs/tags/".length);
     const parsed = parseSemver(tag);
     if (!parsed) continue;
     const version = `${parsed[0]}.${parsed[1]}.${parsed[2]}`;
-    if (!best || compareSemver(version, best.version) > 0) {
-      best = { tag, version, commitSha: sha };
+    const existing = candidates.get(tag) ?? { tag, version };
+    if (isPeeled) {
+      existing.peeledSha = sha;
+    } else {
+      existing.directSha = sha;
+    }
+    candidates.set(tag, existing);
+  }
+  let best: { tag: string; version: string; commitSha: string; tagObjectSha?: string } | null = null;
+  for (const cand of candidates.values()) {
+    const commitSha = cand.peeledSha ?? cand.directSha;
+    if (!commitSha) continue;
+    if (!best || compareSemver(cand.version, best.version) > 0) {
+      const tagObjectSha =
+        cand.peeledSha && cand.directSha && cand.directSha !== cand.peeledSha
+          ? cand.directSha
+          : undefined;
+      best = tagObjectSha
+        ? { tag: cand.tag, version: cand.version, commitSha, tagObjectSha }
+        : { tag: cand.tag, version: cand.version, commitSha };
     }
   }
   return best;
+}
+
+const MAX_KNOWN_TAG_COMMITS = 24;
+const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const MAX_CHECKSUMS_BYTES = 64 * 1024;
+const ALLOWED_GITHUB_ASSET_HOSTS = new Set([
+  "github.com",
+  "api.github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+]);
+
+export function normalizeCommitSha(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  return FULL_COMMIT_SHA_RE.test(trimmed) ? trimmed : undefined;
+}
+
+export function detectTagHijack(
+  prevState: UpdateState,
+  tag: string,
+  observedCommitSha?: string,
+  observedTagObjectSha?: string,
+): string | null {
+  const normObserved = normalizeCommitSha(observedCommitSha);
+  if (!normObserved) return null;
+  const parsed = parseSemver(tag);
+  if (!parsed) return null;
+  const trimmedTag = tag.trim();
+  const normalizedVer = `${parsed[0]}.${parsed[1]}.${parsed[2]}`;
+
+  const recordedFromMap = normalizeCommitSha(prevState.knownTagCommits?.[trimmedTag]);
+  if (recordedFromMap) {
+    if (recordedFromMap !== normObserved) {
+      return (
+        `Security check failed: release tag '${trimmedTag}' moved from previously observed commit ` +
+        `${recordedFromMap.slice(0, 12)} to ${normObserved.slice(0, 12)} (possible tag hijack or force re-tag). ` +
+        `Refusing update; inspect the repository before taking action.`
+      );
+    }
+    return null;
+  }
+
+  const recordedFromApplied =
+    prevState.latestRef === trimmedTag && prevState.lastAppliedVersion === normalizedVer
+      ? normalizeCommitSha(prevState.lastAppliedCommit)
+      : undefined;
+  const recordedFromAvailable =
+    prevState.availableRef === trimmedTag
+      ? normalizeCommitSha(prevState.availableCommit)
+      : undefined;
+
+  const legacySha = recordedFromApplied ?? recordedFromAvailable;
+  if (!legacySha || legacySha === normObserved) {
+    return null;
+  }
+  // Pre-v0.3.4 updaters persisted unpeeled annotated tag object SHAs into legacy
+  // lastAppliedCommit/availableCommit fields before knownTagCommits existed.
+  // Because a Git tag object cryptographically binds to its target commit SHA,
+  // matching observedTagObjectSha safely migrates legacy state without weakening defense.
+  const normTagObj = normalizeCommitSha(observedTagObjectSha);
+  if (normTagObj && legacySha === normTagObj) {
+    return null;
+  }
+  return (
+    `Security check failed: release tag '${trimmedTag}' moved from previously observed commit ` +
+    `${legacySha.slice(0, 12)} to ${normObserved.slice(0, 12)} (possible tag hijack or force re-tag). ` +
+    `Refusing update; inspect the repository before taking action.`
+  );
+}
+
+function mergeKnownTagCommits(
+  existing: Record<string, string> | undefined,
+  tag: string,
+  commitSha?: string,
+): Record<string, string> | undefined {
+  const normSha = normalizeCommitSha(commitSha);
+  if (!normSha || !parseSemver(tag)) {
+    return existing;
+  }
+  const trimmedTag = tag.trim();
+  const next: Record<string, string> = {};
+  if (existing && typeof existing === "object") {
+    for (const [k, v] of Object.entries(existing)) {
+      const valid = normalizeCommitSha(v);
+      if (valid && parseSemver(k)) {
+        next[k] = valid;
+      }
+    }
+  }
+  next[trimmedTag] = normSha;
+  const keys = Object.keys(next);
+  if (keys.length > MAX_KNOWN_TAG_COMMITS) {
+    keys.sort((a, b) => compareSemver(a, b));
+    const keep = new Set(keys.slice(-MAX_KNOWN_TAG_COMMITS));
+    for (const k of Object.keys(next)) {
+      if (!keep.has(k)) delete next[k];
+    }
+  }
+  return next;
+}
+
+function isChecksumsRequired(env: NodeJS.ProcessEnv = process.env): boolean {
+  let raw: string | undefined;
+  if (process.platform === "win32") {
+    for (const [key, value] of Object.entries(env)) {
+      if (key.toUpperCase() === "AGY_FAST_REQUIRE_CHECKSUMS") {
+        raw = value;
+        break;
+      }
+    }
+  } else {
+    raw = env.AGY_FAST_REQUIRE_CHECKSUMS;
+  }
+  const norm = (raw ?? "").trim().toLowerCase();
+  return norm === "1" || norm === "true" || norm === "yes" || norm === "on";
+}
+
+export interface ParsedSha256Sums {
+  tag?: string;
+  commit?: string;
+  entries: Map<string, string>;
+}
+
+export function parseSha256Sums(content: string): ParsedSha256Sums {
+  const entries = new Map<string, string>();
+  let tag: string | undefined;
+  let commit: string | undefined;
+
+  for (const rawLine of content.replace(/^\uFEFF/, "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith("#")) {
+      const tagMatch = /^#\s*tag:\s*(\S+)$/i.exec(line);
+      if (tagMatch?.[1]) tag = tagMatch[1].trim();
+      const commitMatch = /^#\s*commit:\s*([0-9a-f]{40})$/i.exec(line);
+      if (commitMatch?.[1]) commit = commitMatch[1].toLowerCase();
+      continue;
+    }
+    const m = /^([0-9a-f]{64})[ \t]+\*?(.+)$/i.exec(line);
+    if (!m?.[1] || !m[2]) {
+      throw new Error(`Malformed line in SHA256SUMS.txt: ${line.slice(0, 80)}`);
+    }
+    const digest = m[1].toLowerCase();
+    const relPath = m[2].trim();
+    if (
+      !relPath ||
+      relPath.startsWith("/") ||
+      relPath.includes("\\") ||
+      relPath.includes("\0") ||
+      relPath.split("/").some((seg) => !seg || seg === "." || seg === "..")
+    ) {
+      throw new Error(`Unsafe relative path in SHA256SUMS.txt: ${relPath}`);
+    }
+    const prev = entries.get(relPath);
+    if (prev && prev !== digest) {
+      throw new Error(`Conflicting SHA256SUMS.txt digest for ${relPath}`);
+    }
+    entries.set(relPath, digest);
+  }
+  return { tag, commit, entries };
+}
+
+export async function verifyStagedChecksums(
+  stagingDir: string,
+  checksumsText: string,
+  expected?: { tag?: string; commitSha?: string },
+): Promise<{ ok: boolean; verifiedCount: number; reason?: string }> {
+  let parsed: ParsedSha256Sums;
+  try {
+    parsed = parseSha256Sums(checksumsText);
+  } catch (err) {
+    return {
+      ok: false,
+      verifiedCount: 0,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  if (parsed.entries.size === 0) {
+    return { ok: false, verifiedCount: 0, reason: "SHA256SUMS.txt contains no file entries" };
+  }
+  if (expected?.tag && parsed.tag && parsed.tag !== expected.tag.trim()) {
+    return {
+      ok: false,
+      verifiedCount: 0,
+      reason: `SHA256SUMS.txt tag mismatch: expected '${expected.tag}', got '${parsed.tag}'`,
+    };
+  }
+  const normExpectedCommit = normalizeCommitSha(expected?.commitSha);
+  if (normExpectedCommit && parsed.commit && parsed.commit !== normExpectedCommit) {
+    return {
+      ok: false,
+      verifiedCount: 0,
+      reason: `SHA256SUMS.txt commit mismatch: expected ${normExpectedCommit.slice(0, 12)}, got ${parsed.commit.slice(0, 12)}`,
+    };
+  }
+
+  for (const requiredRel of UPDATER_RUNTIME_FILES) {
+    if (!parsed.entries.has(requiredRel)) {
+      return {
+        ok: false,
+        verifiedCount: 0,
+        reason: `SHA256SUMS.txt is missing required runtime file: ${requiredRel}`,
+      };
+    }
+  }
+
+  let verifiedCount = 0;
+  for (const [relPath, expectedHex] of parsed.entries.entries()) {
+    if (!SHA256_HEX_RE.test(expectedHex)) {
+      return { ok: false, verifiedCount, reason: `Invalid SHA-256 digest for ${relPath}` };
+    }
+    const fullPath = path.join(stagingDir, relPath);
+    let buf: Buffer;
+    try {
+      buf = await fs.readFile(fullPath);
+    } catch {
+      return {
+        ok: false,
+        verifiedCount,
+        reason: `SHA256SUMS.txt target missing in staged release: ${relPath}`,
+      };
+    }
+    const actualBuf = crypto.createHash("sha256").update(buf).digest();
+    const expectedBuf = Buffer.from(expectedHex, "hex");
+    if (
+      actualBuf.length !== expectedBuf.length ||
+      !crypto.timingSafeEqual(actualBuf, expectedBuf)
+    ) {
+      return {
+        ok: false,
+        verifiedCount,
+        reason: `SHA-256 checksum mismatch for ${relPath} (expected ${expectedHex.slice(0, 12)}, got ${actualBuf.toString("hex").slice(0, 12)})`,
+      };
+    }
+    verifiedCount++;
+  }
+
+  return { ok: true, verifiedCount };
+}
+
+async function fetchReleaseChecksumsAsset(opts: {
+  repoUrl: string;
+  tag: string;
+  timeoutMs: number;
+  fetchFn?: typeof fetch;
+}): Promise<
+  | { status: "found"; text: string }
+  | { status: "missing" }
+  | { status: "error"; reason: string }
+> {
+  const slug = extractGithubSlug(opts.repoUrl);
+  const doFetch = opts.fetchFn ?? (typeof fetch === "function" ? fetch : undefined);
+  if (!slug || !doFetch) {
+    return { status: "missing" };
+  }
+  const ghHeaders = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "agy-fast-updater",
+  };
+  try {
+    const relRes = await doFetch(
+      `https://api.github.com/repos/${slug}/releases/tags/${encodeURIComponent(opts.tag)}`,
+      {
+        headers: ghHeaders,
+        signal: AbortSignal.timeout(opts.timeoutMs),
+      },
+    );
+    if (relRes.status === 404) {
+      return { status: "missing" };
+    }
+    if (!relRes.ok) {
+      return {
+        status: "error",
+        reason: `GitHub release asset lookup returned HTTP ${relRes.status} for ${opts.tag}`,
+      };
+    }
+    const relJson = (await relRes.json()) as {
+      assets?: Array<{ name?: unknown; browser_download_url?: unknown; size?: unknown }>;
+    };
+    const assets = Array.isArray(relJson.assets) ? relJson.assets : [];
+    const sumAsset = assets.find(
+      (a) => a && typeof a.name === "string" && a.name.trim() === "SHA256SUMS.txt",
+    );
+    if (!sumAsset || typeof sumAsset.browser_download_url !== "string") {
+      return { status: "missing" };
+    }
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(sumAsset.browser_download_url);
+    } catch {
+      return { status: "error", reason: "Invalid SHA256SUMS.txt asset URL" };
+    }
+    if (
+      parsedUrl.protocol !== "https:" ||
+      !ALLOWED_GITHUB_ASSET_HOSTS.has(parsedUrl.hostname.toLowerCase())
+    ) {
+      return {
+        status: "error",
+        reason: `Refusing to download SHA256SUMS.txt from untrusted host: ${parsedUrl.hostname}`,
+      };
+    }
+    if (typeof sumAsset.size === "number" && sumAsset.size > MAX_CHECKSUMS_BYTES) {
+      return { status: "error", reason: "SHA256SUMS.txt exceeds maximum allowed size" };
+    }
+    const dlRes = await doFetch(parsedUrl.toString(), {
+      headers: { "User-Agent": "agy-fast-updater" },
+      signal: AbortSignal.timeout(opts.timeoutMs),
+    });
+    if (!dlRes.ok) {
+      return {
+        status: "error",
+        reason: `Downloading SHA256SUMS.txt failed with HTTP ${dlRes.status}`,
+      };
+    }
+    const text = await dlRes.text();
+    if (Buffer.byteLength(text, "utf8") > MAX_CHECKSUMS_BYTES) {
+      return { status: "error", reason: "Downloaded SHA256SUMS.txt exceeds maximum allowed size" };
+    }
+    return { status: "found", text };
+  } catch (err) {
+    return {
+      status: "error",
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 export function parseAutoUpdateMode(raw: string | undefined): AutoUpdateMode | null {
@@ -445,7 +808,7 @@ export async function resolveUpdaterSettings(
   const cfg = await readUpdaterConfig(env);
   const envMode = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
   const cfgMode = parseAutoUpdateMode(cfg.autoUpdate);
-  const mode: AutoUpdateMode = envMode ?? cfgMode ?? "auto";
+  const mode: AutoUpdateMode = envMode ?? cfgMode ?? "notify";
 
   const envHours = Number.parseFloat(env.AGY_FAST_UPDATE_INTERVAL_HOURS ?? "");
   const rawHours =
@@ -658,6 +1021,26 @@ export function buildGithubReleaseUrl(
   return `https://github.com/${slug}/releases`;
 }
 
+export function buildGithubCompareUrl(
+  repoUrl: string,
+  fromVersion: string,
+  toRef?: string,
+  toCommitSha?: string,
+): string | undefined {
+  const slug = extractGithubSlug(repoUrl);
+  if (!slug) return undefined;
+  const parsedFrom = parseSemver(fromVersion);
+  if (!parsedFrom) return undefined;
+  const fromTag = `v${parsedFrom[0]}.${parsedFrom[1]}.${parsedFrom[2]}`;
+  const trimmedRef = toRef?.trim();
+  const toTarget =
+    trimmedRef && parseSemver(trimmedRef)
+      ? trimmedRef
+      : toCommitSha?.trim() || trimmedRef;
+  if (!toTarget || toTarget === fromTag) return undefined;
+  return `https://github.com/${slug}/compare/${encodeURIComponent(fromTag)}...${encodeURIComponent(toTarget)}`;
+}
+
 function sanitizeGithubHtmlUrl(raw: unknown, fallback?: string): string | undefined {
   if (typeof raw === "string") {
     const trimmed = raw.trim();
@@ -698,7 +1081,7 @@ export async function fetchLatestRemoteVersion(opts: {
     let confirmedUntagged = false;
     const tagsRes = await execBinaryAsync(
       "git",
-      ["ls-remote", "--tags", "--refs", "--", safeRepoUrl],
+      ["ls-remote", "--tags", "--", safeRepoUrl],
       { cwd: os.tmpdir(), timeoutMs, env: gitEnv },
     );
     if (!tagsRes.error && !tagsRes.timedOut && tagsRes.exitCode === 0) {
@@ -708,6 +1091,7 @@ export async function fetchLatestRemoteVersion(opts: {
           ref: latest.tag,
           version: latest.version,
           commitSha: latest.commitSha,
+          ...(latest.tagObjectSha ? { tagObjectSha: latest.tagObjectSha } : {}),
           releaseUrl: buildGithubReleaseUrl(safeRepoUrl, latest.tag, latest.commitSha),
           source: "git-tags",
         };
@@ -1157,6 +1541,26 @@ export async function runPluginUpdate(
       fetchFn: opts.fetchFn,
     });
     const prevState = await readUpdateState(env, pluginDir);
+    const remoteHijackError = detectTagHijack(
+      prevState,
+      remote.ref,
+      remote.commitSha,
+      remote.tagObjectSha,
+    );
+    if (remoteHijackError) {
+      throw new Error(remoteHijackError);
+    }
+    const compareUrl = buildGithubCompareUrl(
+      repoUrl,
+      currentVersion,
+      remote.ref,
+      remote.commitSha,
+    );
+    const updatedKnownTagCommits = mergeKnownTagCommits(
+      prevState.knownTagCommits,
+      remote.ref,
+      remote.commitSha,
+    );
 
     const hasNewerSemver =
       remote.version !== null && compareSemver(remote.version, currentVersion) > 0;
@@ -1180,6 +1584,7 @@ export async function runPluginUpdate(
           availableReleaseUrl: undefined,
           availableInstallKind: undefined,
           availableReason: undefined,
+          knownTagCommits: updatedKnownTagCommits,
           ...(clearStaleSkip ? { skippedVersion: undefined } : {}),
           lastError: undefined,
         },
@@ -1193,6 +1598,7 @@ export async function runPluginUpdate(
         latestRef: remote.ref,
         commitSha: remote.commitSha,
         releaseUrl: remote.releaseUrl,
+        compareUrl,
         publishedAt: remote.publishedAt,
         installKind,
         message: `agy-fast v${currentVersion} is already up to date.`,
@@ -1245,6 +1651,7 @@ export async function runPluginUpdate(
           availableReleaseUrl: remote.releaseUrl,
           availableInstallKind: installKind,
           availableReason: reason,
+          knownTagCommits: updatedKnownTagCommits,
           ...(shouldClearSkip ? { skippedVersion: undefined } : {}),
           lastError: undefined,
         },
@@ -1259,6 +1666,7 @@ export async function runPluginUpdate(
         latestRef: remote.ref,
         commitSha: remote.commitSha,
         releaseUrl: remote.releaseUrl,
+        compareUrl,
         publishedAt: remote.publishedAt,
         installKind,
         message: remote.version
@@ -1276,10 +1684,36 @@ export async function runPluginUpdate(
     const gitEnv = withNonInteractiveGitEnv(env);
 
     const safeRepoUrl = validateRepoUrl(repoUrl);
+    // Force LF checkout regardless of host core.autocrlf (e.g. Git for Windows defaults
+    // to core.autocrlf=true), so SHA256SUMS.txt digests generated on Linux match staged bytes.
     const cloneArgs =
       remote.ref === "HEAD"
-        ? ["clone", "--depth", "1", "--", safeRepoUrl, stagingDir]
-        : ["clone", "--depth", "1", "--branch", remote.ref, "--", safeRepoUrl, stagingDir];
+        ? [
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "clone",
+            "--depth",
+            "1",
+            "--",
+            safeRepoUrl,
+            stagingDir,
+          ]
+        : [
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "clone",
+            "--depth",
+            "1",
+            "--branch",
+            remote.ref,
+            "--",
+            safeRepoUrl,
+            stagingDir,
+          ];
     const cloneRes = await execBinaryAsync("git", cloneArgs, {
       cwd: paths.cacheDir,
       timeoutMs: Math.max(timeoutMs, 30_000),
@@ -1291,6 +1725,82 @@ export async function runPluginUpdate(
           cloneRes.error ||
           `git clone failed for ${remote.ref}`,
       );
+    }
+
+    const headRevRes = await execBinaryAsync("git", ["rev-parse", "HEAD"], {
+      cwd: stagingDir,
+      timeoutMs: 5_000,
+      env: gitEnv,
+    });
+    const stagedCommitSha =
+      !headRevRes.error && !headRevRes.timedOut && headRevRes.exitCode === 0
+        ? normalizeCommitSha(headRevRes.stdout)
+        : undefined;
+    const expectedCommitSha = normalizeCommitSha(remote.commitSha);
+    if (expectedCommitSha && stagedCommitSha !== expectedCommitSha) {
+      throw new Error(
+        stagedCommitSha
+          ? `Security check failed: cloned '${remote.ref}' resolved to commit ${stagedCommitSha.slice(0, 12)}, expected ${expectedCommitSha.slice(0, 12)} (possible tag hijack during fetch).`
+          : `Security check failed: unable to verify cloned HEAD commit for '${remote.ref}' (expected ${expectedCommitSha.slice(0, 12)}).`,
+      );
+    }
+    const stagedHijackError = detectTagHijack(
+      prevState,
+      remote.ref,
+      stagedCommitSha,
+      remote.tagObjectSha,
+    );
+    if (stagedHijackError) {
+      throw new Error(stagedHijackError);
+    }
+
+    const effectiveCommitSha = stagedCommitSha ?? expectedCommitSha ?? remote.commitSha;
+    const finalKnownTagCommits = mergeKnownTagCommits(
+      updatedKnownTagCommits,
+      remote.ref,
+      effectiveCommitSha,
+    );
+
+    let checksumVerified = false;
+    const requireChecksums = isChecksumsRequired(env);
+    if (remote.version !== null) {
+      let checksumsText: string | null = null;
+      if (typeof opts.checksumsText === "string") {
+        checksumsText = opts.checksumsText;
+      } else if (extractGithubSlug(safeRepoUrl)) {
+        const assetRes = await fetchReleaseChecksumsAsset({
+          repoUrl: safeRepoUrl,
+          tag: remote.ref,
+          timeoutMs,
+          fetchFn: opts.fetchFn,
+        });
+        if (assetRes.status === "found") {
+          checksumsText = assetRes.text;
+        } else if (requireChecksums) {
+          throw new Error(
+            assetRes.status === "error"
+              ? `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1): ${assetRes.reason}`
+              : `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1), but release '${remote.ref}' has no SHA256SUMS.txt asset.`,
+          );
+        }
+      } else if (requireChecksums) {
+        throw new Error(
+          `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1), but update source '${safeRepoUrl}' does not publish GitHub release checksums.`,
+        );
+      }
+
+      if (checksumsText !== null) {
+        const sumCheck = await verifyStagedChecksums(stagingDir, checksumsText, {
+          tag: remote.ref,
+          commitSha: effectiveCommitSha,
+        });
+        if (!sumCheck.ok) {
+          throw new Error(
+            `Security check failed: ${sumCheck.reason || "SHA256SUMS.txt verification failed"}`,
+          );
+        }
+        checksumVerified = true;
+      }
     }
 
     const stagedCheck = await verifyStagedPlugin(stagingDir);
@@ -1316,7 +1826,8 @@ export async function runPluginUpdate(
           availableReleaseUrl: undefined,
           availableInstallKind: undefined,
           availableReason: undefined,
-          lastAppliedCommit: remote.commitSha,
+          lastAppliedCommit: effectiveCommitSha,
+          knownTagCommits: finalKnownTagCommits,
           lastError: undefined,
         },
         env,
@@ -1327,8 +1838,10 @@ export async function runPluginUpdate(
         currentVersion,
         latestVersion: stagedCheck.version,
         latestRef: remote.ref,
-        commitSha: remote.commitSha,
+        commitSha: effectiveCommitSha,
         releaseUrl: remote.releaseUrl,
+        compareUrl,
+        checksumVerified,
         publishedAt: remote.publishedAt,
         installKind,
         message: `agy-fast v${currentVersion} is already up to date.`,
@@ -1382,7 +1895,8 @@ export async function runPluginUpdate(
         lastAppliedVersion: stagedCheck.version,
         lastAppliedFrom: currentVersion,
         lastAppliedAt: nowIso,
-        lastAppliedCommit: remote.commitSha,
+        lastAppliedCommit: effectiveCommitSha,
+        knownTagCommits: finalKnownTagCommits,
         notifiedAppliedVersion: opts.background ? undefined : stagedCheck.version,
         lastError: undefined,
       },
@@ -1395,11 +1909,13 @@ export async function runPluginUpdate(
       currentVersion,
       latestVersion: stagedCheck.version,
       latestRef: remote.ref,
-      commitSha: remote.commitSha,
+      commitSha: effectiveCommitSha,
       releaseUrl: remote.releaseUrl,
+      compareUrl,
+      checksumVerified,
       publishedAt: remote.publishedAt,
       installKind,
-      message: `Updated agy-fast v${currentVersion} -> v${stagedCheck.version} (${installKind}).`,
+      message: `Updated agy-fast v${currentVersion} -> v${stagedCheck.version} (${installKind}${checksumVerified ? ", SHA-256 verified" : ""}).`,
     };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);

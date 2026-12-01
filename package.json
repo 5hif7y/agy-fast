@@ -1,6 +1,6 @@
 {
   "name": "agy-fast",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Policy-compliant latency and tool-call accelerator plugin for Google Antigravity",
   "type": "module",
   "author": "inkwhite <714395048@qq.com>",
@@ -33,6 +33,7 @@
     "README.md",
     "README.zh-CN.md",
     "README.zh-TW.md",
+    "README.ja.md",
     "CHANGELOG.md",
     "LICENSE"
   ],

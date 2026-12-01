@@ -1287,4 +1287,41 @@ describe("session-start hook", () => {
       await fs.rm(tmpBase, { recursive: true, force: true });
     }
   });
+
+  it("emits [agy-fast rule-limit] only when workspace rule files exceed 24,000 B (Desktop v2.34-v2.36 / CLI v1.5.x) while staying <=1500 B", async () => {
+    const tmpRuleWs = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rule-cap-"));
+    try {
+      await fs.writeFile(
+        path.join(tmpRuleWs, "package.json"),
+        JSON.stringify({ name: "rule-cap-demo" }),
+        "utf8",
+      );
+      await fs.writeFile(path.join(tmpRuleWs, "AGENTS.md"), "a".repeat(24_000), "utf8");
+
+      const okRes = await runHook(JSON.stringify({ cwd: tmpRuleWs }));
+      assert.equal(okRes.code, 0);
+      const okMsg: string = JSON.parse(okRes.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+      assert.ok(okMsg);
+      assert.doesNotMatch(okMsg, /\[agy-fast rule-limit\]/);
+
+      // Exceeding 24,000 B triggers the version-scoped silent-truncation warning
+      await fs.writeFile(path.join(tmpRuleWs, "AGENTS.md"), "a".repeat(30_000), "utf8");
+      await fs.mkdir(path.join(tmpRuleWs, ".agent", "rules"), { recursive: true });
+      await fs.writeFile(
+        path.join(tmpRuleWs, ".agent", "rules", "extra.md"),
+        "b".repeat(25_000),
+        "utf8",
+      );
+      const warnRes = await runHook(JSON.stringify({ cwd: tmpRuleWs }));
+      assert.equal(warnRes.code, 0);
+      const warnMsg: string = JSON.parse(warnRes.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+      assert.ok(warnMsg);
+      assert.ok(Buffer.byteLength(warnMsg, "utf8") <= 1500);
+      assert.match(warnMsg, /\[agy-fast rule-limit\] AGENTS\.md/);
+      assert.match(warnMsg, /Desktop v2\.34-v2\.36 \/ CLI v1\.5\.x/);
+      assert.match(warnMsg, /\(\+1 more\)/);
+    } finally {
+      await fs.rm(tmpRuleWs, { recursive: true, force: true });
+    }
+  });
 });

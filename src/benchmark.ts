@@ -135,9 +135,11 @@ function printUsage(): void {
       "  node dist/benchmark.mjs analyze <path...> [--recent <N>] [--since <ISO>] [--until <ISO>] [--split-usage] [--json]",
       "  node dist/benchmark.mjs analyze --local [--recent <N>] [--since <ISO>] [--until <ISO>] [--split-usage] [--json]",
       "  node dist/benchmark.mjs compare --before <path> --after <path> [--json]",
+      "  node dist/benchmark.mjs compare --surfaces [--recent <N>] [--since <ISO>] [--until <ISO>] [--json]",
       "",
       "Options:",
       "  --local        Scan local Antigravity brain dirs (Desktop 2.0, CLI, IDE, and ACP)",
+      "  --surfaces     Compare local Desktop 2.0 (~/.gemini/antigravity/brain) vs. CLI (~/.gemini/antigravity-cli/brain)",
       "  --recent <N>   Analyze only the N most recently modified transcripts",
       "  --since <ISO>  Include only steps at or after an ISO-8601 timestamp (e.g. 2026-11-19T12:51:00+08:00)",
       "  --until <ISO>  Include only steps at or before an ISO-8601 timestamp",
@@ -268,11 +270,44 @@ async function main(argv: string[]): Promise<void> {
   if (cmd === "compare") {
     let beforePath = "";
     let afterPath = "";
+    let compareSurfaces = false;
+    let recent: number | undefined;
+    let sinceMs: number | undefined;
+    let untilMs: number | undefined;
     let asJson = false;
     for (let i = 1; i < args.length; i++) {
       const a = args[i]!;
       if (a === "--json") {
         asJson = true;
+      } else if (a === "--surfaces") {
+        compareSurfaces = true;
+      } else if (a === "--recent" || a.startsWith("--recent=")) {
+        const raw = a === "--recent" ? args[++i] : a.slice("--recent=".length);
+        const parsed = raw !== undefined ? parsePositiveInt(raw) : null;
+        if (parsed === null) {
+          process.stderr.write("Error: --recent must be a positive integer\n");
+          process.exitCode = 1;
+          return;
+        }
+        recent = parsed;
+      } else if (a === "--since" || a.startsWith("--since=")) {
+        const raw = a === "--since" ? args[++i] : a.slice("--since=".length);
+        const parsed = raw !== undefined ? parseIsoTimestamp(raw) : null;
+        if (parsed === null) {
+          process.stderr.write("Error: --since must be a valid ISO-8601 date or timestamp\n");
+          process.exitCode = 1;
+          return;
+        }
+        sinceMs = parsed;
+      } else if (a === "--until" || a.startsWith("--until=")) {
+        const raw = a === "--until" ? args[++i] : a.slice("--until=".length);
+        const parsed = raw !== undefined ? parseIsoTimestamp(raw, true) : null;
+        if (parsed === null) {
+          process.stderr.write("Error: --until must be a valid ISO-8601 date or timestamp\n");
+          process.exitCode = 1;
+          return;
+        }
+        untilMs = parsed;
       } else if (a === "--before" || a.startsWith("--before=")) {
         const val = a === "--before" ? args[++i] : a.slice("--before=".length);
         if (!val || (a === "--before" && val.startsWith("-"))) {
@@ -295,6 +330,44 @@ async function main(argv: string[]): Promise<void> {
         return;
       }
     }
+    if (sinceMs !== undefined && untilMs !== undefined && sinceMs > untilMs) {
+      process.stderr.write("Error: --since must be earlier than or equal to --until\n");
+      process.exitCode = 1;
+      return;
+    }
+    if (compareSurfaces) {
+      if (beforePath || afterPath) {
+        process.stderr.write("Error: --surfaces cannot be combined with --before/--after\n");
+        process.exitCode = 1;
+        return;
+      }
+      const geminiRoot = process.env.GEMINI_HOME?.trim()
+        ? path.resolve(process.env.GEMINI_HOME.trim())
+        : path.join(getHomeDir(), ".gemini");
+      const desktopBrain = path.join(geminiRoot, "antigravity", "brain");
+      const cliBrain = path.join(geminiRoot, "antigravity-cli", "brain");
+      const desktopSkipped: SkippedTranscriptFile[] = [];
+      const cliSkipped: SkippedTranscriptFile[] = [];
+      const baseOpts: AnalyzeOptions = {};
+      if (recent !== undefined) baseOpts.recent = recent;
+      if (sinceMs !== undefined) baseOpts.sinceMs = sinceMs;
+      if (untilMs !== undefined) baseOpts.untilMs = untilMs;
+      const [desktop, cli] = await Promise.all([
+        analyzePaths([desktopBrain], { ...baseOpts, skippedFiles: desktopSkipped }),
+        analyzePaths([cliBrain], { ...baseOpts, skippedFiles: cliSkipped }),
+      ]);
+      warnSkippedFiles([...desktopSkipped, ...cliSkipped]);
+      process.stdout.write(
+        asJson
+          ? `${JSON.stringify({ desktop, cli }, null, 2)}\n`
+          : `${formatCompareMarkdown(desktop, cli, {
+              title: "# Antigravity Surface Comparison (Desktop 2.0 vs CLI)",
+              before: "Desktop 2.0",
+              after: "CLI",
+            })}\n`,
+      );
+      return;
+    }
     if (!beforePath || !afterPath) {
       printUsage();
       process.exitCode = 1;
@@ -306,9 +379,13 @@ async function main(argv: string[]): Promise<void> {
     }
     const beforeSkipped: SkippedTranscriptFile[] = [];
     const afterSkipped: SkippedTranscriptFile[] = [];
+    const baseOpts: AnalyzeOptions = {};
+    if (recent !== undefined) baseOpts.recent = recent;
+    if (sinceMs !== undefined) baseOpts.sinceMs = sinceMs;
+    if (untilMs !== undefined) baseOpts.untilMs = untilMs;
     const [before, after] = await Promise.all([
-      analyzePaths([beforePath], { skippedFiles: beforeSkipped }),
-      analyzePaths([afterPath], { skippedFiles: afterSkipped }),
+      analyzePaths([beforePath], { ...baseOpts, skippedFiles: beforeSkipped }),
+      analyzePaths([afterPath], { ...baseOpts, skippedFiles: afterSkipped }),
     ]);
     warnSkippedFiles([...beforeSkipped, ...afterSkipped]);
     process.stdout.write(

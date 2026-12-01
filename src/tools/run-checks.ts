@@ -81,6 +81,118 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+interface CompactPassEntry {
+  index: number;
+  compactHeader: string;
+  body: string;
+  fullBlock: string;
+  truncated: boolean;
+}
+
+/**
+ * Shrinks PASS blocks to clean 1-line summaries within char and UTF-8 byte
+ * pools: drops echoed `(`command`)` tags first, then water-fills 1-line bodies.
+ * Reports `truncated: true` whenever any PASS block is modified from `fullBlock`.
+ */
+function shrinkPassBlocks(
+  passEntries: CompactPassEntry[],
+  passPoolChars: number,
+  passPoolBytes: number,
+  blocks: string[],
+): { passChars: number; passBytes: number; truncated: boolean } {
+  const noCmds = passEntries.map((p) => `${p.compactHeader}: ${p.body}`);
+  const totalNoCmdChars = noCmds.reduce((sum, s) => sum + s.length, 0);
+  const totalNoCmdBytes = noCmds.reduce(
+    (sum, s) => sum + Buffer.byteLength(s, "utf8"),
+    0,
+  );
+
+  let passChars = 0;
+  let passBytes = 0;
+  let truncated = false;
+
+  if (totalNoCmdChars <= passPoolChars && totalNoCmdBytes <= passPoolBytes) {
+    const cmdOverheadChars = passEntries.map(
+      (p, idx) => p.fullBlock.length - noCmds[idx]!.length,
+    );
+    const cmdOverheadBytes = passEntries.map(
+      (p, idx) =>
+        Buffer.byteLength(p.fullBlock, "utf8") -
+        Buffer.byteLength(noCmds[idx]!, "utf8"),
+    );
+    const extraCharShares = computeWaterFillBudgets(
+      cmdOverheadChars,
+      passPoolChars - totalNoCmdChars,
+    );
+    const extraByteShares = computeWaterFillBudgets(
+      cmdOverheadBytes,
+      passPoolBytes - totalNoCmdBytes,
+    );
+    for (let idx = 0; idx < passEntries.length; idx++) {
+      const p = passEntries[idx]!;
+      const keepFull =
+        cmdOverheadChars[idx]! <= (extraCharShares[idx] ?? 0) &&
+        cmdOverheadBytes[idx]! <= (extraByteShares[idx] ?? 0);
+      const chosen = keepFull ? p.fullBlock : noCmds[idx]!;
+      if (chosen !== p.fullBlock) truncated = true;
+      blocks[p.index] = chosen;
+      passChars += chosen.length;
+      passBytes += Buffer.byteLength(chosen, "utf8");
+    }
+    return { passChars, passBytes, truncated };
+  }
+
+  const passCharShares = computeWaterFillBudgets(
+    noCmds.map((s) => s.length),
+    passPoolChars,
+  );
+  const passByteShares = computeWaterFillBudgets(
+    noCmds.map((s) => Buffer.byteLength(s, "utf8")),
+    passPoolBytes,
+  );
+
+  for (let idx = 0; idx < passEntries.length; idx++) {
+    const p = passEntries[idx]!;
+    const noCmd = noCmds[idx]!;
+    const shareChars = passCharShares[idx] ?? 0;
+    const shareBytes = passByteShares[idx] ?? 0;
+    let shrunk = noCmd;
+    if (
+      noCmd.length > shareChars ||
+      Buffer.byteLength(noCmd, "utf8") > shareBytes
+    ) {
+      const hdrBytes = Buffer.byteLength(p.compactHeader, "utf8");
+      const bodyCharsAvail = shareChars - p.compactHeader.length - 2;
+      const bodyBytesAvail = shareBytes - hdrBytes - 2;
+      if (bodyCharsAvail >= 8 && bodyBytesAvail >= 8) {
+        const trimmedBody = sliceUtf8Bytes(
+          sliceSafeChars(p.body, bodyCharsAvail - 3),
+          bodyBytesAvail - 3,
+        );
+        shrunk =
+          trimmedBody.length > 0
+            ? `${p.compactHeader}: ${trimmedBody}...`
+            : p.compactHeader;
+      } else if (
+        p.compactHeader.length <= shareChars &&
+        hdrBytes <= shareBytes
+      ) {
+        shrunk = p.compactHeader;
+      } else {
+        shrunk = sliceUtf8Bytes(
+          sliceSafeChars(p.compactHeader, shareChars),
+          shareBytes,
+        );
+      }
+    }
+    if (shrunk !== p.fullBlock) truncated = true;
+    blocks[p.index] = shrunk;
+    passChars += shrunk.length;
+    passBytes += Buffer.byteLength(shrunk, "utf8");
+  }
+  return { passChars, passBytes, truncated };
+}
+
 export async function runChecks(
   input: RunChecksInput,
   budgetMs = MCP_CALL_BUDGET_SEC * 1000,
@@ -376,13 +488,6 @@ export async function runChecks(
         entry.rawBody !== "(no output)",
     );
 
-  interface CompactPassEntry {
-    index: number;
-    compactHeader: string;
-    body: string;
-    fullBlock: string;
-    truncated: boolean;
-  }
   interface CompactFailEntry {
     index: number;
     spec: NormalizedCommand;
@@ -571,10 +676,10 @@ export async function runChecks(
         passBytes += Buffer.byteLength(p.fullBlock, "utf8");
       }
 
-      if (failEntries.length > 0) {
-        const availAfterNotRunChars = Math.max(0, availChars - notRunChars);
-        const availAfterNotRunBytes = Math.max(0, availBytes - notRunBytes);
+      const availAfterNotRunChars = Math.max(0, availChars - notRunChars);
+      const availAfterNotRunBytes = Math.max(0, availBytes - notRunBytes);
 
+      if (failEntries.length > 0) {
         const rawFailPoolChars = Math.max(0, availAfterNotRunChars - passChars);
         const rawFailPoolBytes = Math.max(0, availAfterNotRunBytes - passBytes);
 
@@ -627,60 +732,15 @@ export async function runChecks(
               0,
               availAfterNotRunBytes - Math.max(rawFailPoolBytes, desiredFailBytes),
             );
-            const passCharShares = computeWaterFillBudgets(
-              passEntries.map((p) => p.fullBlock.length),
+            const passShrink = shrinkPassBlocks(
+              passEntries,
               passPoolChars,
-            );
-            const passByteShares = computeWaterFillBudgets(
-              passEntries.map((p) => Buffer.byteLength(p.fullBlock, "utf8")),
               passPoolBytes,
+              blocks,
             );
-
-            passChars = 0;
-            passBytes = 0;
-            for (let pIdx = 0; pIdx < passEntries.length; pIdx++) {
-              const p = passEntries[pIdx]!;
-              const shareChars = passCharShares[pIdx] ?? 0;
-              const shareBytes = passByteShares[pIdx] ?? 0;
-              let shrunk = p.fullBlock;
-              if (
-                shrunk.length > shareChars ||
-                Buffer.byteLength(shrunk, "utf8") > shareBytes
-              ) {
-                truncated = true;
-                const noCmd = `${p.compactHeader}: ${p.body}`;
-                if (
-                  noCmd.length <= shareChars &&
-                  Buffer.byteLength(noCmd, "utf8") <= shareBytes
-                ) {
-                  shrunk = noCmd;
-                } else {
-                  const hdrBytes = Buffer.byteLength(p.compactHeader, "utf8");
-                  const bodyCharsAvail = shareChars - p.compactHeader.length - 2;
-                  const bodyBytesAvail = shareBytes - hdrBytes - 2;
-                  if (bodyCharsAvail >= 8 && bodyBytesAvail >= 8) {
-                    const trimmedBody = sliceUtf8Bytes(
-                      sliceSafeChars(p.body, bodyCharsAvail - 3),
-                      bodyBytesAvail - 3,
-                    );
-                    shrunk = `${p.compactHeader}: ${trimmedBody}...`;
-                  } else if (
-                    p.compactHeader.length <= shareChars &&
-                    hdrBytes <= shareBytes
-                  ) {
-                    shrunk = p.compactHeader;
-                  } else {
-                    shrunk = sliceUtf8Bytes(
-                      sliceSafeChars(p.compactHeader, shareChars),
-                      shareBytes,
-                    );
-                  }
-                }
-              }
-              blocks[p.index] = shrunk;
-              passChars += shrunk.length;
-              passBytes += Buffer.byteLength(shrunk, "utf8");
-            }
+            passChars = passShrink.passChars;
+            passBytes = passShrink.passBytes;
+            if (passShrink.truncated) truncated = true;
           }
         }
 
@@ -757,8 +817,34 @@ export async function runChecks(
             ).text;
           }
 
+          if (Buffer.byteLength(compactedBody, "utf8") > allowedBodyBytes) {
+            compactedBody = truncateHeadTailWithByteNotice(
+              compactedBody,
+              allowedBodyBytes,
+            );
+          }
+          if (compactedBody.length > allowedBodyChars) {
+            compactedBody = truncateHeadTailWithNotice(
+              compactedBody,
+              allowedBodyChars,
+            );
+          }
+
           blocks[entry.index] = `${effectiveHeader}${compactedBody}`;
         }
+      } else if (
+        passEntries.length > 0 &&
+        (passChars > availAfterNotRunChars || passBytes > availAfterNotRunBytes)
+      ) {
+        const passShrink = shrinkPassBlocks(
+          passEntries,
+          availAfterNotRunChars,
+          availAfterNotRunBytes,
+          blocks,
+        );
+        passChars = passShrink.passChars;
+        passBytes = passShrink.passBytes;
+        if (passShrink.truncated) truncated = true;
       }
     }
 
@@ -793,6 +879,16 @@ export async function runChecks(
     const byteCapped = truncateWithByteNotice(text, targetMaxBytes);
     if (byteCapped !== text) truncated = true;
     text = byteCapped;
+    if (text.length > targetMaxChars) {
+      const charClamped = truncateWithNotice(text, targetMaxChars);
+      if (charClamped !== text) truncated = true;
+      text = charClamped;
+    }
+    if (Buffer.byteLength(text, "utf8") > targetMaxBytes) {
+      const hardByteClamped = sliceUtf8Bytes(text, targetMaxBytes);
+      if (hardByteClamped !== text) truncated = true;
+      text = hardByteClamped;
+    }
     return { text, truncated, bodyBudget, bodyByteBudget };
   };
 

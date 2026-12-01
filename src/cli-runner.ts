@@ -60,15 +60,15 @@ export function formatCliUsage(): string {
     "",
     "Commands (aliases):",
     "  outline | quick_outline <file...> [--cwd <dir>] [--max-chars <N>]",
-    "  slice   | read_slices   <path:start-end,...> [--outline <file>] [--cwd <dir>]",
+    "  slice   | read_slices   <path:start-end,...> [--outline <file>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
     "  search  | batch_search  [--text <p>] [--regex <p>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
     "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
     "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
     "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
-    "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>]",
-    "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] (JSON via --json, --file/--from-file, or stdin)",
+    "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
+    "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] --from-file <edits.json> | --json '<json>' | --stdin",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
     "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
@@ -291,6 +291,45 @@ const VALUE_LONG_FLAGS = new Set([
   "--verify-timeout",
   "--max-verify-chars",
 ]);
+
+const MISUSED_FLAG_HINTS: Partial<Record<CliCanonicalTool, Record<string, string>>> = {
+  batch_search: {
+    "--queries":
+      "Pass queries via --text/--regex/--glob/--fuzzy/--git flags or UTF-8 JSON (--from-file / --json / --stdin).",
+  },
+  read_slices: {
+    "--lineranges": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--line-ranges": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--slices": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--range": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--ranges": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--outlines": "Use --outline <file> (repeatable) instead of --outlines.",
+  },
+  quick_outline: {
+    "--paths": "Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts).",
+    "--path": "Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts).",
+    "-p": "Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts).",
+    "--files": "Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts).",
+  },
+  apply_edits: {
+    "--edits": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
+    "--hunks": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
+    "--path": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
+    "--target": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
+  },
+  run_checks: {
+    "--commands": "Pass commands as positional args instead (e.g. --cli check --compact \"cmd1\" \"cmd2\").",
+    "--cmd": "Pass commands as positional args instead (e.g. --cli check --compact \"cmd1\" \"cmd2\").",
+    "--cmds": "Pass commands as positional args instead (e.g. --cli check --compact \"cmd1\" \"cmd2\").",
+  },
+};
+
+function getMisusedFlagHint(tool: CliCanonicalTool, flag: string): string {
+  const eqIdx = flag.startsWith("--") ? flag.indexOf("=") : -1;
+  const normalized = (eqIdx > 2 ? flag.slice(0, eqIdx) : flag).toLowerCase();
+  const hint = MISUSED_FLAG_HINTS[tool]?.[normalized];
+  return hint ? ` ${hint}` : "";
+}
 
 const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   batch_search:
@@ -569,7 +608,7 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
 
     if (arg.startsWith("-")) {
       throw new Error(
-        `Unknown option '${rawArg}' for '${tool}'. Valid flags: ${VALID_FLAGS_HINT[tool]}. Run with '--cli --help' for usage.`,
+        `Unknown option '${rawArg}' for '${tool}'.${getMisusedFlagHint(tool, arg)} Valid flags: ${VALID_FLAGS_HINT[tool]}. Run with '--cli --help' for usage.`,
       );
     }
     if (tool === "batch_search") {
@@ -821,7 +860,7 @@ export async function runAgyFastCli(
   } else if (tool === "apply_edits") {
     if (!jsonInput) {
       stderr.write(
-        "Error: 'edit' requires JSON input via --json, --file, or stdin (e.g. {\"edits\":[...],\"bestEffort\":true}).\n",
+        "Error: 'edit' requires JSON input via --from-file <edits.json>, --json '<json>', or --stdin (e.g. {\"edits\":[...],\"bestEffort\":true}).\n",
       );
       return 1;
     }

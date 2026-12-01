@@ -1634,6 +1634,7 @@ function analyzeTranscriptSessions(sessions) {
   let streamWaitSec = 0;
   let toolExecTimeSec = 0;
   let totalOutputTokens = 0;
+  let timedOutputTokens = 0;
   let editFileCalls = 0;
   let redundantSameTurnEditFileCalls = 0;
   let runCommandCalls = 0;
@@ -1673,8 +1674,14 @@ function analyzeTranscriptSessions(sessions) {
   let multimodalHighCtxToolTurns = 0;
   let contextSum = 0;
   let contextCount = 0;
+  const firstTurnContextSamples = [];
   let over150kCount = 0;
   let over300kCount = 0;
+  let thinkingMeasuredTurns = 0;
+  let emptyThinkingSummaryTurns = 0;
+  let emptySummaryWithHidden200Turns = 0;
+  const estimatedThinkingSamples = [];
+  let soloUiProgressTurns = 0;
   let cacheHitSum = 0;
   let cacheHitCount = 0;
   let turnGapsTotal = 0;
@@ -1700,6 +1707,8 @@ function analyzeTranscriptSessions(sessions) {
   for (const steps of sessions) {
     if (steps.length === 0) continue;
     let hasPlanner = false;
+    let firstTurnCtxRecorded = false;
+    const sessionKindEarly = classifySessionKind(steps);
     let sessionFastCalls = 0;
     let sessionMediaCount = 0;
     let sessionUserMediaCount = 0;
@@ -1775,8 +1784,9 @@ function analyzeTranscriptSessions(sessions) {
       prevTurnHadUserInputBetween = false;
       if (tPlanner !== null) prevPlannerMs = tPlanner;
       const outTok = Number(step.output_tokens ?? 0);
-      if (Number.isFinite(outTok) && outTok > 0) {
-        totalOutputTokens += outTok;
+      const safeOutTok = Number.isFinite(outTok) && outTok > 0 ? outTok : 0;
+      if (safeOutTok > 0) {
+        totalOutputTokens += safeOutTok;
       }
       const inTok = Number(step.input_tokens ?? 0);
       const cacheTok = Number(step.cache_read_tokens ?? 0);
@@ -1785,6 +1795,27 @@ function analyzeTranscriptSessions(sessions) {
       const ctxTok = safeInTok + safeCacheTok;
       const curModel = typeof step.model === "string" && step.model.trim() ? step.model.trim() : null;
       const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+      if (safeOutTok > 0) {
+        thinkingMeasuredTurns += 1;
+        const hasThinkingSummary = typeof step.thinking === "string" && step.thinking.trim().length > 0;
+        const textLen = typeof step.response === "string" ? step.response.length : typeof step.content === "string" ? step.content.length : 0;
+        const callsLen = calls.length > 0 ? JSON.stringify(calls).length : 0;
+        const estHiddenThinking = Math.max(0, safeOutTok - (textLen + callsLen) / 3.5);
+        estimatedThinkingSamples.push(estHiddenThinking);
+        if (!hasThinkingSummary) {
+          emptyThinkingSummaryTurns += 1;
+          if (estHiddenThinking >= 200) {
+            emptySummaryWithHidden200Turns += 1;
+          }
+        }
+      }
+      if (calls.length > 0 && calls.every((c) => typeof c.name === "string" && UI_PROGRESS_TOOLS.has(c.name))) {
+        soloUiProgressTurns += 1;
+      }
+      if (!firstTurnCtxRecorded && sessionKindEarly === "main" && ctxTok > 0 && (typeof step.step_index !== "number" || step.step_index <= 4)) {
+        firstTurnContextSamples.push(ctxTok);
+        firstTurnCtxRecorded = true;
+      }
       const hasBlockingTool = calls.some(
         (c) => typeof c.name === "string" && BLOCKING_TOOLS.has(c.name)
       );
@@ -2116,6 +2147,7 @@ function analyzeTranscriptSessions(sessions) {
         }
       }
       let turnActiveSec = 0;
+      let turnTimed = false;
       if (tPlanner !== null && !hasBlockingTool) {
         if (genericTimes.length > 0) {
           const execGenericTimes = [];
@@ -2158,6 +2190,9 @@ function analyzeTranscriptSessions(sessions) {
             activeTimeSec += execSec;
             turnActiveSec += execSec;
           }
+          if (llmSec <= 600 && spreadSec <= 600) {
+            turnTimed = true;
+          }
         } else if (nextPlannerMs !== null && !sawErrorBeforeNextPlanner && step.status !== "ERROR" && calls.length === 0 && genericSteps.length === 0) {
           const spanSec = Math.max(0, (nextPlannerMs - tPlanner) / 1e3);
           if (spanSec <= 600) {
@@ -2166,8 +2201,12 @@ function analyzeTranscriptSessions(sessions) {
             llmTimeSec += spanSec;
             activeTimeSec += spanSec;
             turnActiveSec += spanSec;
+            turnTimed = true;
           }
         }
+      }
+      if (turnTimed && safeOutTok > 0) {
+        timedOutputTokens += safeOutTok;
       }
       if (turnCorruptedAgyCalls > 0) {
         agyCorruptedArgWastedSec += turnActiveSec;
@@ -2196,6 +2235,20 @@ function analyzeTranscriptSessions(sessions) {
     }
   }
   const fastTotal = Object.values(agyFastToolCalls).reduce((a, b) => a + b, 0);
+  const medianOf = (arr) => {
+    if (arr.length === 0) return 0;
+    const sorted = [...arr].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  };
+  const firstTurnContextAvgTokens = firstTurnContextSamples.length > 0 ? Math.round(
+    firstTurnContextSamples.reduce((a, b) => a + b, 0) / firstTurnContextSamples.length
+  ) : 0;
+  const firstTurnContextMedianTokens = Math.round(medianOf(firstTurnContextSamples));
+  const estimatedThinkingMedianTokens = Math.round(medianOf(estimatedThinkingSamples));
+  const estimatedThinkingMeanTokens = estimatedThinkingSamples.length > 0 ? Math.round(
+    estimatedThinkingSamples.reduce((a, b) => a + b, 0) / estimatedThinkingSamples.length
+  ) : 0;
   return {
     sessions: validSessions,
     mainSessions,
@@ -2216,7 +2269,7 @@ function analyzeTranscriptSessions(sessions) {
     streamWaitSec: round2(streamWaitSec),
     toolExecTimeSec: round2(toolExecTimeSec),
     totalOutputTokens,
-    effectiveTps: activeTimeSec > 0 ? round2(totalOutputTokens / activeTimeSec) : 0,
+    effectiveTps: activeTimeSec > 0 ? round2(timedOutputTokens / activeTimeSec) : 0,
     editFileCalls,
     redundantSameTurnEditFileCalls,
     runCommandCalls,
@@ -2249,8 +2302,15 @@ function analyzeTranscriptSessions(sessions) {
     multimodalHighCtxUserOnlyTurns,
     multimodalHighCtxToolTurns,
     avgContextTokens: contextCount > 0 ? Math.round(contextSum / contextCount) : 0,
+    firstTurnContextAvgTokens,
+    firstTurnContextMedianTokens,
     over150kContextRatio: contextCount > 0 ? over150kCount / contextCount : 0,
     over300kContextRatio: contextCount > 0 ? over300kCount / contextCount : 0,
+    emptyThinkingSummaryRatio: thinkingMeasuredTurns > 0 ? emptyThinkingSummaryTurns / thinkingMeasuredTurns : 0,
+    estimatedThinkingMedianTokens,
+    estimatedThinkingMeanTokens,
+    emptySummaryWithHiddenThinkingRatio: emptyThinkingSummaryTurns > 0 ? emptySummaryWithHidden200Turns / emptyThinkingSummaryTurns : 0,
+    soloUiProgressTurns,
     avgCacheHitRate: cacheHitCount > 0 ? cacheHitSum / cacheHitCount : 0,
     over60sGapRatio: turnGapsTotal > 0 ? turnGapsOver60s / turnGapsTotal : 0,
     longSse60sTurns,
@@ -2631,8 +2691,15 @@ function formatMetricsMarkdown(m) {
     `| Redundant same-turn edit_file ratio | ${editRedundancy} (${m.redundantSameTurnEditFileCalls}/${m.editFileCalls}) |`,
     `| Read-only search shell ratio | ${readonlyShellRatio} (${m.readonlySearchRunCommandCalls}/${m.runCommandCalls}) |`,
     `| Average context size (tokens) | ${m.avgContextTokens.toLocaleString("en-US")} |`,
+    ...m.firstTurnContextMedianTokens > 0 ? [
+      `| Turn-1 main baseline context (med / avg tokens) | ${m.firstTurnContextMedianTokens.toLocaleString("en-US")} / ${m.firstTurnContextAvgTokens.toLocaleString("en-US")} |`
+    ] : [],
     `| Turns >= 150k context | ${pct(m.over150kContextRatio)} |`,
     ...m.over300kContextRatio > 0 ? [`| Turns >= 300k context | ${pct(m.over300kContextRatio)} |`] : [],
+    ...m.estimatedThinkingMeanTokens > 0 ? [
+      `| Thinking visibility vs. depth (empty-summary / est-hidden med/mean / empty>=200t) | ${pct(m.emptyThinkingSummaryRatio)} / ${m.estimatedThinkingMedianTokens}/${m.estimatedThinkingMeanTokens} tok / ${pct(m.emptySummaryWithHiddenThinkingRatio)} |`
+    ] : [],
+    ...m.soloUiProgressTurns > 0 ? [`| Solo UI-progress turns (update_focus/update_steps) | ${m.soloUiProgressTurns} |`] : [],
     `| Average Prompt Cache hit rate | ${pct(m.avgCacheHitRate)} |`,
     `| Turn gaps > 60s | ${pct(m.over60sGapRatio)} |`,
     ...m.longSse60sTurns > 0 ? [`| Long SSE turns (>=60s / >=120s) | ${m.longSse60sTurns} / ${m.longSse120sTurns} |`] : [],
@@ -2676,13 +2743,16 @@ function formatDelta(before, after) {
   const d = (after - before) / before * 100;
   return `${d >= 0 ? "+" : ""}${d.toFixed(1)}%`;
 }
-function formatCompareMarkdown(before, after) {
+function formatCompareMarkdown(before, after, labels = {}) {
+  const title = labels.title || "# agy-fast A/B Comparison";
+  const beforeCol = labels.before || "Before";
+  const afterCol = labels.after || "After";
   const showRunChecksHygiene = (before.agyFastToolCalls.run_checks ?? 0) > 0 || (after.agyFastToolCalls.run_checks ?? 0) > 0;
   const fmtCmpMultimodal = (m) => m.mediaLoadedCount > 0 ? `${m.multimodalHighCtxTurns} (tool:${m.multimodalHighCtxToolTurns}, user:${m.multimodalHighCtxUserOnlyTurns}; u${m.userMediaCount}/t${m.toolMediaCount})` : `${m.multimodalHighCtxTurns}`;
   return [
-    "# agy-fast A/B Comparison",
+    title,
     "",
-    "| Metric | Before | After | Change |",
+    `| Metric | ${beforeCol} | ${afterCol} | Change |`,
     "| :--- | ---: | ---: | ---: |",
     `| Sessions | ${before.sessions} | ${after.sessions} | - |`,
     `| LLM turns | ${before.llmTurns} | ${after.llmTurns} | ${formatDelta(before.llmTurns, after.llmTurns)} |`,
@@ -2694,8 +2764,18 @@ function formatCompareMarkdown(before, after) {
     `| Effective throughput (tok/s) | ${before.effectiveTps.toFixed(1)} | ${after.effectiveTps.toFixed(1)} | ${formatDelta(before.effectiveTps, after.effectiveTps)} |`,
     `| Single-tool turn ratio | ${pct(before.singleToolTurnRatio)} | ${pct(after.singleToolTurnRatio)} | ${formatDelta(before.singleToolTurnRatio, after.singleToolTurnRatio)} |`,
     `| Average context (tokens) | ${before.avgContextTokens} | ${after.avgContextTokens} | ${formatDelta(before.avgContextTokens, after.avgContextTokens)} |`,
+    ...before.firstTurnContextMedianTokens > 0 || after.firstTurnContextMedianTokens > 0 ? [
+      `| Turn-1 main baseline (med tokens) | ${before.firstTurnContextMedianTokens} | ${after.firstTurnContextMedianTokens} | ${formatDelta(before.firstTurnContextMedianTokens, after.firstTurnContextMedianTokens)} |`
+    ] : [],
     ...before.over300kContextRatio > 0 || after.over300kContextRatio > 0 ? [
       `| Turns >= 300k context | ${pct(before.over300kContextRatio)} | ${pct(after.over300kContextRatio)} | ${formatDelta(before.over300kContextRatio, after.over300kContextRatio)} |`
+    ] : [],
+    ...before.estimatedThinkingMeanTokens > 0 || after.estimatedThinkingMeanTokens > 0 ? [
+      `| Empty thinking summary % | ${pct(before.emptyThinkingSummaryRatio)} | ${pct(after.emptyThinkingSummaryRatio)} | ${formatDelta(before.emptyThinkingSummaryRatio, after.emptyThinkingSummaryRatio)} |`,
+      `| Est. hidden thinking (med / mean tok) | ${before.estimatedThinkingMedianTokens} / ${before.estimatedThinkingMeanTokens} | ${after.estimatedThinkingMedianTokens} / ${after.estimatedThinkingMeanTokens} | ${formatDelta(before.estimatedThinkingMeanTokens, after.estimatedThinkingMeanTokens)} |`
+    ] : [],
+    ...before.soloUiProgressTurns > 0 || after.soloUiProgressTurns > 0 ? [
+      `| Solo UI-progress turns | ${before.soloUiProgressTurns} | ${after.soloUiProgressTurns} | ${formatDelta(before.soloUiProgressTurns, after.soloUiProgressTurns)} |`
     ] : [],
     `| Prompt Cache hit rate | ${pct(before.avgCacheHitRate)} | ${pct(after.avgCacheHitRate)} | ${formatDelta(before.avgCacheHitRate, after.avgCacheHitRate)} |`,
     `| Turn gaps > 60s | ${pct(before.over60sGapRatio)} | ${pct(after.over60sGapRatio)} | ${formatDelta(before.over60sGapRatio, after.over60sGapRatio)} |`,
@@ -2913,9 +2993,11 @@ function printUsage() {
       "  node dist/benchmark.mjs analyze <path...> [--recent <N>] [--since <ISO>] [--until <ISO>] [--split-usage] [--json]",
       "  node dist/benchmark.mjs analyze --local [--recent <N>] [--since <ISO>] [--until <ISO>] [--split-usage] [--json]",
       "  node dist/benchmark.mjs compare --before <path> --after <path> [--json]",
+      "  node dist/benchmark.mjs compare --surfaces [--recent <N>] [--since <ISO>] [--until <ISO>] [--json]",
       "",
       "Options:",
       "  --local        Scan local Antigravity brain dirs (Desktop 2.0, CLI, IDE, and ACP)",
+      "  --surfaces     Compare local Desktop 2.0 (~/.gemini/antigravity/brain) vs. CLI (~/.gemini/antigravity-cli/brain)",
       "  --recent <N>   Analyze only the N most recently modified transcripts",
       "  --since <ISO>  Include only steps at or after an ISO-8601 timestamp (e.g. 2026-11-19T12:51:00+08:00)",
       "  --until <ISO>  Include only steps at or before an ISO-8601 timestamp",
@@ -3041,11 +3123,44 @@ async function main(argv) {
   if (cmd === "compare") {
     let beforePath = "";
     let afterPath = "";
+    let compareSurfaces = false;
+    let recent;
+    let sinceMs;
+    let untilMs;
     let asJson = false;
     for (let i = 1; i < args.length; i++) {
       const a = args[i];
       if (a === "--json") {
         asJson = true;
+      } else if (a === "--surfaces") {
+        compareSurfaces = true;
+      } else if (a === "--recent" || a.startsWith("--recent=")) {
+        const raw = a === "--recent" ? args[++i] : a.slice("--recent=".length);
+        const parsed = raw !== void 0 ? parsePositiveInt(raw) : null;
+        if (parsed === null) {
+          process.stderr.write("Error: --recent must be a positive integer\n");
+          process.exitCode = 1;
+          return;
+        }
+        recent = parsed;
+      } else if (a === "--since" || a.startsWith("--since=")) {
+        const raw = a === "--since" ? args[++i] : a.slice("--since=".length);
+        const parsed = raw !== void 0 ? parseIsoTimestamp(raw) : null;
+        if (parsed === null) {
+          process.stderr.write("Error: --since must be a valid ISO-8601 date or timestamp\n");
+          process.exitCode = 1;
+          return;
+        }
+        sinceMs = parsed;
+      } else if (a === "--until" || a.startsWith("--until=")) {
+        const raw = a === "--until" ? args[++i] : a.slice("--until=".length);
+        const parsed = raw !== void 0 ? parseIsoTimestamp(raw, true) : null;
+        if (parsed === null) {
+          process.stderr.write("Error: --until must be a valid ISO-8601 date or timestamp\n");
+          process.exitCode = 1;
+          return;
+        }
+        untilMs = parsed;
       } else if (a === "--before" || a.startsWith("--before=")) {
         const val = a === "--before" ? args[++i] : a.slice("--before=".length);
         if (!val || a === "--before" && val.startsWith("-")) {
@@ -3069,6 +3184,42 @@ async function main(argv) {
         return;
       }
     }
+    if (sinceMs !== void 0 && untilMs !== void 0 && sinceMs > untilMs) {
+      process.stderr.write("Error: --since must be earlier than or equal to --until\n");
+      process.exitCode = 1;
+      return;
+    }
+    if (compareSurfaces) {
+      if (beforePath || afterPath) {
+        process.stderr.write("Error: --surfaces cannot be combined with --before/--after\n");
+        process.exitCode = 1;
+        return;
+      }
+      const geminiRoot = process.env.GEMINI_HOME?.trim() ? path2.resolve(process.env.GEMINI_HOME.trim()) : path2.join(getHomeDir(), ".gemini");
+      const desktopBrain = path2.join(geminiRoot, "antigravity", "brain");
+      const cliBrain = path2.join(geminiRoot, "antigravity-cli", "brain");
+      const desktopSkipped = [];
+      const cliSkipped = [];
+      const baseOpts2 = {};
+      if (recent !== void 0) baseOpts2.recent = recent;
+      if (sinceMs !== void 0) baseOpts2.sinceMs = sinceMs;
+      if (untilMs !== void 0) baseOpts2.untilMs = untilMs;
+      const [desktop, cli] = await Promise.all([
+        analyzePaths([desktopBrain], { ...baseOpts2, skippedFiles: desktopSkipped }),
+        analyzePaths([cliBrain], { ...baseOpts2, skippedFiles: cliSkipped })
+      ]);
+      warnSkippedFiles([...desktopSkipped, ...cliSkipped]);
+      process.stdout.write(
+        asJson ? `${JSON.stringify({ desktop, cli }, null, 2)}
+` : `${formatCompareMarkdown(desktop, cli, {
+          title: "# Antigravity Surface Comparison (Desktop 2.0 vs CLI)",
+          before: "Desktop 2.0",
+          after: "CLI"
+        })}
+`
+      );
+      return;
+    }
     if (!beforePath || !afterPath) {
       printUsage();
       process.exitCode = 1;
@@ -3080,9 +3231,13 @@ async function main(argv) {
     }
     const beforeSkipped = [];
     const afterSkipped = [];
+    const baseOpts = {};
+    if (recent !== void 0) baseOpts.recent = recent;
+    if (sinceMs !== void 0) baseOpts.sinceMs = sinceMs;
+    if (untilMs !== void 0) baseOpts.untilMs = untilMs;
     const [before, after] = await Promise.all([
-      analyzePaths([beforePath], { skippedFiles: beforeSkipped }),
-      analyzePaths([afterPath], { skippedFiles: afterSkipped })
+      analyzePaths([beforePath], { ...baseOpts, skippedFiles: beforeSkipped }),
+      analyzePaths([afterPath], { ...baseOpts, skippedFiles: afterSkipped })
     ]);
     warnSkippedFiles([...beforeSkipped, ...afterSkipped]);
     process.stdout.write(

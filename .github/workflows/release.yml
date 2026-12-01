@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -23,7 +25,7 @@ jobs:
       TAG_NAME: ${{ github.ref_name }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
@@ -42,16 +44,31 @@ jobs:
             const tag = process.env.TAG_NAME || "";
             const expected = tag.replace(/^v/, "");
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            const lockRoot = lock.version;
+            const lockPkg = lock.packages && lock.packages[""] && lock.packages[""].version;
             const plugin = JSON.parse(fs.readFileSync("plugin.json", "utf8")).version;
-            if (!expected || pkg !== expected || plugin !== expected) {
-              console.error(`Version mismatch: tag=${tag}, package.json=${pkg}, plugin.json=${plugin}`);
+            const serverSrc = fs.readFileSync("src/mcp-server-core.ts", "utf8");
+            const serverMatch = /const SERVER_VERSION\s*=\s*"([^"]+)"/.exec(serverSrc);
+            const serverVer = serverMatch ? serverMatch[1] : "";
+            if (
+              !expected ||
+              pkg !== expected ||
+              lockRoot !== expected ||
+              lockPkg !== expected ||
+              plugin !== expected ||
+              serverVer !== expected
+            ) {
+              console.error(
+                `Version mismatch: tag=${tag}, package.json=${pkg}, package-lock.json=${lockRoot}/${lockPkg}, plugin.json=${plugin}, SERVER_VERSION=${serverVer}`,
+              );
               process.exit(1);
             }
-            console.log(`Version verified: ${tag} === package.json (${pkg}) === plugin.json (${plugin})`);
+            console.log(`Version verified: ${tag} === package.json === package-lock.json === plugin.json === SERVER_VERSION (${pkg})`);
           '
 
       - name: Setup Node.js 20
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 20
           cache: npm
@@ -68,6 +85,52 @@ jobs:
             exit 1
           fi
           npm test
+
+      - name: Generate SHA256SUMS.txt for runtime release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          export COMMIT_SHA="$(git rev-parse HEAD)"
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const files = [
+              "LICENSE",
+              "assets/logo.svg",
+              "dist/benchmark.mjs",
+              "dist/mcp-server.mjs",
+              "dist/session-start.mjs",
+              "dist/updater.mjs",
+              "hooks.json",
+              "mcp_config.json",
+              "package.json",
+              "plugin.json",
+              "rules/AGENTS.md",
+              "scripts/install.mjs",
+            ];
+            const lines = [
+              "# agy-fast release checksums",
+              `# tag: ${process.env.TAG_NAME}`,
+              `# commit: ${process.env.COMMIT_SHA}`,
+            ];
+            for (const rel of files) {
+              const digest = crypto.createHash("sha256").update(fs.readFileSync(rel)).digest("hex");
+              lines.push(`${digest}  ${rel}`);
+            }
+            fs.writeFileSync("/tmp/SHA256SUMS.txt", lines.join("\n") + "\n", "utf8");
+            console.log(fs.readFileSync("/tmp/SHA256SUMS.txt", "utf8"));
+          '
+
+      - name: Attest build provenance for runtime bundles and checksums
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            /tmp/SHA256SUMS.txt
+            dist/mcp-server.mjs
+            dist/session-start.mjs
+            dist/benchmark.mjs
+            dist/updater.mjs
+            scripts/install.mjs
 
       - name: Extract release notes from CHANGELOG.md
         id: notes
@@ -108,16 +171,16 @@ jobs:
             console.log(`Extracted ${body.length} chars of release notes for ${tag}.`);
           '
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release with SHA256SUMS.txt
         shell: bash
         run: |
           set -euo pipefail
           if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "Release ${TAG_NAME} already exists; skipping creation."
+            echo "Release ${TAG_NAME} already exists; skipping modification to preserve immutability."
             exit 0
           fi
 
-          ARGS=(release create "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG_NAME}")
+          ARGS=(release create "${TAG_NAME}" /tmp/SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG_NAME}")
           if [ "${{ steps.notes.outputs.is_prerelease }}" = "true" ]; then
             ARGS+=(--prerelease)
           else
@@ -131,3 +194,25 @@ jobs:
           fi
 
           gh "${ARGS[@]}"
+
+  publish-npm:
+    name: Publish to npm with OIDC Provenance
+    needs: publish
+    if: vars.NPM_TRUSTED_PUBLISHING == 'true' && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Publish with OIDC provenance
+        run: npm publish --provenance --access public

@@ -41,6 +41,7 @@ export interface SymbolEntry {
   startLine: number;
   endLine: number;
   depth: number;
+  detail?: string;
 }
 
 type BraceLang = "js" | "c" | "go" | "rust" | "shell" | "json";
@@ -801,6 +802,508 @@ function extractPythonSymbols(lines: string[]): SymbolEntry[] {
     raw.push({ indent, kind, name: m[3]!, defIdx: i });
   }
 
+  /**
+   * Decode a single-line plain/raw Python string literal, returning null for
+   * non-literals, concatenation expressions, triple-quoted blocks, or
+   * backslash-newline continuations / control characters.
+   */
+  const extractPythonStringLiteral = (expr: string): string | null => {
+    const s = expr.trim();
+    let idx = 0;
+    if (
+      s.length >= 2 &&
+      (s[0] === "r" || s[0] === "R" || s[0] === "u" || s[0] === "U") &&
+      (s[1] === "'" || s[1] === '"')
+    ) {
+      idx = 1;
+    }
+    const q = s[idx];
+    if (q !== "'" && q !== '"') return null;
+    if (s.startsWith(q.repeat(3), idx)) return null;
+    idx++;
+    let out = "";
+    while (idx < s.length) {
+      const ch = s[idx]!;
+      if (ch === "\\" && idx + 1 < s.length) {
+        const next = s[idx + 1]!;
+        if (next === "\n" || next === "\r") return null;
+        out += ch + next;
+        idx += 2;
+        continue;
+      }
+      if (ch === q) {
+        return idx === s.length - 1 && !/[\r\n\t\x00-\x1f]/.test(out) ? out : null;
+      }
+      if (ch === "\n" || ch === "\r" || ch === "\t") return null;
+      out += ch;
+      idx++;
+    }
+    return null;
+  };
+
+  type PythonLexFrame =
+    | { kind: "string"; quote: "'" | '"' | "'''" | '"""'; isFString: boolean }
+    | { kind: "expr"; braceDepth: number; parenDepth: number };
+
+  const matchPythonStringStart = (
+    text: string,
+    pos: number,
+  ): { nextIdx: number; quote: "'" | '"' | "'''" | '"""'; isFString: boolean } | null => {
+    let quoteStart = -1;
+    let isFString = false;
+    const ch = text[pos];
+    if (ch === "'" || ch === '"') {
+      quoteStart = pos;
+    } else if (pos === 0 || !/[A-Za-z0-9_]/.test(text[pos - 1]!)) {
+      const p2 = text.slice(pos, pos + 2).toLowerCase();
+      if (
+        (p2 === "rf" || p2 === "fr" || p2 === "rb" || p2 === "br") &&
+        (text[pos + 2] === "'" || text[pos + 2] === '"')
+      ) {
+        quoteStart = pos + 2;
+        isFString = p2.includes("f");
+      } else {
+        const p1 = (ch ?? "").toLowerCase();
+        if (
+          (p1 === "r" || p1 === "u" || p1 === "b" || p1 === "f") &&
+          (text[pos + 1] === "'" || text[pos + 1] === '"')
+        ) {
+          quoteStart = pos + 1;
+          isFString = p1 === "f";
+        }
+      }
+    }
+    if (quoteStart < 0) return null;
+    const qChar = text[quoteStart] as "'" | '"';
+    const triple = qChar === "'" ? "'''" : '"""';
+    if (text.startsWith(triple, quoteStart)) {
+      return { nextIdx: quoteStart + 3, quote: triple, isFString };
+    }
+    return { nextIdx: quoteStart + 1, quote: qChar, isFString };
+  };
+
+  /**
+   * Advance one lexical token inside an active Python string or PEP 701 f-string
+   * interpolation frame. Always advances strictly forward (linear time).
+   */
+  const stepPythonLexFrame = (
+    text: string,
+    pos: number,
+    stack: PythonLexFrame[],
+  ): number => {
+    const top = stack[stack.length - 1]!;
+    const ch = text[pos]!;
+    if (top.kind === "string") {
+      if (ch === "\\" && pos + 1 < text.length) {
+        return pos + 2;
+      }
+      if (top.isFString && ch === "{") {
+        if (text[pos + 1] === "{") return pos + 2;
+        stack.push({ kind: "expr", braceDepth: 1, parenDepth: 0 });
+        return pos + 1;
+      }
+      if (top.isFString && ch === "}" && text[pos + 1] === "}") {
+        return pos + 2;
+      }
+      if (top.quote.length === 3) {
+        if (text.startsWith(top.quote, pos)) {
+          stack.pop();
+          return pos + 3;
+        }
+        return pos + 1;
+      }
+      if (ch === top.quote) {
+        stack.pop();
+        return pos + 1;
+      }
+      // Single-quoted Python strings cannot span raw newlines without backslash.
+      if (ch === "\n" || ch === "\r") {
+        stack.pop();
+        return pos + 1;
+      }
+      return pos + 1;
+    }
+
+    // Inside f-string `{...}` interpolation expression (PEP 701 supports nested
+    // same-quote strings, format specs, and comments on multiline expressions).
+    if (ch === "#") {
+      let next = pos + 1;
+      while (next < text.length && text[next] !== "\n") next++;
+      return next;
+    }
+    const strStart = matchPythonStringStart(text, pos);
+    if (strStart) {
+      stack.push({
+        kind: "string",
+        quote: strStart.quote,
+        isFString: strStart.isFString,
+      });
+      return strStart.nextIdx;
+    }
+    if (
+      top.braceDepth === 1 &&
+      top.parenDepth === 0 &&
+      ch === ":" &&
+      text[pos + 1] !== "="
+    ) {
+      // Format specifier (e.g. f"{x:'>10}" or f"{x:{w}}"): scan to matching `}`.
+      let specDepth = 1;
+      let next = pos + 1;
+      while (next < text.length && specDepth > 0) {
+        if (text[next] === "\\" && next + 1 < text.length) {
+          next += 2;
+          continue;
+        }
+        if (text[next] === "{") specDepth++;
+        else if (text[next] === "}") specDepth--;
+        next++;
+      }
+      if (specDepth === 0) {
+        stack.pop();
+      }
+      return next;
+    }
+    if (ch === "(" || ch === "[") {
+      top.parenDepth++;
+      return pos + 1;
+    }
+    if (ch === ")" || ch === "]") {
+      top.parenDepth = Math.max(0, top.parenDepth - 1);
+      return pos + 1;
+    }
+    if (ch === "{") {
+      top.braceDepth++;
+      return pos + 1;
+    }
+    if (ch === "}") {
+      top.braceDepth--;
+      if (top.braceDepth === 0) {
+        stack.pop();
+      }
+      return pos + 1;
+    }
+    return pos + 1;
+  };
+
+  /**
+   * Split a Python argument list on top-level commas while respecting quotes,
+   * PEP 701 f-strings, backslash escapes, and nested `(...)` / `[...]` / `{...}`.
+   */
+  const splitTopLevelPythonArgs = (argsText: string): string[] => {
+    const parts: string[] = [];
+    const lexStack: PythonLexFrame[] = [];
+    let depth = 0;
+    let start = 0;
+    let k = 0;
+    while (k < argsText.length) {
+      if (lexStack.length > 0) {
+        k = stepPythonLexFrame(argsText, k, lexStack);
+        continue;
+      }
+      const strStart = matchPythonStringStart(argsText, k);
+      if (strStart) {
+        lexStack.push({
+          kind: "string",
+          quote: strStart.quote,
+          isFString: strStart.isFString,
+        });
+        k = strStart.nextIdx;
+        continue;
+      }
+      const ch = argsText[k]!;
+      if (ch === "(" || ch === "[" || ch === "{") {
+        depth++;
+      } else if (ch === ")" || ch === "]" || ch === "}") {
+        depth = Math.max(0, depth - 1);
+      } else if (ch === "," && depth === 0) {
+        const seg = argsText.slice(start, k).trim();
+        if (seg) parts.push(seg);
+        start = k + 1;
+      }
+      k++;
+    }
+    const tail = argsText.slice(start).trim();
+    if (tail) parts.push(tail);
+    return parts;
+  };
+
+  /**
+   * Lex line-start Python decorators cleanly: preserves newlines so inline `#`
+   * comments terminate at EOL, ignores `@` tokens inside strings/comments/PEP 614
+   * multiline subscript expressions, and supports PEP 701 same-quote f-strings.
+   */
+  const parsePythonDecorators = (
+    rawBlock: string,
+  ): Array<{ name: string; args?: string }> => {
+    const parsed: Array<{ name: string; args?: string }> = [];
+    let i = 0;
+    let atLineStart = true;
+
+    const skipToLineEnd = () => {
+      while (i < rawBlock.length && rawBlock[i] !== "\n") i++;
+      if (rawBlock[i] === "\n") i++;
+      atLineStart = true;
+    };
+
+    // Skip the rest of a decorator expression across balanced `[]`/`()`/`{}`,
+    // multiline triple-quoted strings, PEP 701 f-strings, and backslash continuations.
+    const skipDecoratorExpression = () => {
+      const lexStack: PythonLexFrame[] = [];
+      let exprDepth = 0;
+      while (i < rawBlock.length) {
+        if (lexStack.length > 0) {
+          i = stepPythonLexFrame(rawBlock, i, lexStack);
+          continue;
+        }
+        const cur = rawBlock[i]!;
+        if (cur === "\n") {
+          i++;
+          if (exprDepth === 0) {
+            atLineStart = true;
+            return;
+          }
+          continue;
+        }
+        if (cur === "\r") {
+          i++;
+          if (rawBlock[i] === "\n") i++;
+          if (exprDepth === 0) {
+            atLineStart = true;
+            return;
+          }
+          continue;
+        }
+        if (cur === "#") {
+          while (i < rawBlock.length && rawBlock[i] !== "\n") i++;
+          continue;
+        }
+        if (cur === "\\") {
+          if (rawBlock[i + 1] === "\n") {
+            i += 2;
+            continue;
+          }
+          if (rawBlock[i + 1] === "\r" && rawBlock[i + 2] === "\n") {
+            i += 3;
+            continue;
+          }
+          i++;
+          continue;
+        }
+        const strStart = matchPythonStringStart(rawBlock, i);
+        if (strStart) {
+          lexStack.push({
+            kind: "string",
+            quote: strStart.quote,
+            isFString: strStart.isFString,
+          });
+          i = strStart.nextIdx;
+          continue;
+        }
+        if (cur === "(" || cur === "[" || cur === "{") {
+          exprDepth++;
+        } else if (cur === ")" || cur === "]" || cur === "}") {
+          exprDepth = Math.max(0, exprDepth - 1);
+        }
+        i++;
+      }
+      atLineStart = true;
+    };
+
+    while (i < rawBlock.length) {
+      const ch = rawBlock[i]!;
+      if (ch === "\n" || ch === "\r") {
+        i++;
+        atLineStart = true;
+        continue;
+      }
+      if (ch === " " || ch === "\t") {
+        i++;
+        continue;
+      }
+      if (ch === "#") {
+        skipToLineEnd();
+        continue;
+      }
+      if (!atLineStart || ch !== "@") {
+        atLineStart = false;
+        skipDecoratorExpression();
+        continue;
+      }
+
+      i++; // skip '@'
+      while (i < rawBlock.length && (rawBlock[i] === " " || rawBlock[i] === "\t")) i++;
+      const nameStart = i;
+      while (
+        i < rawBlock.length &&
+        /[A-Za-z0-9_.\s]/.test(rawBlock[i]!) &&
+        rawBlock[i] !== "\n" &&
+        rawBlock[i] !== "\r"
+      ) {
+        if (rawBlock[i] === "(" || rawBlock[i] === "#") break;
+        i++;
+      }
+      const compactName = rawBlock.slice(nameStart, i).replace(/\s+/g, "");
+      if (!/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(compactName)) {
+        skipDecoratorExpression();
+        continue;
+      }
+
+      while (i < rawBlock.length && (rawBlock[i] === " " || rawBlock[i] === "\t")) i++;
+      const nextCh = rawBlock[i];
+      if (nextCh !== "(") {
+        if (nextCh === undefined || nextCh === "\n" || nextCh === "\r" || nextCh === "#") {
+          parsed.push({ name: compactName });
+        }
+        skipDecoratorExpression();
+        continue;
+      }
+
+      i++; // skip '('
+      let parenDepth = 1;
+      const lexStack: PythonLexFrame[] = [];
+      const argChunks: string[] = [];
+      let segStart = i;
+      let closed = false;
+
+      while (i < rawBlock.length && parenDepth > 0) {
+        if (lexStack.length > 0) {
+          i = stepPythonLexFrame(rawBlock, i, lexStack);
+          continue;
+        }
+        const cur = rawBlock[i]!;
+        if (cur === "#") {
+          argChunks.push(rawBlock.slice(segStart, i));
+          while (i < rawBlock.length && rawBlock[i] !== "\n") i++;
+          if (rawBlock[i] === "\n") {
+            argChunks.push("\n");
+            i++;
+          }
+          segStart = i;
+          continue;
+        }
+        const strStart = matchPythonStringStart(rawBlock, i);
+        if (strStart) {
+          lexStack.push({
+            kind: "string",
+            quote: strStart.quote,
+            isFString: strStart.isFString,
+          });
+          i = strStart.nextIdx;
+          continue;
+        }
+        if (cur === "(") {
+          parenDepth++;
+        } else if (cur === ")") {
+          parenDepth--;
+          if (parenDepth === 0) {
+            argChunks.push(rawBlock.slice(segStart, i));
+            i++;
+            closed = true;
+            break;
+          }
+        }
+        i++;
+      }
+
+      if (closed) {
+        parsed.push({ name: compactName, args: argChunks.join("") });
+      }
+      skipDecoratorExpression();
+    }
+
+    return parsed;
+  };
+
+  const NON_ROUTE_RECEIVER_SEGMENTS = new Set([
+    "mock",
+    "mocker",
+    "responses",
+    "respx",
+    "httpretty",
+  ]);
+  const MAX_ROUTE_PATH_LEN = 100;
+
+  /**
+   * Extract route metadata from Flask/FastAPI decorators or `@dataclass` /
+   * `@pytest.fixture` tags on lines above a Python function or class.
+   */
+  const extractPythonDecoratorDetail = (fromIdx: number, toIdx: number): string | undefined => {
+    if (fromIdx >= toIdx) return undefined;
+    const decorators = parsePythonDecorators(lines.slice(fromIdx, toIdx).join("\n"));
+    if (decorators.length === 0) return undefined;
+
+    const tags: string[] = [];
+    for (const dec of decorators) {
+      const routeMatch = /^(.+)\.(route|api_route|get|post|put|delete|patch|options|head)$/.exec(
+        dec.name,
+      );
+      if (!routeMatch || dec.args === undefined) continue;
+
+      const receiver = routeMatch[1]!;
+      const receiverSegments = receiver.split(".");
+      if (
+        receiver === "cache" ||
+        receiverSegments.some((seg) => NON_ROUTE_RECEIVER_SEGMENTS.has(seg))
+      ) {
+        continue;
+      }
+
+      const topArgs = splitTopLevelPythonArgs(dec.args);
+      let routePath: string | null = null;
+      let kwMethodsExpr: string | null = null;
+
+      for (const arg of topArgs) {
+        const pathKw = /^(?:path|rule)\s*=\s*([\s\S]+)$/.exec(arg);
+        if (pathKw && routePath === null) {
+          routePath = extractPythonStringLiteral(pathKw[1]!);
+        }
+        const methodsKw = /^methods\s*=\s*([\[\(\{][\s\S]*[\]\)\}])$/.exec(arg);
+        if (methodsKw && kwMethodsExpr === null) {
+          kwMethodsExpr = methodsKw[1]!;
+        }
+      }
+      if (routePath === null && topArgs[0] && !/^[A-Za-z_]\w*\s*=/.test(topArgs[0])) {
+        routePath = extractPythonStringLiteral(topArgs[0]);
+      }
+      if (!routePath || !routePath.startsWith("/")) continue;
+
+      const displayPath =
+        routePath.length > MAX_ROUTE_PATH_LEN
+          ? `${routePath.slice(0, MAX_ROUTE_PATH_LEN - 3)}...`
+          : routePath;
+
+      const verb = routeMatch[2]!;
+      let methodLabel = verb === "route" || verb === "api_route" ? "" : verb.toUpperCase();
+      if (!methodLabel && kwMethodsExpr) {
+        const inner = kwMethodsExpr.slice(1, -1);
+        const methods = splitTopLevelPythonArgs(inner)
+          .map((item) => extractPythonStringLiteral(item))
+          .filter((val): val is string => val !== null && /^[A-Za-z]+$/.test(val))
+          .map((val) => val.toUpperCase());
+        if (methods.length > 0) {
+          methodLabel = methods.join("|");
+        }
+      }
+      tags.push(methodLabel ? `route ${methodLabel} ${displayPath}` : `route ${displayPath}`);
+      if (tags.length >= 2) break;
+    }
+
+    if (tags.length === 0) {
+      for (const dec of decorators) {
+        if (dec.name === "dataclass" || dec.name === "dataclasses.dataclass") {
+          tags.push("@dataclass");
+          break;
+        }
+        if (dec.name === "pytest.fixture") {
+          tags.push("@pytest.fixture");
+          break;
+        }
+      }
+    }
+
+    return tags.length > 0 ? `(${tags.join("; ")})` : undefined;
+  };
+
   for (let idx = 0; idx < raw.length; idx++) {
     const item = raw[idx]!;
     // Decorators directly above the def belong to the symbol.
@@ -839,12 +1342,14 @@ function extractPythonSymbols(lines: string[]): SymbolEntry[] {
       }
       endIdx--;
     }
+    const detail = extractPythonDecoratorDetail(startIdx, item.defIdx);
     symbols.push({
       kind: item.kind,
       name: item.name,
       startLine: startIdx + 1,
       endLine: endIdx + 1,
       depth: item.indent > 0 ? 1 : 0,
+      ...(detail ? { detail } : {}),
     });
   }
 
@@ -2566,7 +3071,8 @@ function formatSymbolLine(s: SymbolEntry): string {
   const indent = "  ".repeat(s.depth);
   const span =
     s.endLine > s.startLine ? `L${s.startLine}-L${s.endLine}` : `L${s.startLine}`;
-  return `${indent}${span} [${s.kind}] ${s.name}`;
+  const detail = s.detail ? ` ${s.detail}` : "";
+  return `${indent}${span} [${s.kind}] ${s.name}${detail}`;
 }
 
 function formatNestedOmissionFooter(omittedNested: number, compact = false): string {
@@ -3052,7 +3558,7 @@ export async function runReadSlices(
   async function loadLines(absPath: string): Promise<{ lines: string[]; size: number }> {
     const cached = fileCache.get(absPath);
     if (cached) return cached;
-    const data = await readTextFile(absPath);
+    const data = await readTextFile(absPath, undefined, { decodeUtf16: true });
     const lines = data.content.replace(/\r\n/g, "\n").split("\n");
     const entry = { lines, size: data.size };
     fileCache.set(absPath, entry);

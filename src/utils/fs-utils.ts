@@ -85,9 +85,32 @@ export function detectUtf16Bom(buf: Buffer): "UTF-16 LE" | "UTF-16 BE" | null {
   }
   return null;
 }
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/** Decodes a UTF-16 payload (BOM already removed) without ICU; rejects malformed or binary data. */
+function decodeUtf16Payload(
+  payload: Buffer,
+  bom: "UTF-16 LE" | "UTF-16 BE",
+  filePath: string,
+): string {
+  if (payload.length % 2 !== 0) {
+    throw new Error(`Malformed UTF-16 file cannot be read as text: ${filePath} [${bom}]`);
+  }
+  const le = bom === "UTF-16 LE" ? payload : Buffer.from(payload).swap16();
+  const text = le.toString("utf16le");
+  if (text.includes("\0")) {
+    throw new Error(`Binary file cannot be read as text: ${filePath}`);
+  }
+  if (LONE_SURROGATE_RE.test(text)) {
+    throw new Error(`Malformed UTF-16 file cannot be read as text: ${filePath} [${bom}]`);
+  }
+  return text;
+}
+
 export async function readTextFile(
   filePath: string,
   maxBytes = 10 * 1024 * 1024,
+  options: { decodeUtf16?: boolean } = {},
 ): Promise<TextFileContent> {
   const stat = await fs.stat(filePath);
   if (!stat.isFile()) {
@@ -100,16 +123,19 @@ export async function readTextFile(
   }
   const buf = await fs.readFile(filePath);
   const utf16Bom = detectUtf16Bom(buf);
-  if (utf16Bom) {
+  if (utf16Bom && !options.decodeUtf16) {
     throw new Error(
       `UTF-16 encoded file is not supported (convert to UTF-8 first): ${filePath} [${utf16Bom}]`,
     );
   }
-  if (isLikelyBinary(buf)) {
+  if (!utf16Bom && isLikelyBinary(buf)) {
     throw new Error(`Binary file cannot be read as text: ${filePath}`);
   }
-  const hasBom = hasUtf8Bom(buf);
-  const rawContent = (hasBom ? buf.subarray(3) : buf).toString("utf8");
+  const hasBom = !utf16Bom && hasUtf8Bom(buf);
+  // Read-only callers may decode BOM-marked UTF-16 (e.g. Windows PowerShell 5.1 `>` output).
+  const rawContent = utf16Bom
+    ? decodeUtf16Payload(buf.subarray(2), utf16Bom, filePath)
+    : (hasBom ? buf.subarray(3) : buf).toString("utf8");
   let crlfCount = 0;
   let lfOnlyCount = 0;
   for (let i = 0; i < rawContent.length; i++) {

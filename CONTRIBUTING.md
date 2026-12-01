@@ -35,10 +35,12 @@ Thanks for contributing! `agy-fast` uses a protected **`main` + `dev`** branchin
 
 1. On `dev`, bump `version` in `package.json`, `package-lock.json`, `plugin.json`, and `SERVER_VERSION` in `src/mcp-server-core.ts`, add the `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md`, run `npm run typecheck && npm run build && npm test && npm run validate && npm run bench:stress`, and commit.
 2. Open a Release PR from `dev` → `main` and wait for all CI checks (`verify (ubuntu-latest, Node 20/22/24)`, `verify (macos-latest, Node 20/22/24)`, `verify (windows-latest, Node 20)`, and `stress`) to pass.
-3. Merge using **Create a merge commit** (avoid Squash on `dev` → `main` so branch history stays aligned), pull the merged `main`, and push the tag `vX.Y.Z`:
+3. Merge using **Create a merge commit** (avoid Squash on `dev` → `main` so branch history stays aligned), pull the merged `main`, and push a signed/annotated tag `vX.Y.Z`:
    ```bash
    git checkout main && git pull origin main
-   git tag vX.Y.Z && git push origin vX.Y.Z
+   git tag -s vX.Y.Z -m "Release vX.Y.Z" && git push origin vX.Y.Z
    ```
-   Pushing `vX.Y.Z` automatically triggers `.github/workflows/release.yml`, which verifies the tag is on `main`, checks version parity & tests, extracts notes from `CHANGELOG.md`, and publishes the GitHub Release (tags matching `v*` are protected once pushed).
-4. Fast-forward/sync `dev` with `main` (`git checkout dev && git merge main && git push origin dev`) so the next release cycle stays conflict-free.
+   *(Use `-a` if GPG/SSH signing is not yet configured; `-s` is strongly recommended.)*
+   Pushing `vX.Y.Z` automatically triggers `.github/workflows/release.yml`, which verifies the tag is on `main`, checks version parity across `package.json`, `package-lock.json`, `plugin.json`, and `src/mcp-server-core.ts`, runs tests & `dist/` freshness checks, generates `SHA256SUMS.txt` + SLSA build provenance attestations (`actions/attest-build-provenance`), extracts notes from `CHANGELOG.md`, and publishes the GitHub Release (tags matching `v*` are protected against deletion/mutation once pushed).
+4. **Zero-token npm Trusted Publishing (optional OIDC automation):** To have `release.yml` automatically publish stable tags to npmjs with `--provenance` (no long-lived npm tokens stored in GitHub Secrets), configure `INK-Q/agy-fast` → `.github/workflows/release.yml` under **Trusted Publisher** on `npmjs.com` for package `agy-fast`, then set the repository variable `NPM_TRUSTED_PUBLISHING=true`.
+5. Fast-forward/sync `dev` with `main` (`git checkout dev && git merge main && git push origin dev`) so the next release cycle stays conflict-free.

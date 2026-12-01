@@ -39,6 +39,8 @@ export interface TranscriptStep {
   input_tokens?: number;
   cache_read_tokens?: number;
   output_tokens?: number;
+  thinking?: string;
+  response?: string;
   tool_calls?: TranscriptToolCall[];
   content?: string;
   media?: Array<{ mime_type?: string; uri?: string }>;
@@ -99,8 +101,15 @@ export interface BenchmarkMetrics {
   multimodalHighCtxUserOnlyTurns: number;
   multimodalHighCtxToolTurns: number;
   avgContextTokens: number;
+  firstTurnContextAvgTokens: number;
+  firstTurnContextMedianTokens: number;
   over150kContextRatio: number;
   over300kContextRatio: number;
+  emptyThinkingSummaryRatio: number;
+  estimatedThinkingMedianTokens: number;
+  estimatedThinkingMeanTokens: number;
+  emptySummaryWithHiddenThinkingRatio: number;
+  soloUiProgressTurns: number;
   avgCacheHitRate: number;
   over60sGapRatio: number;
   longSse60sTurns: number;
@@ -2151,6 +2160,7 @@ export function analyzeTranscriptSessions(
   let streamWaitSec = 0;
   let toolExecTimeSec = 0;
   let totalOutputTokens = 0;
+  let timedOutputTokens = 0;
   let editFileCalls = 0;
   let redundantSameTurnEditFileCalls = 0;
   let runCommandCalls = 0;
@@ -2191,8 +2201,14 @@ export function analyzeTranscriptSessions(
 
   let contextSum = 0;
   let contextCount = 0;
+  const firstTurnContextSamples: number[] = [];
   let over150kCount = 0;
   let over300kCount = 0;
+  let thinkingMeasuredTurns = 0;
+  let emptyThinkingSummaryTurns = 0;
+  let emptySummaryWithHidden200Turns = 0;
+  const estimatedThinkingSamples: number[] = [];
+  let soloUiProgressTurns = 0;
   let cacheHitSum = 0;
   let cacheHitCount = 0;
   let turnGapsTotal = 0;
@@ -2219,6 +2235,8 @@ export function analyzeTranscriptSessions(
   for (const steps of sessions) {
     if (steps.length === 0) continue;
     let hasPlanner = false;
+    let firstTurnCtxRecorded = false;
+    const sessionKindEarly = classifySessionKind(steps);
     let sessionFastCalls = 0;
     let sessionMediaCount = 0;
     let sessionUserMediaCount = 0;
@@ -2307,8 +2325,9 @@ export function analyzeTranscriptSessions(
       if (tPlanner !== null) prevPlannerMs = tPlanner;
 
       const outTok = Number(step.output_tokens ?? 0);
-      if (Number.isFinite(outTok) && outTok > 0) {
-        totalOutputTokens += outTok;
+      const safeOutTok = Number.isFinite(outTok) && outTok > 0 ? outTok : 0;
+      if (safeOutTok > 0) {
+        totalOutputTokens += safeOutTok;
       }
 
       const inTok = Number(step.input_tokens ?? 0);
@@ -2321,6 +2340,42 @@ export function analyzeTranscriptSessions(
           ? step.model.trim()
           : null;
       const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+
+      if (safeOutTok > 0) {
+        thinkingMeasuredTurns += 1;
+        const hasThinkingSummary =
+          typeof step.thinking === "string" && step.thinking.trim().length > 0;
+        const textLen =
+          typeof step.response === "string"
+            ? step.response.length
+            : typeof step.content === "string"
+              ? step.content.length
+              : 0;
+        const callsLen = calls.length > 0 ? JSON.stringify(calls).length : 0;
+        const estHiddenThinking = Math.max(0, safeOutTok - (textLen + callsLen) / 3.5);
+        estimatedThinkingSamples.push(estHiddenThinking);
+        if (!hasThinkingSummary) {
+          emptyThinkingSummaryTurns += 1;
+          if (estHiddenThinking >= 200) {
+            emptySummaryWithHidden200Turns += 1;
+          }
+        }
+      }
+      if (
+        calls.length > 0 &&
+        calls.every((c) => typeof c.name === "string" && UI_PROGRESS_TOOLS.has(c.name))
+      ) {
+        soloUiProgressTurns += 1;
+      }
+      if (
+        !firstTurnCtxRecorded &&
+        sessionKindEarly === "main" &&
+        ctxTok > 0 &&
+        (typeof step.step_index !== "number" || step.step_index <= 4)
+      ) {
+        firstTurnContextSamples.push(ctxTok);
+        firstTurnCtxRecorded = true;
+      }
       const hasBlockingTool = calls.some(
         (c) => typeof c.name === "string" && BLOCKING_TOOLS.has(c.name),
       );
@@ -2708,6 +2763,7 @@ export function analyzeTranscriptSessions(
       }
 
       let turnActiveSec = 0;
+      let turnTimed = false;
       if (tPlanner !== null && !hasBlockingTool) {
         if (genericTimes.length > 0) {
           // Exclude leading UI progress tools (update_focus/update_steps) from anchoring
@@ -2759,6 +2815,9 @@ export function analyzeTranscriptSessions(
             activeTimeSec += execSec;
             turnActiveSec += execSec;
           }
+          if (llmSec <= 600 && spreadSec <= 600) {
+            turnTimed = true;
+          }
         } else if (
           nextPlannerMs !== null &&
           !sawErrorBeforeNextPlanner &&
@@ -2773,8 +2832,12 @@ export function analyzeTranscriptSessions(
             llmTimeSec += spanSec;
             activeTimeSec += spanSec;
             turnActiveSec += spanSec;
+            turnTimed = true;
           }
         }
+      }
+      if (turnTimed && safeOutTok > 0) {
+        timedOutputTokens += safeOutTok;
       }
       if (turnCorruptedAgyCalls > 0) {
         agyCorruptedArgWastedSec += turnActiveSec;
@@ -2806,6 +2869,30 @@ export function analyzeTranscriptSessions(
   }
 
   const fastTotal = Object.values(agyFastToolCalls).reduce((a, b) => a + b, 0);
+  const medianOf = (arr: number[]): number => {
+    if (arr.length === 0) return 0;
+    const sorted = [...arr].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 1
+      ? sorted[mid]!
+      : (sorted[mid - 1]! + sorted[mid]!) / 2;
+  };
+  const firstTurnContextAvgTokens =
+    firstTurnContextSamples.length > 0
+      ? Math.round(
+          firstTurnContextSamples.reduce((a, b) => a + b, 0) /
+            firstTurnContextSamples.length,
+        )
+      : 0;
+  const firstTurnContextMedianTokens = Math.round(medianOf(firstTurnContextSamples));
+  const estimatedThinkingMedianTokens = Math.round(medianOf(estimatedThinkingSamples));
+  const estimatedThinkingMeanTokens =
+    estimatedThinkingSamples.length > 0
+      ? Math.round(
+          estimatedThinkingSamples.reduce((a, b) => a + b, 0) /
+            estimatedThinkingSamples.length,
+        )
+      : 0;
 
   return {
     sessions: validSessions,
@@ -2828,7 +2915,7 @@ export function analyzeTranscriptSessions(
     streamWaitSec: round2(streamWaitSec),
     toolExecTimeSec: round2(toolExecTimeSec),
     totalOutputTokens,
-    effectiveTps: activeTimeSec > 0 ? round2(totalOutputTokens / activeTimeSec) : 0,
+    effectiveTps: activeTimeSec > 0 ? round2(timedOutputTokens / activeTimeSec) : 0,
     editFileCalls,
     redundantSameTurnEditFileCalls,
     runCommandCalls,
@@ -2861,8 +2948,19 @@ export function analyzeTranscriptSessions(
     multimodalHighCtxUserOnlyTurns,
     multimodalHighCtxToolTurns,
     avgContextTokens: contextCount > 0 ? Math.round(contextSum / contextCount) : 0,
+    firstTurnContextAvgTokens,
+    firstTurnContextMedianTokens,
     over150kContextRatio: contextCount > 0 ? over150kCount / contextCount : 0,
     over300kContextRatio: contextCount > 0 ? over300kCount / contextCount : 0,
+    emptyThinkingSummaryRatio:
+      thinkingMeasuredTurns > 0 ? emptyThinkingSummaryTurns / thinkingMeasuredTurns : 0,
+    estimatedThinkingMedianTokens,
+    estimatedThinkingMeanTokens,
+    emptySummaryWithHiddenThinkingRatio:
+      emptyThinkingSummaryTurns > 0
+        ? emptySummaryWithHidden200Turns / emptyThinkingSummaryTurns
+        : 0,
+    soloUiProgressTurns,
     avgCacheHitRate: cacheHitCount > 0 ? cacheHitSum / cacheHitCount : 0,
     over60sGapRatio: turnGapsTotal > 0 ? turnGapsOver60s / turnGapsTotal : 0,
     longSse60sTurns,
@@ -3352,9 +3450,22 @@ export function formatMetricsMarkdown(m: BenchmarkMetrics): string {
     `| Redundant same-turn edit_file ratio | ${editRedundancy} (${m.redundantSameTurnEditFileCalls}/${m.editFileCalls}) |`,
     `| Read-only search shell ratio | ${readonlyShellRatio} (${m.readonlySearchRunCommandCalls}/${m.runCommandCalls}) |`,
     `| Average context size (tokens) | ${m.avgContextTokens.toLocaleString("en-US")} |`,
+    ...(m.firstTurnContextMedianTokens > 0
+      ? [
+          `| Turn-1 main baseline context (med / avg tokens) | ${m.firstTurnContextMedianTokens.toLocaleString("en-US")} / ${m.firstTurnContextAvgTokens.toLocaleString("en-US")} |`,
+        ]
+      : []),
     `| Turns >= 150k context | ${pct(m.over150kContextRatio)} |`,
     ...(m.over300kContextRatio > 0
       ? [`| Turns >= 300k context | ${pct(m.over300kContextRatio)} |`]
+      : []),
+    ...(m.estimatedThinkingMeanTokens > 0
+      ? [
+          `| Thinking visibility vs. depth (empty-summary / est-hidden med/mean / empty>=200t) | ${pct(m.emptyThinkingSummaryRatio)} / ${m.estimatedThinkingMedianTokens}/${m.estimatedThinkingMeanTokens} tok / ${pct(m.emptySummaryWithHiddenThinkingRatio)} |`,
+        ]
+      : []),
+    ...(m.soloUiProgressTurns > 0
+      ? [`| Solo UI-progress turns (update_focus/update_steps) | ${m.soloUiProgressTurns} |`]
       : []),
     `| Average Prompt Cache hit rate | ${pct(m.avgCacheHitRate)} |`,
     `| Turn gaps > 60s | ${pct(m.over60sGapRatio)} |`,
@@ -3417,7 +3528,11 @@ function formatDelta(before: number, after: number): string {
 export function formatCompareMarkdown(
   before: BenchmarkMetrics,
   after: BenchmarkMetrics,
+  labels: { title?: string; before?: string; after?: string } = {},
 ): string {
+  const title = labels.title || "# agy-fast A/B Comparison";
+  const beforeCol = labels.before || "Before";
+  const afterCol = labels.after || "After";
   const showRunChecksHygiene =
     (before.agyFastToolCalls.run_checks ?? 0) > 0 ||
     (after.agyFastToolCalls.run_checks ?? 0) > 0;
@@ -3427,9 +3542,9 @@ export function formatCompareMarkdown(
       : `${m.multimodalHighCtxTurns}`;
 
   return [
-    "# agy-fast A/B Comparison",
+    title,
     "",
-    "| Metric | Before | After | Change |",
+    `| Metric | ${beforeCol} | ${afterCol} | Change |`,
     "| :--- | ---: | ---: | ---: |",
     `| Sessions | ${before.sessions} | ${after.sessions} | - |`,
     `| LLM turns | ${before.llmTurns} | ${after.llmTurns} | ${formatDelta(before.llmTurns, after.llmTurns)} |`,
@@ -3441,9 +3556,25 @@ export function formatCompareMarkdown(
     `| Effective throughput (tok/s) | ${before.effectiveTps.toFixed(1)} | ${after.effectiveTps.toFixed(1)} | ${formatDelta(before.effectiveTps, after.effectiveTps)} |`,
     `| Single-tool turn ratio | ${pct(before.singleToolTurnRatio)} | ${pct(after.singleToolTurnRatio)} | ${formatDelta(before.singleToolTurnRatio, after.singleToolTurnRatio)} |`,
     `| Average context (tokens) | ${before.avgContextTokens} | ${after.avgContextTokens} | ${formatDelta(before.avgContextTokens, after.avgContextTokens)} |`,
+    ...(before.firstTurnContextMedianTokens > 0 || after.firstTurnContextMedianTokens > 0
+      ? [
+          `| Turn-1 main baseline (med tokens) | ${before.firstTurnContextMedianTokens} | ${after.firstTurnContextMedianTokens} | ${formatDelta(before.firstTurnContextMedianTokens, after.firstTurnContextMedianTokens)} |`,
+        ]
+      : []),
     ...(before.over300kContextRatio > 0 || after.over300kContextRatio > 0
       ? [
           `| Turns >= 300k context | ${pct(before.over300kContextRatio)} | ${pct(after.over300kContextRatio)} | ${formatDelta(before.over300kContextRatio, after.over300kContextRatio)} |`,
+        ]
+      : []),
+    ...(before.estimatedThinkingMeanTokens > 0 || after.estimatedThinkingMeanTokens > 0
+      ? [
+          `| Empty thinking summary % | ${pct(before.emptyThinkingSummaryRatio)} | ${pct(after.emptyThinkingSummaryRatio)} | ${formatDelta(before.emptyThinkingSummaryRatio, after.emptyThinkingSummaryRatio)} |`,
+          `| Est. hidden thinking (med / mean tok) | ${before.estimatedThinkingMedianTokens} / ${before.estimatedThinkingMeanTokens} | ${after.estimatedThinkingMedianTokens} / ${after.estimatedThinkingMeanTokens} | ${formatDelta(before.estimatedThinkingMeanTokens, after.estimatedThinkingMeanTokens)} |`,
+        ]
+      : []),
+    ...(before.soloUiProgressTurns > 0 || after.soloUiProgressTurns > 0
+      ? [
+          `| Solo UI-progress turns | ${before.soloUiProgressTurns} | ${after.soloUiProgressTurns} | ${formatDelta(before.soloUiProgressTurns, after.soloUiProgressTurns)} |`,
         ]
       : []),
     `| Prompt Cache hit rate | ${pct(before.avgCacheHitRate)} | ${pct(after.avgCacheHitRate)} | ${formatDelta(before.avgCacheHitRate, after.avgCacheHitRate)} |`,

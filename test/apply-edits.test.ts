@@ -3,7 +3,13 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { isGitInternalPath, runApplyEdits, type FileEdit } from "../src/tools/apply-edits.js";
+import {
+  detectWhitespaceMismatchHint,
+  isGitInternalPath,
+  isPathWithinDir,
+  runApplyEdits,
+  type FileEdit,
+} from "../src/tools/apply-edits.js";
 
 describe("apply_edits", () => {
   let tmpDir: string;
@@ -328,6 +334,7 @@ describe("apply_edits", () => {
       verify: `${JSON.stringify(process.execPath)} -e "console.log('12 tests passed')"`,
     });
     assert.equal(passRes.isError, false);
+    assert.doesNotMatch(passRes.text.split("\n")[0] ?? "", /\[VERIFY /);
     assert.match(passRes.text, /Verify \[PASS/);
     assert.match(passRes.text, /12 tests passed/);
 
@@ -339,9 +346,35 @@ describe("apply_edits", () => {
       verify: `${JSON.stringify(process.execPath)} -e "console.error('TypeError: bad value'); process.exit(1)"`,
     });
     assert.equal(failRes.isError, false);
+    assert.match(
+      failRes.text.split("\n")[0] ?? "",
+      /\[VERIFY FAIL \(exit 1\) — fix before proceeding\]/,
+    );
     assert.match(failRes.text, /Verify \[FAIL \(exit 1\)/);
     assert.match(failRes.text, /TypeError: bad value/);
     assert.equal(await fs.readFile(f, "utf8"), "const x = 3;\n");
+
+    // Large multibyte failing verify under tight 8800 B budget must keep the full
+    // line-1 verify badge intact and stay strictly within 8800 UTF-8 bytes.
+    const bigFailRes = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [
+        { path: "check.js", hunks: [{ target: "x = 3", replacement: "x = 4" }] },
+      ],
+      verify: `${JSON.stringify(process.execPath)} -e "for (let i = 0; i < 400; i++) console.error('错误诊断行_' + i + '_' + '汉'.repeat(20)); process.exit(1)"`,
+      maxVerifyChars: 7500,
+    });
+    assert.equal(bigFailRes.isError, false);
+    assert.match(
+      bigFailRes.text.split("\n")[0] ?? "",
+      /^Applied edits to 1 file\(s\): \[VERIFY FAIL \(exit 1\) — fix before proceeding\]$/,
+    );
+    assert.ok(
+      Buffer.byteLength(bigFailRes.text, "utf8") <= 8800,
+      `Expected <= 8800 bytes, got ${Buffer.byteLength(bigFailRes.text, "utf8")}`,
+    );
+    assert.match(bigFailRes.text, /Verify \[FAIL \(exit 1\)/);
+    assert.equal(await fs.readFile(f, "utf8"), "const x = 4;\n");
   });
 
   it("refuses overwriting existing file with create unless overwrite is true", async () => {
@@ -859,6 +892,78 @@ describe("apply_edits", () => {
     assert.equal((await fs.readdir(realSubDir)).some((n) => n.startsWith(".agy-tmp-")), false);
   });
 
+  it("rejects a stale concurrent edit instead of overwriting a successful edit", async () => {
+    const dir = await fs.mkdtemp(path.join(tmpDir, "concurrent-"));
+    const target = path.join(await fs.realpath(dir), "shared.txt");
+    await fs.writeFile(target, "alpha\nbeta\n");
+    const originalRead = fs.readFile;
+    let snapshotReads = 0;
+    let unblock!: () => void;
+    const bothRead = new Promise<void>((resolve) => { unblock = resolve; });
+    fs.readFile = (async (...args: Parameters<typeof originalRead>) => {
+      const content = await originalRead(...args);
+      if (String(args[0]) === target && snapshotReads < 2) {
+        snapshotReads++;
+        if (snapshotReads === 2) unblock();
+        await bothRead;
+      }
+      return content;
+    }) as typeof fs.readFile;
+    const alpha = { cwd: dir, edits: [{ path: "shared.txt", hunks: [{ target: "alpha", replacement: "ALPHA" }] }] };
+    const beta = { cwd: dir, edits: [{ path: "shared.txt", hunks: [{ target: "beta", replacement: "BETA" }] }] };
+    let results;
+    try {
+      results = await Promise.all([runApplyEdits(alpha), runApplyEdits(beta)]);
+    } finally {
+      fs.readFile = originalRead;
+    }
+    assert.equal(results.filter((result) => !result.isError).length, 1);
+    const failed = results.findIndex((result) => result.isError);
+    assert.match(results[failed]!.text, /Edit conflict/);
+    assert.doesNotMatch(results[failed]!.text, /changes rolled back/);
+    const retry = await runApplyEdits(failed === 0 ? alpha : beta);
+    assert.equal(retry.isError, false);
+    assert.equal(await fs.readFile(target, "utf8"), "ALPHA\nBETA\n");
+  });
+
+  for (const longDiagnostic of [false, true]) {
+    it(`reports incomplete rollback within the inline byte cap (long diagnostic: ${longDiagnostic})`, async () => {
+      const dir = await fs.mkdtemp(path.join(tmpDir, "rollback-fail-"));
+      const firstFile = path.join(await fs.realpath(dir), "first.txt");
+      await fs.writeFile(firstFile, "first orig\n");
+      await fs.writeFile(path.join(dir, "second.txt"), "second orig\n");
+      const origWriteFile = fs.writeFile;
+      fs.writeFile = (async (...args: Parameters<typeof origWriteFile>) => {
+        const p = String(args[0]);
+        if (path.basename(p).startsWith(".agy-tmp-") && String(args[1]).includes("second mod")) {
+          throw makeErrnoError("ENOSPC", "write failed");
+        }
+        if (p === firstFile) {
+          throw makeErrnoError("EIO", "restore failed" + (longDiagnostic ? "界".repeat(10000) : ""));
+        }
+        return origWriteFile(...args);
+      }) as typeof fs.writeFile;
+      try {
+        const res = await runApplyEdits({
+          cwd: dir,
+          edits: [
+            { path: "first.txt", hunks: [{ target: "first orig", replacement: "first mod" }] },
+            { path: "second.txt", hunks: [{ target: "second orig", replacement: "second mod" }] },
+          ],
+        });
+        assert.equal(res.isError, true);
+        assert.match(res.text, /rollback incomplete/);
+        assert.match(res.text, /write failed/);
+        assert.match(res.text, /first\.txt: restore failed/);
+        assert.doesNotMatch(res.text, /changes rolled back/);
+        assert.ok(Buffer.byteLength(res.text, "utf8") <= 8800);
+      } finally {
+        fs.writeFile = origWriteFile;
+      }
+      assert.equal(await fs.readFile(firstFile, "utf8"), "first mod\n");
+    });
+  }
+
   it("fails fast on non-ENOENT errors in create without overwriting or deleting existing files", async () => {
     const subDir = path.join(tmpDir, "create-non-enoent");
     await fs.mkdir(subDir, { recursive: true });
@@ -965,7 +1070,9 @@ describe("apply_edits", () => {
         return origRename(...args);
       }) as typeof fs.rename;
       fs.writeFile = (async (...args: Parameters<typeof origWriteFile>) => {
-        if (String(args[0]) === failTarget) throw makeErrnoError("EIO", "EIO");
+        if (String(args[0]) === failTarget && String(args[1]).includes("mod")) {
+          throw makeErrnoError("EIO", "EIO");
+        }
         return origWriteFile(...args);
       }) as typeof fs.writeFile;
       try {
@@ -984,6 +1091,7 @@ describe("apply_edits", () => {
       }
       assert.equal((await fs.lstat(danglingLink)).isSymbolicLink(), true);
       assert.equal(await fs.readlink(danglingLink), "missing-target.txt");
+      assert.equal(await fs.readFile(failTarget, "utf8"), "orig\n");
     }
 
     // 2. Symlinked parent directory deduplication for new files
@@ -2072,6 +2180,7 @@ describe("apply_edits", () => {
     assert.match(bulkRes.text, /Partial edit applied \(0\/49 file\(s\) written, 48 unchanged; 1 file\(s\) failed/);
     assert.match(bulkRes.text, /total 0 written, 48 unchanged\)/);
   });
+
   it("rejects hunk edits on non-UTF-8 files without corrupting bytes while allowing explicit create+overwrite", async () => {
     // CP1252 (0xe9 = 'é') + GBK (0xd6 0xd0 0xce 0xc4 = '中文') without NUL or UTF-16 BOM
     const legacyBytes = Buffer.from([
@@ -2690,6 +2799,64 @@ describe("apply_edits", () => {
       assert.match(invertedRes.text, /Invalid line range: startLine \(50\) > endLine \(40\)/);
       assert.equal(await fs.readFile(shortFile, "utf8"), "const s1 = 1;\nconst s2 = 2;\nconst s3 = 3;\n");
 
+      // 6b. Overlapping self-matches (e.g. "aa" in "aaa") must be rejected consistently across
+      // drift recovery, bounded direct matching, and unbounded direct matching (without emitting
+      // a contradictory retry hint), while replaceAll: true still applies deterministically.
+      const selfOverlapFile = path.join(driftDir, "self-overlap.txt");
+      await fs.writeFile(selfOverlapFile, "// hdr\n// sub\naaa\n", "utf8");
+
+      const driftOverlapRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "self-overlap.txt",
+            hunks: [{ startLine: 1, endLine: 2, target: "aa", replacement: "bb" }],
+          },
+        ],
+      });
+      assert.equal(driftOverlapRes.isError, true);
+      assert.match(driftOverlapRes.text, /include more surrounding text to disambiguate overlapping matches/i);
+      assert.doesNotMatch(driftOverlapRes.text, /use startLine: 3, endLine: 3/);
+      assert.equal(await fs.readFile(selfOverlapFile, "utf8"), "// hdr\n// sub\naaa\n");
+
+      const boundedOverlapRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "self-overlap.txt",
+            hunks: [{ startLine: 3, endLine: 3, target: "aa", replacement: "bb" }],
+          },
+        ],
+      });
+      assert.equal(boundedOverlapRes.isError, true);
+      assert.match(boundedOverlapRes.text, /overlapping matches/i);
+      assert.equal(await fs.readFile(selfOverlapFile, "utf8"), "// hdr\n// sub\naaa\n");
+
+      const unboundedOverlapRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "self-overlap.txt",
+            hunks: [{ target: "aa", replacement: "bb" }],
+          },
+        ],
+      });
+      assert.equal(unboundedOverlapRes.isError, true);
+      assert.match(unboundedOverlapRes.text, /overlapping matches/i);
+      assert.equal(await fs.readFile(selfOverlapFile, "utf8"), "// hdr\n// sub\naaa\n");
+
+      const replaceAllOverlapRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "self-overlap.txt",
+            hunks: [{ target: "aa", replacement: "bb", replaceAll: true }],
+          },
+        ],
+      });
+      assert.equal(replaceAllOverlapRes.isError, false, replaceAllOverlapRes.text);
+      assert.equal(await fs.readFile(selfOverlapFile, "utf8"), "// hdr\n// sub\nbba\n");
+
       // 7. Omitted endLine with startLine > totalLines recovers cleanly with non-inverted L30+ label
       const openEndedRes = await runApplyEdits({
         cwd: driftDir,
@@ -2747,5 +2914,601 @@ describe("apply_edits", () => {
     } finally {
       await fs.rm(driftDir, { recursive: true, force: true });
     }
+  });
+
+  it("enforces workspace cwd write boundary by default and allows opt-out via AGY_FAST_ALLOW_OUTSIDE_CWD=1", async () => {
+    // 1. Unit checks for POSIX & Windows path containment (including '..hidden' and drive boundaries)
+    assert.equal(isPathWithinDir("/repo/src/a.ts", "/repo", "linux"), true);
+    assert.equal(isPathWithinDir("/repo/..hidden", "/repo", "linux"), true);
+    assert.equal(isPathWithinDir("/repo", "/repo", "linux"), true);
+    assert.equal(isPathWithinDir("/repo-other/a.ts", "/repo", "linux"), false);
+    assert.equal(isPathWithinDir("/etc/passwd", "/repo", "linux"), false);
+    assert.equal(isPathWithinDir("C:\\Repo\\src\\a.ts", "c:\\repo", "win32"), true);
+    assert.equal(isPathWithinDir("C:\\Repo\\..hidden", "c:\\repo", "win32"), true);
+    assert.equal(isPathWithinDir("C:\\Repo-Other\\a.ts", "c:\\repo", "win32"), false);
+    assert.equal(isPathWithinDir("D:\\Repo\\a.ts", "C:\\Repo", "win32"), false);
+
+    const parentTmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-boundary-"));
+    const workspaceDir = path.join(parentTmp, "workspace");
+    const outsideDir = path.join(parentTmp, "outside");
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+    const insideFile = path.join(workspaceDir, "inside.ts");
+    const outsideFile = path.join(outsideDir, "secret.txt");
+    await fs.writeFile(insideFile, "export const v = 1;\n", "utf8");
+    await fs.writeFile(outsideFile, "untouched\n", "utf8");
+
+    const prevAllow = process.env.AGY_FAST_ALLOW_OUTSIDE_CWD;
+    delete process.env.AGY_FAST_ALLOW_OUTSIDE_CWD;
+    try {
+      // 2. Relative '../' escape is rejected with 0 files modified (even under bestEffort: true)
+      const relEscape = await runApplyEdits({
+        cwd: workspaceDir,
+        bestEffort: true,
+        edits: [
+          { path: "inside.ts", hunks: [{ target: "v = 1;", replacement: "v = 2;" }] },
+          { path: "../outside/secret.txt", hunks: [{ target: "untouched", replacement: "pwned" }] },
+        ],
+      });
+      assert.equal(relEscape.isError, true);
+      assert.match(relEscape.text, /refusing to write outside workspace cwd/);
+      assert.equal(await fs.readFile(insideFile, "utf8"), "export const v = 1;\n");
+      assert.equal(await fs.readFile(outsideFile, "utf8"), "untouched\n");
+
+      // 3. Explicit absolute path outside cwd is also rejected
+      const absEscape = await runApplyEdits({
+        cwd: workspaceDir,
+        edits: [{ path: outsideFile, hunks: [{ target: "untouched", replacement: "pwned" }] }],
+      });
+      assert.equal(absEscape.isError, true);
+      assert.match(absEscape.text, /refusing to write outside workspace cwd/);
+      assert.equal(await fs.readFile(outsideFile, "utf8"), "untouched\n");
+
+      // 4. verify.cwd escaping cwd is rejected before touching disk
+      const verifyEscape = await runApplyEdits({
+        cwd: workspaceDir,
+        verify: { command: "echo hi", cwd: "../outside" },
+        edits: [{ path: "inside.ts", hunks: [{ target: "v = 1;", replacement: "v = 2;" }] }],
+      });
+      assert.equal(verifyEscape.isError, true);
+      assert.match(verifyEscape.text, /'verify\.cwd' escapes workspace cwd/);
+      assert.equal(await fs.readFile(insideFile, "utf8"), "export const v = 1;\n");
+
+      // 5. Symlink escape (file symlink & dir symlink pointing outside cwd) is rejected
+      const fileLink = path.join(workspaceDir, "escape-file.txt");
+      const dirLink = path.join(workspaceDir, "escape-dir");
+      let fileSymCreated = false;
+      let dirSymCreated = false;
+      try {
+        await fs.symlink(outsideFile, fileLink);
+        fileSymCreated = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (process.platform !== "win32" || (code !== "EPERM" && code !== "ENOTSUP")) throw err;
+      }
+      try {
+        await fs.symlink(outsideDir, dirLink, process.platform === "win32" ? "junction" : "dir");
+        dirSymCreated = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (process.platform !== "win32" || (code !== "EPERM" && code !== "ENOTSUP")) throw err;
+      }
+      if (fileSymCreated) {
+        const symFileRes = await runApplyEdits({
+          cwd: workspaceDir,
+          edits: [{ path: "escape-file.txt", hunks: [{ target: "untouched", replacement: "pwned" }] }],
+        });
+        assert.equal(symFileRes.isError, true);
+        assert.match(symFileRes.text, /refusing to write outside workspace cwd/);
+        assert.equal(await fs.readFile(outsideFile, "utf8"), "untouched\n");
+      }
+      if (dirSymCreated) {
+        const symDirRes = await runApplyEdits({
+          cwd: workspaceDir,
+          edits: [{ path: "escape-dir/new-file.txt", create: "pwned\n" }],
+        });
+        assert.equal(symDirRes.isError, true);
+        assert.match(symDirRes.text, /refusing to write outside workspace cwd/);
+        await assert.rejects(() => fs.stat(path.join(outsideDir, "new-file.txt")));
+      }
+
+      // 6. Files named '..hidden' inside cwd are allowed
+      const dotDotFile = await runApplyEdits({
+        cwd: workspaceDir,
+        edits: [{ path: "..hidden", create: "ok\n" }],
+      });
+      assert.equal(dotDotFile.isError, false, dotDotFile.text);
+      assert.equal(await fs.readFile(path.join(workspaceDir, "..hidden"), "utf8"), "ok\n");
+
+      // 7. Explicit AGY_FAST_ALLOW_OUTSIDE_CWD=1 permits intentional cross-workspace writes
+      process.env.AGY_FAST_ALLOW_OUTSIDE_CWD = "1";
+      const allowedRes = await runApplyEdits({
+        cwd: workspaceDir,
+        edits: [{ path: "../outside/secret.txt", hunks: [{ target: "untouched", replacement: "allowed" }] }],
+      });
+      assert.equal(allowedRes.isError, false, allowedRes.text);
+      assert.equal(await fs.readFile(outsideFile, "utf8"), "allowed\n");
+    } finally {
+      if (prevAllow === undefined) {
+        delete process.env.AGY_FAST_ALLOW_OUTSIDE_CWD;
+      } else {
+        process.env.AGY_FAST_ALLOW_OUTSIDE_CWD = prevAllow;
+      }
+      await fs.rm(parentTmp, { recursive: true, force: true });
+    }
+  });
+
+  it("diagnoses tab-vs-space, indent-width, and trailing-whitespace mismatches with visible tab markers only when tabs exist", async () => {
+    const goFile = path.join(tmpDir, "service.go");
+    await fs.writeFile(
+      goFile,
+      [
+        "package main",
+        "",
+        "func compute(x int) int {",
+        "\tif x > 0 {",
+        "\t\treturn x * 2",
+        "\t}",
+        "\treturn 0",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 1. Tab-indented file vs space-indented target -> explicit tab hint + explicit legend & visible → markers
+    const tabVsSpace = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "service.go",
+          hunks: [
+            {
+              target: "    if x > 0 {\n        return x * 2\n    }",
+              replacement: "\tif x > 0 {\n\t\treturn x * 3\n\t}",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(tabVsSpace.isError, true);
+    assert.match(
+      tabVsSpace.text,
+      /Whitespace mismatch at L4-L6: file uses tabs \(\\t\), target used spaces\./,
+    );
+    assert.match(
+      tabVsSpace.text,
+      /Closest match near line 4 \(lines \d+-\d+\) \(→ = \\t tab; use real \\t in target, not →\):/,
+    );
+    assert.match(tabVsSpace.text, /4: →if x > 0 \{/);
+    assert.match(tabVsSpace.text, /5: →→return x \* 2/);
+
+    // 1b. Bounded range Nearby lines snippet also uses the explicit legend
+    const nearbyTabLegend = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "service.go",
+          hunks: [
+            {
+              startLine: 3,
+              endLine: 7,
+              target: "    if x > 0 {",
+              replacement: "\tif x > 0 {",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(nearbyTabLegend.isError, true);
+    assert.match(
+      nearbyTabLegend.text,
+      /Nearby lines \(\d+-\d+\) \(→ = \\t tab; use real \\t in target, not →\):/,
+    );
+
+    // 2. Space-indented file vs tab-indented target, indent-width mismatch, and trailing-space mismatch
+    const pyFile = path.join(tmpDir, "calc.py");
+    await fs.writeFile(
+      pyFile,
+      [
+        "def run(val):",
+        "    if val:",
+        "        return val + 1   ",
+        "    return 0",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 2a. File uses spaces, target used tabs -> no → legend since file region has no leading tabs
+    const spaceVsTab = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "calc.py",
+          hunks: [
+            {
+              target: "\tif val:\n\t\treturn val + 1",
+              replacement: "    if val:\n        return val + 2",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(spaceVsTab.isError, true);
+    assert.match(
+      spaceVsTab.text,
+      /Whitespace mismatch at L2-L3: file uses spaces, target used tabs \(\\t\); trailing horizontal whitespace mismatch\./,
+    );
+    assert.doesNotMatch(spaceVsTab.text, /\(→ = \\t tab/);
+
+    // 2b. Indentation width mismatch (2 spaces vs 4 spaces) -> non-tab snippet unaffected
+    const indentWidth = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "calc.py",
+          hunks: [
+            {
+              target: "  if val:\n    return val + 1   ",
+              replacement: "    if val:\n        return val + 2",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(indentWidth.isError, true);
+    assert.match(indentWidth.text, /Whitespace mismatch at L2-L3: indentation width mismatch\./);
+    assert.doesNotMatch(indentWidth.text, /\(→ = \\t tab/);
+
+    // 2c. Trailing horizontal whitespace mismatch only (file has trailing spaces on L3 before newline)
+    const trailingSpace = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "calc.py",
+          hunks: [
+            {
+              startLine: 2,
+              endLine: 4,
+              target: "        return val + 1\n    return 0",
+              replacement: "        return val + 2\n    return 0",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(trailingSpace.isError, true);
+    assert.match(
+      trailingSpace.text,
+      /Whitespace mismatch at L3-L4: trailing horizontal whitespace mismatch\./,
+    );
+    assert.doesNotMatch(trailingSpace.text, /\(→ = \\t tab/);
+
+    // 2d. Single-line target with extra trailing spaces not present in file
+    const targetTrailingSpace = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "calc.py",
+          hunks: [
+            {
+              target: "    return 0  ",
+              replacement: "    return 1",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(targetTrailingSpace.isError, true);
+    assert.match(
+      targetTrailingSpace.text,
+      /Whitespace mismatch at L4: trailing horizontal whitespace mismatch\./,
+    );
+    assert.doesNotMatch(targetTrailingSpace.text, /\(→ = \\t tab/);
+  });
+
+  it("emits targeted hint when retry target copies literal '→' tab display markers in tab-indented files", async () => {
+    const goFile = path.join(tmpDir, "arrow-retry.go");
+    await fs.writeFile(
+      goFile,
+      [
+        "package main",
+        "",
+        "func compute(x int) int {",
+        "\tif x > 0 {",
+        "\t\treturn x * 2",
+        "\t}",
+        "\treturn 0",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 1. Single-line retry target copying literal '→' from snippet
+    const singleArrow = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "arrow-retry.go",
+          hunks: [
+            {
+              target: "→if x > 0 {",
+              replacement: "\tif x > 1 {",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(singleArrow.isError, true);
+    assert.match(
+      singleArrow.text,
+      /Whitespace mismatch at L4: target contains literal '→' tab display markers; replace them with real '\\t' tab characters\./,
+    );
+    assert.match(
+      singleArrow.text,
+      /Closest match near line 4 \(lines \d+-\d+\) \(→ = \\t tab; use real \\t in target, not →\):/,
+    );
+    assert.match(singleArrow.text, /4: →if x > 0 \{/);
+
+    // 2. Multi-line retry target copying literal '→' markers
+    const multiArrow = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "arrow-retry.go",
+          hunks: [
+            {
+              target: "→if x > 0 {\n→→return x * 2\n→}",
+              replacement: "\tif x > 0 {\n\t\treturn x * 3\n\t}",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(multiArrow.isError, true);
+    assert.match(
+      multiArrow.text,
+      /Whitespace mismatch at L4-L6: target contains literal '→' tab display markers; replace them with real '\\t' tab characters\./,
+    );
+
+    // 3. Target with literal '→' AND a non-whitespace typo still warns about literal '→'
+    const arrowWithTypo = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "arrow-retry.go",
+          hunks: [
+            {
+              target: "→if x > 0 {\n→→return x * 999",
+              replacement: "\tif x > 0 {\n\t\treturn x * 3",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(arrowWithTypo.isError, true);
+    assert.match(
+      arrowWithTypo.text,
+      /Target contains literal '→' tab display markers; replace them with real '\\t' tab characters\./,
+    );
+    assert.match(arrowWithTypo.text, /Closest match near line 4/);
+
+    // 4. Real literal '→' bullets in a space-indented file are NOT misdiagnosed as tab markers
+    const mdFile = path.join(tmpDir, "notes.md");
+    await fs.writeFile(mdFile, "  → step one\n  → step two\n", "utf8");
+    const realArrow = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "notes.md",
+          hunks: [{ target: "    → step one", replacement: "  → step 1" }],
+        },
+      ],
+    });
+    assert.equal(realArrow.isError, true);
+    assert.match(realArrow.text, /Whitespace mismatch at L1: indentation width mismatch\./);
+    assert.doesNotMatch(realArrow.text, /tab display markers/);
+  });
+
+  it("reports (+N more) on repeated trimmed matches and classifies mixed tab/space indentation accurately", async () => {
+    const repeatedFile = path.join(tmpDir, "repeated.go");
+    await fs.writeFile(
+      repeatedFile,
+      [
+        "package main",
+        "func a() {",
+        "\tif true {",
+        "\t}",
+        "\tif false {",
+        "\t}",
+        "\tfor {",
+        "\t}",
+        "\tswitch {",
+        "\t}",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 1. Trivial single-line target matching multiple trimmed lines reports (+N more)
+    // Matches L4, L6, L8, L10 (\t}) plus L11 (}) -> 4 extra matches
+    const multiMatch = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "repeated.go",
+          hunks: [{ target: "  }", replacement: "\t}" }],
+        },
+      ],
+    });
+    assert.equal(multiMatch.isError, true);
+    assert.match(
+      multiMatch.text,
+      /Whitespace mismatch at L4 \(\+4 more\): file uses tabs \(\\t\), target used spaces\./,
+    );
+
+    // 2. Cap extra matches cleanly when > 50 repeats exist
+    const manyLines = Array.from({ length: 65 }, () => "\t},");
+    const cappedHint = detectWhitespaceMismatchHint(manyLines, "  },");
+    assert.ok(cappedHint);
+    assert.match(
+      cappedHint,
+      /Whitespace mismatch at L1 \(\+50\+ more\): file uses tabs \(\\t\), target used spaces\./,
+    );
+
+    // 3. Mixed tab/space indentation: "\t\t" vs "  \t" must NOT be called "indentation width mismatch"
+    const mixedFile = path.join(tmpDir, "mixed.go");
+    await fs.writeFile(
+      mixedFile,
+      [
+        "package main",
+        "func mix(x int) int {",
+        "\tif x > 0 {",
+        "\t\treturn x + 1",
+        "\t}",
+        "  \treturn 0",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 3a. File has "\t\t", target has "  \t" -> mixed tab/space indentation
+    const tabsVsMixed = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "mixed.go",
+          hunks: [{ target: "  \treturn x + 1", replacement: "\t\treturn x + 2" }],
+        },
+      ],
+    });
+    assert.equal(tabsVsMixed.isError, true);
+    assert.match(tabsVsMixed.text, /Whitespace mismatch at L4: mixed tab\/space indentation\./);
+    assert.doesNotMatch(tabsVsMixed.text, /indentation width mismatch/);
+
+    // 3b. File has "  \t", target has "\t\t" -> mixed tab/space indentation
+    const mixedVsTabs = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "mixed.go",
+          hunks: [{ target: "\t\treturn 0", replacement: "\treturn 0" }],
+        },
+      ],
+    });
+    assert.equal(mixedVsTabs.isError, true);
+    assert.match(mixedVsTabs.text, /Whitespace mismatch at L6: mixed tab\/space indentation\./);
+    assert.doesNotMatch(mixedVsTabs.text, /indentation width mismatch/);
+
+    // 3c. Pure tabs with different counts ("\t\t" vs "\t\t\t" and 2-line "\t" vs "\t\t") -> indentation width mismatch
+    const pureTabsWidth = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "mixed.go",
+          hunks: [{ target: "\t\t\treturn x + 1", replacement: "\t\treturn x + 2" }],
+        },
+      ],
+    });
+    assert.equal(pureTabsWidth.isError, true);
+    assert.match(pureTabsWidth.text, /Whitespace mismatch at L4: indentation width mismatch\./);
+
+    // 3d. File uses pure spaces, target uses mixed "  \t" -> mixed tab/space indentation
+    const spacesVsMixed = detectWhitespaceMismatchHint(["    return 1"], "  \treturn 1");
+    assert.equal(spacesVsMixed, " Whitespace mismatch at L1: mixed tab/space indentation.");
+
+    // 3e. File uses mixed "\t  ", target uses pure spaces -> mixed tab/space indentation
+    const mixedVsSpaces = detectWhitespaceMismatchHint(["\t  return 1"], "    return 1");
+    assert.equal(mixedVsSpaces, " Whitespace mismatch at L1: mixed tab/space indentation.");
+  });
+
+  it("bounds whitespace mismatch scan cost on huge repetitive files (100k lines x 500-line target)", async () => {
+    const hugeLines = Array.from({ length: 100_000 }, () => "\t},");
+    const target500 = Array.from({ length: 500 }, () => "  },").join("\n");
+
+    // 1. Direct unit check on 100k identical lines x 500-line target (skips full scan > 50k)
+    const t0 = performance.now();
+    const hugeHint = detectWhitespaceMismatchHint(hugeLines, target500);
+    const directHugeMs = performance.now() - t0;
+    assert.equal(hugeHint, null);
+    assert.ok(
+      directHugeMs < 100,
+      `Expected 100k-line direct scan to skip rapidly (<100ms), took ${directHugeMs.toFixed(1)}ms`,
+    );
+
+    // 2. Worst-case non-matching 50k identical lines x 500-line target (hits comparison cap)
+    const lines50k = hugeLines.slice(0, 50_000);
+    const almostMatching500 = [
+      ...Array.from({ length: 499 }, () => "  },"),
+      "  };",
+    ].join("\n");
+    const t1 = performance.now();
+    const cappedMissHint = detectWhitespaceMismatchHint(lines50k, almostMatching500);
+    const cappedMissMs = performance.now() - t1;
+    assert.equal(cappedMissHint, null);
+    assert.ok(
+      cappedMissMs < 100,
+      `Expected 50k worst-case non-matching scan to stay bounded (<100ms), took ${cappedMissMs.toFixed(1)}ms`,
+    );
+
+    // 3. End-to-end runApplyEdits on a 100k-line file x 500-line target completes rapidly
+    const hugeFile = path.join(tmpDir, "huge-repetitive.json");
+    await fs.writeFile(hugeFile, hugeLines.join("\n") + "\n", "utf8");
+
+    const t2 = performance.now();
+    const res = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "huge-repetitive.json",
+          hunks: [{ target: target500, replacement: "\t}," }],
+        },
+      ],
+    });
+    const e2eMs = performance.now() - t2;
+    assert.equal(res.isError, true);
+    assert.match(res.text, /target text not found/);
+    assert.ok(
+      e2eMs < 150,
+      `Expected end-to-end 100k-line apply_edits failure to complete rapidly (<150ms), took ${e2eMs.toFixed(1)}ms`,
+    );
+
+    // 4. Narrow startLine/endLine on a 100k-line file still diagnoses whitespace mismatch
+    const narrowRes = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "huge-repetitive.json",
+          hunks: [
+            {
+              startLine: 75_000,
+              endLine: 75_005,
+              target: "  },\n  },",
+              replacement: "\t},\n\t},",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(narrowRes.isError, true);
+    assert.match(
+      narrowRes.text,
+      /Whitespace mismatch at L75000-L75001 \(\+4 more\): file uses tabs \(\\t\), target used spaces\./,
+    );
   });
 });

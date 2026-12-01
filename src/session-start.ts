@@ -7,7 +7,11 @@ import {
   readSavedEditsFormat,
   resolveHostCompat,
 } from "./utils/host-compat.js";
-import { buildWorkspaceSnapshot } from "./utils/snapshot.js";
+import {
+  buildWorkspaceSnapshot,
+  detectOversizedWorkspaceRuleFiles,
+  formatRuleLimitNotice,
+} from "./utils/snapshot.js";
 import { resolveSessionWorkspaceDir } from "./utils/session-workspace.js";
 import {
   consumeSnapshotUpdateNotice,
@@ -169,16 +173,21 @@ async function main(): Promise<void> {
       return;
     }
 
-    const snapshot = await buildWorkspaceSnapshot(workspaceDir, {
-      maxChars: MAX_SNAPSHOT_BYTES,
-      maxBytes: MAX_SNAPSHOT_BYTES,
-      gitTimeoutMs: 800,
-    });
+    const [snapshot, oversizedRuleFiles] = await Promise.all([
+      buildWorkspaceSnapshot(workspaceDir, {
+        maxChars: MAX_SNAPSHOT_BYTES,
+        maxBytes: MAX_SNAPSHOT_BYTES,
+        gitTimeoutMs: 800,
+      }),
+      detectOversizedWorkspaceRuleFiles(workspaceDir).catch(() => []),
+    ]);
 
     if (!snapshot) {
       writeAndExit("{}\n");
       return;
     }
+
+    const ruleLimitNotice = formatRuleLimitNotice(oversizedRuleFiles);
 
     let updateNotice: string | null = null;
     try {
@@ -245,7 +254,7 @@ async function main(): Promise<void> {
       // Never block SessionStart on host-compat inspection
     }
 
-    const trailingNotices = [compatNotice, updateNotice].filter(
+    const trailingNotices = [ruleLimitNotice, compatNotice, updateNotice].filter(
       (n): n is string => Boolean(n),
     );
     let messageText = snapshot;

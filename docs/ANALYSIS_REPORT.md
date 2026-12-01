@@ -136,6 +136,24 @@ Across 5,024 adjacent turn transitions with valid elapsed-time deltas (from 5,06
 
 On short turns (<500 output tokens), a cache miss adds **+3.0 s** to median latency (10.0 s vs. 7.0 s). Long serial tool phases push inter-turn gaps past 60 s, compounding into higher next-turn prefill latency.
 
+#### Follow-Up Audit: Prompt Cache Prefix Alignment & Parallel Image + Text Behavior (628 Sessions)
+
+To verify whether MCP tool declarations, `SessionStart` snapshots, or parallel multimodal (`read_file(image)` + text tools) turns cause KV-cache misalignment, we audited **628 sanitized local sessions** (**27,423 continuous same-model non-compacted turns** with `gap <= 60 s` and prior context `>= 10k`). Here **Prefix Alignment** is `sum(cache_read_tokens) / sum(prev_total_ctx)` (isolating true prefix reuse from newly added turn tokens):
+
+| Scenario (`gap <= 60 s`, non-compacted) | Turns (`n`) | Prefix Align | Cache Hit | `>=95%` Aligned | Partial Break (`<90%`) | Zero-Cache Miss | Resp. P50 / P90 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| With `agy-fast` (all continuous) | 7,247 | **99.1%** | 96.8% | 95.7% | **0.4%** | **0.5%** | 14.0 s / 65.0 s |
+| Without `agy-fast` (all continuous) | 20,176 | **97.9%** | 95.2% | 73.8% | **5.1%** | **1.1%** | 10.0 s / 34.0 s |
+| With `agy-fast` · Parallel image + text | 74 | **100.0%** | 91.1% | **100.0%** | **0.0%** | **0.0%** | 17.0 s / 125.0 s |
+| Without `agy-fast` · Parallel image + text | 190 | **97.6%** | 93.9% | 96.3% | 0.5% | 2.1% | 23.0 s / 64.0 s |
+| Pure text (`<150k` / `>=150k`) | 10,746 / 10,218 | 97.2% / 98.9% | 90.9% / 97.3% | — | 8.9% / 0.2% | 0.8% / 0.7% | 8.0 s / 13.0 s *(P50)* |
+| Solo image entry (`<150k` / `>=150k`) | 323 / 50 | 99.8% / 96.4% | 89.7% / 91.3% | 98.1% / 98.0% | 0.6% / 0.0% | 0.0% / 2.0% | 9.0 s / 19.0 s *(P50)* |
+| Parallel image + text entry (`<150k` / `>=150k`) | 153 / 111 | 96.2% / 98.5% | 85.7% / 96.4% | 96.1% / 99.1% | 0.7% / 0.0% | 2.0% / 0.9% | 19.0 s / 26.0 s *(P50)* |
+| Next turn `T+1` after image (`<150k` / `>=150k`) | 157 / 99 | 96.2% / 98.2% | 90.4% / 96.9% | 70.7% / 99.0% *(>=98%)* | 4.5% / 0.0% | 1.3% / 1.0% | 18.0 s / 22.0 s *(P50)* |
+
+- **Deterministic intra-session alignment:** `agy-fast` registers its 5 tools in fixed order with zero dynamic fields, and `SessionStart` injects strictly once at `step_index: 1` (after `USER_INPUT`), achieving **99.1%** overall prefix alignment (**100.0%** on parallel image + text turns).
+- **Real backend multimodal tail & TTL compounding:** Parallel image + text entry doubles median turn time (`19–26 s`, `P90 74–125 s`), `T+1` occasionally drops a `2,048`-token KV quantization block (`4.5%` partial `<90%` breaks at `<150k`), and across *all* inter-turn gaps at `>=150k` context, post-image turns experience nearly **2×** the zero-cache miss rate of pure text (`6.0%` across `4,189` turns vs. `3.2%` across `12,233` turns), including multi-turn sustained `0`-cache collapse in bulk `>180k` media sessions. This data directly grounds Rule 3's tiered threshold (`<150k` allows 1–2 direct UI screenshots; `>150k` or bulk media delegates to text-only subagents, with `/compact` recommended before long coding).
+
 ---
 
 ## 4. Policy Boundaries and `agy-fast` Architecture

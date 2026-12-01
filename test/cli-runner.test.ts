@@ -524,4 +524,83 @@ describe("agy-fast --cli direct runner", () => {
     assert.equal(code, 0, errText);
     assert.equal(await fs.readFile(inProcTarget, "utf8"), "export const ip = 2;\n");
   });
+
+  it("reads --from-file paths with spaces and non-ASCII characters and preserves multiline edit text", async () => {
+    const project = path.join(tmpDir, "工作 目录");
+    const inputDir = path.join(project, "输入 文件");
+    const target = path.join(project, "编辑 目标.txt");
+    const payload = path.join(inputDir, "批量 编辑.json");
+    const replacement = '中文第一行\n"quoted" C:\\目录';
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.writeFile(target, "原文\n", "utf8");
+    await fs.writeFile(payload, JSON.stringify({
+      edits: [{ path: "编辑 目标.txt", hunks: [{ target: "原文", replacement }] }],
+    }), "utf8");
+
+    const result = await runCliSubprocess(
+      ["edit", "--cwd", "工作 目录", "--from-file", path.relative(project, payload)],
+      { cwd: tmpDir },
+    );
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(await fs.readFile(target, "utf8"), replacement + "\n");
+  });
+
+  it("accepts a 2 MiB UTF-8 payload and rejects an extra byte before editing", async () => {
+    const limit = 2 * 1024 * 1024;
+    const target = path.join(tmpDir, "file-limit.txt");
+    const payload = path.join(tmpDir, "file-limit.json");
+    const original = "原文\n";
+    const body = Buffer.from(JSON.stringify({
+      edits: [{ path: "file-limit.txt", hunks: [{ target: "原文", replacement: "已编辑" }] }],
+    }), "utf8");
+    await fs.writeFile(target, original, "utf8");
+    await fs.writeFile(payload, Buffer.concat([body, Buffer.alloc(limit - body.length, 0x20)]));
+
+    const exact = await runCliSubprocess(["edit", `--from-file=${payload}`], { cwd: tmpDir });
+    assert.equal(exact.code, 0, exact.stderr);
+    assert.equal(await fs.readFile(target, "utf8"), "已编辑\n");
+
+    await fs.writeFile(target, original, "utf8");
+    await fs.appendFile(payload, " ");
+    const above = await runCliSubprocess(["edit", "--from-file", payload], { cwd: tmpDir });
+    assert.equal(above.code, 1);
+    assert.match(above.stderr, /exceeds 2097152 bytes/);
+    assert.equal(await fs.readFile(target, "utf8"), original);
+  });
+
+  it("emits actionable misuse hints for MCP-vs-CLI flag mix-ups (including --flag=value)", async () => {
+    const spaceCases: Array<[string[], RegExp]> = [
+      [["slice", "--lineRanges", "src/math.ts:1-2"], /Pass ranges as positional args instead/],
+      [["slice", "--outlines", "src/math.ts"], /Use --outline <file> \(repeatable\) instead of --outlines/],
+      [["outline", "--paths", "src/math.ts"], /Pass file paths as positional args instead/],
+      [["edit", "--edits", "[]"], /Pass edits via UTF-8 JSON using --from-file/],
+      [["check", "--commands", "echo ok"], /Pass commands as positional args instead/],
+      [["search", "--queries", "[]"], /Pass queries via --text\/--regex\/--glob\/--fuzzy\/--git flags/],
+    ];
+    for (const [args, pattern] of spaceCases) {
+      const res = await runCliSubprocess(args, { cwd: tmpDir });
+      assert.equal(res.code, 1, `expected exit 1 for ${args.join(" ")}`);
+      assert.match(res.stderr, pattern);
+    }
+
+    const equalsCases: Array<[string[], RegExp]> = [
+      [["slice", "--lineRanges=src/math.ts:1-2"], /Pass ranges as positional args instead/],
+      [["slice", "--outlines=src/math.ts"], /Use --outline <file> \(repeatable\) instead of --outlines/],
+      [["outline", "--files=src/math.ts"], /Pass file paths as positional args instead/],
+      [["outline", "--PATH=src/math.ts"], /Pass file paths as positional args instead/],
+      [["edit", "--edits=[]"], /Pass edits via UTF-8 JSON using --from-file/],
+      [["check", "--commands=echo ok"], /Pass commands as positional args instead/],
+      [["search", "--queries=[]"], /Pass queries via --text\/--regex\/--glob\/--fuzzy\/--git flags/],
+    ];
+    for (const [args, pattern] of equalsCases) {
+      const res = await runCliSubprocess(args, { cwd: tmpDir });
+      assert.equal(res.code, 1, `expected exit 1 for ${args.join(" ")}`);
+      assert.match(res.stderr, pattern);
+    }
+
+    const unknownSlice = await runCliSubprocess(["slice", "--definitely-unknown"], { cwd: tmpDir });
+    assert.equal(unknownSlice.code, 1);
+    assert.match(unknownSlice.stderr, /Unknown option '--definitely-unknown' for 'read_slices'\. Valid flags:/);
+    assert.doesNotMatch(unknownSlice.stderr, /Pass .* instead|Use --outline/);
+  });
 });
