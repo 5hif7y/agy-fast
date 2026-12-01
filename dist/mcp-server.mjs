@@ -10556,6 +10556,29 @@ function shrinkPassBlocks(passEntries, passPoolChars, passPoolBytes, blocks) {
   }
   return { passChars, passBytes, truncated };
 }
+var JSON_OBJECT_KEY_PREFIX = /^\{\s*"[^"\r\n]*"\s*:/;
+function decodeStringifiedCommandSpec(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+    if (JSON_OBJECT_KEY_PREFIX.test(trimmed)) {
+      return { kind: "corrupted", detail: "received truncated JSON object text" };
+    }
+    return { kind: "shell" };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return JSON_OBJECT_KEY_PREFIX.test(trimmed) ? { kind: "corrupted", detail: "received malformed JSON object text" } : { kind: "shell" };
+  }
+  if (!isPlainObject(parsed)) {
+    return { kind: "shell" };
+  }
+  if (typeof parsed.command === "string" && parsed.command.trim()) {
+    return { kind: "spec", spec: parsed };
+  }
+  return { kind: "corrupted", detail: "received JSON object text without a 'command' string" };
+}
 async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   const parsedCommands = parseMaybeJsonArray(input?.commands);
   if (!parsedCommands.ok) {
@@ -10601,6 +10624,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     };
   }
   const corruptedCommands = [];
+  const decodedSpecs = [];
   for (let i = 0; i < rawCommands.length; i++) {
     const raw = rawCommands[i];
     if (typeof raw !== "string" && !isPlainObject(raw)) {
@@ -10609,6 +10633,19 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
         value: raw,
         expected: "a command string or object ({ name?, command, cwd?, timeoutSec? })"
       });
+      continue;
+    }
+    if (typeof raw === "string") {
+      const decoded = decodeStringifiedCommandSpec(raw);
+      if (decoded.kind === "corrupted") {
+        corruptedCommands.push({
+          label: `commands[${i}]`,
+          value: raw,
+          expected: `a command object (${decoded.detail}; refusing to run JSON text as a shell command)`
+        });
+      } else if (decoded.kind === "spec") {
+        decodedSpecs[i] = decoded.spec;
+      }
     }
   }
   if (corruptedCommands.length > 0) {
@@ -10639,7 +10676,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   const normalized = [];
   for (let i = 0; i < rawCommands.length; i++) {
     const raw = rawCommands[i];
-    const spec = typeof raw === "string" ? { command: raw } : raw;
+    const spec = decodedSpecs[i] ?? (typeof raw === "string" ? { command: raw } : raw);
     if (!spec || typeof spec.command !== "string" || !spec.command.trim()) {
       return {
         text: withValidationExample(
@@ -10681,7 +10718,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     );
     normalized.push({
       index: i,
-      name: spec.name?.trim() || `check-${i + 1}`,
+      name: (typeof spec.name === "string" ? spec.name.trim() : "") || `check-${i + 1}`,
       command: spec.command.trim(),
       cwd: cmdCwd,
       timeoutMs: cmdTimeoutSec * 1e3

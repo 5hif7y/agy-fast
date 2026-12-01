@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { runChecks } from "../src/tools/run-checks.js";
+import { decodeStringifiedCommandSpec, runChecks } from "../src/tools/run-checks.js";
 import {
   buildPowerShellUtf8Command,
   decodeProcessOutput,
@@ -190,6 +190,66 @@ describe("run_checks", () => {
     });
     assert.equal(ok.isError, false);
     assert.match(ok.text, /\[PASS/);
+  });
+
+  it("recovers stringified JSON command objects instead of running JSON text as shell", async () => {
+    // Observed live: commands: ["{\n  \"name\": \"audit\",\n  \"command\": \"...\"\n}"] used to run the
+    // JSON text through the shell (exit 127) and surface as an ordinary "0/1 passed" result.
+    const recovered = await runChecks({
+      commands: [
+        JSON.stringify({ name: "json-obj", command: `${nodeBin} -e "console.log('recovered')"` }, null, 2),
+      ],
+    });
+    assert.equal(recovered.isError, false);
+    assert.match(recovered.text, /\[PASS[^\]]*\] json-obj/);
+    assert.doesNotMatch(recovered.text, /127/);
+
+    const noCommand = await runChecks({ commands: ['{"name": "lint", "cmd": "npm run lint"}'] });
+    assert.equal(noCommand.isError, true);
+    assert.match(noCommand.text, /nested argument serialization corruption/i);
+    assert.match(noCommand.text, /without a 'command' string/);
+
+    const truncated = await runChecks({ commands: ['{\n  "name": "audit",\n  "command": "python -c \\"import json'] });
+    assert.equal(truncated.isError, true);
+    assert.match(truncated.text, /truncated JSON object text/);
+    assert.match(truncated.text, /Do NOT retry/);
+
+    const malformed = await runChecks({ commands: ['{"name": "audit", "command": "echo hi",}'] });
+    assert.equal(malformed.isError, true);
+    assert.match(malformed.text, /nested argument serialization corruption/i);
+    assert.match(malformed.text, /received malformed JSON object text/);
+    assert.match(malformed.text, /Do NOT retry/);
+
+    const nonStringName = await runChecks({
+      commands: [
+        JSON.stringify({ name: 123, command: `${nodeBin} -e "console.log('ok')"` }),
+        { name: 456, command: `${nodeBin} -e "console.log('ok')"` } as unknown as {
+          name: string;
+          command: string;
+        },
+      ],
+    });
+    assert.equal(nonStringName.isError, false);
+    assert.match(nonStringName.text, /\[PASS[^\]]*\] check-1/);
+    assert.match(nonStringName.text, /\[PASS[^\]]*\] check-2/);
+  });
+
+  it("keeps shell group commands and plain strings as shell commands", () => {
+    assert.deepEqual(decodeStringifiedCommandSpec("{ echo a; echo b; }"), { kind: "shell" });
+    assert.deepEqual(decodeStringifiedCommandSpec('{ "echo" hi; }'), { kind: "shell" });
+    assert.deepEqual(decodeStringifiedCommandSpec("npm test"), { kind: "shell" });
+    assert.deepEqual(decodeStringifiedCommandSpec("{}"), {
+      kind: "corrupted",
+      detail: "received JSON object text without a 'command' string",
+    });
+    assert.deepEqual(decodeStringifiedCommandSpec('{"name": "audit", "command": "echo hi",}'), {
+      kind: "corrupted",
+      detail: "received malformed JSON object text",
+    });
+    assert.deepEqual(decodeStringifiedCommandSpec(' {"command": "npm test", "timeoutSec": 30} '), {
+      kind: "spec",
+      spec: { command: "npm test", timeoutSec: 30 },
+    });
   });
 
   it("detects PowerShell syntax vs cross-platform commands and formats quoted executables", () => {
