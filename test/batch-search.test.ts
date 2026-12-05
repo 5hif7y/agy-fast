@@ -1703,4 +1703,155 @@ describe("batch_search", () => {
       await fs.rm(tipDir, { recursive: true, force: true });
     }
   });
+
+  it("deduplicates fs.readdir syscalls across concurrent glob, fuzzy, fallback, and Node-fallback queries in one batch_search call", async () => {
+    const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-dircache-batch-"));
+    try {
+      for (let i = 0; i < 8; i++) {
+        const sub = path.join(cacheDir, "src", `pkg${i}`, "nested");
+        await fs.mkdir(sub, { recursive: true });
+        await fs.writeFile(
+          path.join(cacheDir, "src", `pkg${i}`, `mod${i}.ts`),
+          `export const TOKEN_${i} = "shared_needle";\n`,
+          "utf8",
+        );
+        await fs.writeFile(
+          path.join(sub, `util${i}.js`),
+          `export const util = ${i};\n`,
+          "utf8",
+        );
+      }
+      await fs.mkdir(path.join(cacheDir, ".hidden"), { recursive: true });
+      await fs.writeFile(path.join(cacheDir, ".hidden", "secret.ts"), "export const s = 1;\n", "utf8");
+      await fs.writeFile(path.join(cacheDir, "src", "match-alpha.ts"), "export const a = 'shared_needle';\n", "utf8");
+      await fs.writeFile(path.join(cacheDir, "src", "match-beta.ts"), "export const b = 'shared_needle';\n", "utf8");
+
+      type ReaddirFn = (...args: unknown[]) => Promise<unknown>;
+      const origReaddir = fs.readdir as ReaddirFn;
+      const callsByDir = new Map<string, number>();
+      let totalCalls = 0;
+
+      (fs as unknown as { readdir: ReaddirFn }).readdir = async (...args: unknown[]) => {
+        const dirPath = String(args[0]);
+        totalCalls++;
+        callsByDir.set(dirPath, (callsByDir.get(dirPath) ?? 0) + 1);
+        await new Promise((r) => setTimeout(r, 2));
+        return await origReaddir(...args);
+      };
+
+      const resetCounts = () => {
+        callsByDir.clear();
+        totalCalls = 0;
+      };
+
+      try {
+        // 1. 10 concurrent glob queries (mixing root, child path, and hidden target) -> 1 readdir per dir
+        const tenGlobs = await runBatchSearch({
+          cwd: cacheDir,
+          queries: [
+            { type: "glob", pattern: "**/*.ts" },
+            { type: "glob", pattern: "**/*.js" },
+            { type: "glob", pattern: "src/pkg0/**" },
+            { type: "glob", pattern: "src/pkg1/**" },
+            { type: "glob", pattern: "src/pkg2/**" },
+            { type: "glob", pattern: "src/pkg3/**" },
+            { type: "glob", pattern: "mod*.ts", path: "src" },
+            { type: "glob", pattern: "util*.js", path: "src" },
+            { type: "glob", pattern: ".hidden/**" },
+            { type: "glob", pattern: "match-*.ts" },
+          ],
+        });
+        assert.equal(tenGlobs.isError, false);
+        const sections = tenGlobs.text.split("\n\n");
+        assert.ok(!sections[0]!.includes(".hidden/secret.ts"), "Non-hidden glob must not see .hidden files");
+        assert.ok(sections[8]!.includes(".hidden/secret.ts"), "Hidden glob must still find .hidden/secret.ts");
+        assert.ok(sections[6]!.includes("src/pkg0/mod0.ts"));
+        assert.equal(
+          totalCalls,
+          callsByDir.size,
+          `Expected 1 fs.readdir per dir across 10 globs, got ${totalCalls} for ${callsByDir.size} dirs`,
+        );
+
+        // 2. Glob fallback pass (regex alternation) performs 0 extra fs.readdir calls beyond primary walk
+        resetCounts();
+        const fallbackRes = await runBatchSearch({
+          cwd: cacheDir,
+          queries: [{ type: "glob", pattern: "alpha|beta" }],
+        });
+        assert.equal(fallbackRes.isError, false);
+        assert.match(fallbackRes.text, /auto-expanded regex/);
+        assert.match(fallbackRes.text, /src\/match-alpha\.ts/);
+        assert.match(fallbackRes.text, /src\/match-beta\.ts/);
+        assert.equal(
+          totalCalls,
+          callsByDir.size,
+          `Glob fallback must reuse primary dirCache (got ${totalCalls} calls for ${callsByDir.size} dirs)`,
+        );
+
+        // 3. Mixed glob + glob-fallback + fuzzy + Node-fallback text/regex in 1 batch -> 1 readdir per dir
+        resetCounts();
+        const mixedRes = await runBatchSearch(
+          {
+            cwd: cacheDir,
+            queries: [
+              { type: "glob", pattern: "**/*.ts" },
+              { type: "glob", pattern: "alpha|beta" },
+              { type: "fuzzy", pattern: "mod7" },
+              { type: "text", pattern: "shared_needle", outputMode: "files_with_matches" },
+              { type: "regex", pattern: "TOKEN_[0-3]", outputMode: "count", path: "src" },
+            ],
+          },
+          { forceNodeFallback: true },
+        );
+        assert.equal(mixedRes.isError, false);
+        assert.match(mixedRes.text, /src\/pkg7\/mod7\.ts/);
+        assert.match(mixedRes.text, /src\/match-alpha\.ts/);
+        assert.match(mixedRes.text, /src\/pkg0\/mod0\.ts: 1 matching lines/);
+        assert.equal(
+          totalCalls,
+          callsByDir.size,
+          `Mixed batch must perform 1 fs.readdir per dir, got ${totalCalls} for ${callsByDir.size} dirs`,
+        );
+        // 4. Single plain glob query (no fallback candidate) works cleanly without shared cache
+        resetCounts();
+        const singlePlain = await runBatchSearch({
+          cwd: cacheDir,
+          queries: [{ type: "glob", pattern: "**/*.ts" }],
+        });
+        assert.equal(singlePlain.isError, false);
+        assert.match(singlePlain.text, /src\/pkg0\/mod0\.ts/);
+        assert.equal(totalCalls, callsByDir.size);
+
+        // 5. Missing/non-string glob.pattern with walkQueryCount === 1 must not throw before executeSingleQuery
+        //    and must preserve valid sibling query results.
+        const badGlobRes = await runBatchSearch({
+          cwd: cacheDir,
+          queries: [
+            { type: "glob", path: "src" } as unknown as { type: "glob"; pattern: string; path?: string },
+            { type: "text", pattern: "shared_needle", outputMode: "files_with_matches" },
+          ],
+        });
+        assert.equal(badGlobRes.isError, false);
+        assert.match(badGlobRes.text, /## Query 1 \[glob\]/);
+        assert.match(badGlobRes.text, /ERROR:.*pattern/i);
+        assert.match(badGlobRes.text, /src\/pkg0\/mod0\.ts/);
+
+        const nonStringGlobRes = await runBatchSearch({
+          cwd: cacheDir,
+          queries: [
+            { type: "glob", pattern: 123 } as unknown as { type: "glob"; pattern: string },
+            { type: "text", pattern: "shared_needle", outputMode: "files_with_matches" },
+          ],
+        });
+        assert.equal(nonStringGlobRes.isError, false);
+        assert.match(nonStringGlobRes.text, /## Query 1 \[glob\]/);
+        assert.match(nonStringGlobRes.text, /ERROR:.*pattern/i);
+        assert.match(nonStringGlobRes.text, /src\/pkg0\/mod0\.ts/);
+      } finally {
+        (fs as unknown as { readdir: ReaddirFn }).readdir = origReaddir;
+      }
+    } finally {
+      await fs.rm(cacheDir, { recursive: true, force: true });
+    }
+  });
 });

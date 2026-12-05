@@ -22,6 +22,7 @@ import {
   resolvePath,
   toPosixPath,
   walkFiles,
+  type WalkDirEntry,
 } from "../utils/fs-utils.js";
 import {
   computeWaterFillBudgets,
@@ -72,6 +73,7 @@ interface QueryBudgetContext {
   callDeadline: number;
   walkTimeoutMs: number;
   walkMaxDirs: number;
+  dirCache?: Map<string, Promise<WalkDirEntry[] | null>>;
 }
 
 function getRemainingMs(deadline: number): number {
@@ -1126,6 +1128,7 @@ async function runTextOrRegexWithNode(
       fileFilter: globMatchesFile,
       timeoutMs: walkRemainingMs,
       maxDirs: budget.walkMaxDirs,
+      dirCache: budget.dirCache,
     });
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
@@ -1484,6 +1487,7 @@ async function runGlobQuery(
     includeHidden,
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
+    dirCache: budget.dirCache,
     fileFilter: (relPosix) => {
       if (matcher.test(relPosix)) return true;
       if (matchBasename) {
@@ -1513,6 +1517,7 @@ async function runGlobQuery(
       includeHidden,
       timeoutMs: fallbackRemainingMs,
       maxDirs: budget.walkMaxDirs,
+      dirCache: budget.dirCache,
       fileFilter: (relPosix) => {
         const base = relPosix.split("/").pop() ?? relPosix;
         return fallback.match(relPosix, base);
@@ -1563,6 +1568,7 @@ async function runFuzzyQuery(
         fileFilter: matchesType,
         timeoutMs: walkRemainingMs,
         maxDirs: budget.walkMaxDirs,
+        dirCache: budget.dirCache,
       });
   const candidates = walked.files
     .filter(matchesType)
@@ -2576,10 +2582,26 @@ export async function runBatchSearch(
     options.walkMaxDirs > 0
       ? Math.max(1, Math.trunc(options.walkMaxDirs))
       : DEFAULT_WALK_MAX_DIRS;
+  const walkQueryCount = queries.reduce((count, q) => {
+    if (q.type === "glob" || q.type === "fuzzy") return count + 1;
+    if (!useRg && (q.type === "text" || q.type === "regex")) return count + 1;
+    return count;
+  }, 0);
+  const hasGlobFallbackCandidate =
+    walkQueryCount === 1 &&
+    queries.some(
+      (q) =>
+        q.type === "glob" &&
+        typeof q.pattern === "string" &&
+        buildGlobFallbackPlan(q.pattern.trim() || "**/*") !== null,
+    );
   const budget: QueryBudgetContext = {
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
     walkMaxDirs,
+    ...(walkQueryCount >= 2 || hasGlobFallbackCandidate
+      ? { dirCache: new Map<string, Promise<WalkDirEntry[] | null>>() }
+      : {}),
   };
 
   const executed = await Promise.all(

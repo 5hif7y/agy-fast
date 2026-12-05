@@ -1198,12 +1198,16 @@ function splitBraceAlternatives(inner) {
   parts.push(inner.slice(start));
   return parts;
 }
+var DEFAULT_MAX_DIR_CACHE_ENTRIES = 1e4;
 async function walkFiles(rootDir, options = {}) {
+  const resolvedRoot = path2.resolve(rootDir);
   const maxFiles = Math.max(0, Math.trunc(options.maxFiles ?? 5e3));
   const maxDepth = options.maxDepth ?? 32;
   const includeHidden = options.includeHidden ?? false;
   const ignoreDirs = options.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
   const fileFilter = options.fileFilter;
+  const dirCache = options.dirCache;
+  const maxDirCacheEntries = options.maxDirCacheEntries !== void 0 && Number.isFinite(options.maxDirCacheEntries) && options.maxDirCacheEntries >= 0 ? Math.trunc(options.maxDirCacheEntries) : DEFAULT_MAX_DIR_CACHE_ENTRIES;
   const timeoutMs = options.timeoutMs !== void 0 && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? Math.max(1, Math.trunc(options.timeoutMs)) : null;
   const deadline = timeoutMs !== null ? Date.now() + timeoutMs : null;
   const maxDirs = options.maxDirs !== void 0 && Number.isFinite(options.maxDirs) && options.maxDirs > 0 ? Math.max(1, Math.trunc(options.maxDirs)) : null;
@@ -1257,10 +1261,30 @@ async function walkFiles(rootDir, options = {}) {
     }
   }, timeoutMs) : null;
   timeoutTimer?.unref();
+  const wakeNextWaiter = () => {
+    if (truncated || maxDirs !== null && visitedDirs >= maxDirs) {
+      drainWaiters();
+    } else if (activeReaddirs < MAX_CONCURRENT_READDIRS) {
+      const next = waitQueue.shift();
+      if (next) next();
+    }
+  };
+  const consumeCached = async (cached) => {
+    visitedDirs++;
+    if (maxDirs !== null && visitedDirs >= maxDirs) {
+      drainWaiters();
+    }
+    const entries = await cached;
+    return entries === null ? { status: "error" } : { status: "scanned", entries };
+  };
   const readDirBounded = async (dir) => {
     if (!canStartRead()) return { status: stoppedStatus() };
     if (maxDirs !== null && visitedDirs >= maxDirs) {
       return { status: "dirs_limit" };
+    }
+    const initialCached = dirCache?.get(dir);
+    if (initialCached !== void 0) {
+      return consumeCached(initialCached);
     }
     while (activeReaddirs >= MAX_CONCURRENT_READDIRS) {
       await new Promise((resolve) => waitQueue.push(resolve));
@@ -1268,10 +1292,12 @@ async function walkFiles(rootDir, options = {}) {
       if (maxDirs !== null && visitedDirs >= maxDirs) {
         return { status: "dirs_limit" };
       }
-    }
-    if (!canStartRead()) return { status: stoppedStatus() };
-    if (maxDirs !== null && visitedDirs >= maxDirs) {
-      return { status: "dirs_limit" };
+      const waitedCached = dirCache?.get(dir);
+      if (waitedCached !== void 0) {
+        const outcomePromise = consumeCached(waitedCached);
+        wakeNextWaiter();
+        return outcomePromise;
+      }
     }
     visitedDirs++;
     if (maxDirs !== null && visitedDirs >= maxDirs) {
@@ -1279,18 +1305,23 @@ async function walkFiles(rootDir, options = {}) {
     }
     activeReaddirs++;
     try {
-      const entries = await fs.readdir(dir, { withFileTypes: true });
-      return { status: "scanned", entries };
-    } catch {
-      return { status: "error" };
+      const fetchPromise = fs.readdir(dir, { withFileTypes: true }).then((dirents) => {
+        const mapped = dirents.map((entry) => ({
+          name: entry.name,
+          isDirectory: entry.isDirectory(),
+          isFile: entry.isFile()
+        }));
+        mapped.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+        return mapped;
+      }).catch(() => null);
+      if (dirCache && dirCache.size < maxDirCacheEntries) {
+        dirCache.set(dir, fetchPromise);
+      }
+      const entries = await fetchPromise;
+      return entries === null ? { status: "error" } : { status: "scanned", entries };
     } finally {
       activeReaddirs--;
-      if (truncated || maxDirs !== null && visitedDirs >= maxDirs) {
-        drainWaiters();
-      } else {
-        const next = waitQueue.shift();
-        if (next) next();
-      }
+      wakeNextWaiter();
     }
   };
   const scanDir = async (dir, relDir) => {
@@ -1302,21 +1333,20 @@ async function walkFiles(rootDir, options = {}) {
       return { status: "stopped", localFiles: [], subdirs: [] };
     }
     const entries = readRes.entries;
-    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     const localFiles = [];
     const subdirs = [];
     for (const entry of entries) {
       const name = entry.name;
       if (!includeHidden && name.startsWith(".")) {
-        if (!(entry.isDirectory() && name === ".agents")) {
+        if (!(entry.isDirectory && name === ".agents")) {
           continue;
         }
       }
       const relPosix = relDir ? `${relDir}/${name}` : name;
-      if (entry.isDirectory()) {
+      if (entry.isDirectory) {
         if (ignoreDirs.has(name)) continue;
         subdirs.push({ abs: path2.join(dir, name), rel: relPosix });
-      } else if (entry.isFile()) {
+      } else if (entry.isFile) {
         if (fileFilter && !fileFilter(relPosix)) continue;
         localFiles.push(relPosix);
       }
@@ -1395,7 +1425,7 @@ async function walkFiles(rootDir, options = {}) {
     return true;
   }
   try {
-    await visit(rootDir, "", 0);
+    await visit(resolvedRoot, "", 0);
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
   }
@@ -6079,7 +6109,8 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
       ignoreDirs,
       fileFilter: globMatchesFile,
       timeoutMs: walkRemainingMs,
-      maxDirs: budget.walkMaxDirs
+      maxDirs: budget.walkMaxDirs,
+      dirCache: budget.dirCache
     });
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
@@ -6359,6 +6390,7 @@ ${rel}` : fallback2.emptyMessage;
     includeHidden,
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
+    dirCache: budget.dirCache,
     fileFilter: (relPosix) => {
       if (matcher.test(relPosix)) return true;
       if (matchBasename) {
@@ -6385,6 +6417,7 @@ ${rel}` : fallback2.emptyMessage;
       includeHidden,
       timeoutMs: fallbackRemainingMs,
       maxDirs: budget.walkMaxDirs,
+      dirCache: budget.dirCache,
       fileFilter: (relPosix) => {
         const base = relPosix.split("/").pop() ?? relPosix;
         return fallback.match(relPosix, base);
@@ -6423,7 +6456,8 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
     maxFiles: 8e3,
     fileFilter: matchesType,
     timeoutMs: walkRemainingMs,
-    maxDirs: budget.walkMaxDirs
+    maxDirs: budget.walkMaxDirs,
+    dirCache: budget.dirCache
   });
   const candidates = walked.files.filter(matchesType).map((file) => relativeFile(baseCwd, path5.resolve(searchRoot, file)));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
@@ -7203,10 +7237,19 @@ async function runBatchSearch(input, options = {}) {
   const callTimeoutMs = options.callTimeoutMs !== void 0 && Number.isFinite(options.callTimeoutMs) && options.callTimeoutMs > 0 ? Math.max(1, Math.trunc(options.callTimeoutMs)) : DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS;
   const walkTimeoutMs = options.walkTimeoutMs !== void 0 && Number.isFinite(options.walkTimeoutMs) && options.walkTimeoutMs > 0 ? Math.max(1, Math.trunc(options.walkTimeoutMs)) : DEFAULT_WALK_TIMEOUT_MS;
   const walkMaxDirs = options.walkMaxDirs !== void 0 && Number.isFinite(options.walkMaxDirs) && options.walkMaxDirs > 0 ? Math.max(1, Math.trunc(options.walkMaxDirs)) : DEFAULT_WALK_MAX_DIRS;
+  const walkQueryCount = queries.reduce((count, q) => {
+    if (q.type === "glob" || q.type === "fuzzy") return count + 1;
+    if (!useRg && (q.type === "text" || q.type === "regex")) return count + 1;
+    return count;
+  }, 0);
+  const hasGlobFallbackCandidate = walkQueryCount === 1 && queries.some(
+    (q) => q.type === "glob" && typeof q.pattern === "string" && buildGlobFallbackPlan(q.pattern.trim() || "**/*") !== null
+  );
   const budget = {
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
-    walkMaxDirs
+    walkMaxDirs,
+    ...walkQueryCount >= 2 || hasGlobFallbackCandidate ? { dirCache: /* @__PURE__ */ new Map() } : {}
   };
   const executed = await Promise.all(
     queries.map((q, idx) => executeSingleQuery(q, idx, baseCwd, useRg, budget))
