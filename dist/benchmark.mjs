@@ -10,6 +10,54 @@ import path3 from "node:path";
 import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+
+// src/utils/symbol-shorthand.ts
+function splitSymbolShorthandSpec(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const sepIdx = trimmed.indexOf("::");
+  let splitAt = -1;
+  let sepLen = 0;
+  if (sepIdx !== -1) {
+    const hashBeforeSep = trimmed.lastIndexOf("#", sepIdx - 1);
+    const lastSlashBeforeSep = Math.max(
+      trimmed.lastIndexOf("/", sepIdx - 1),
+      trimmed.lastIndexOf("\\", sepIdx - 1)
+    );
+    if (hashBeforeSep >= 0 && hashBeforeSep > lastSlashBeforeSep) {
+      const between = trimmed.slice(hashBeforeSep + 1, sepIdx).trim();
+      const baseBeforeHash = trimmed.slice(lastSlashBeforeSep + 1, hashBeforeSep);
+      const betweenStartsLikeIdent = /^[A-Za-z_$]/.test(between);
+      const betweenHasDot = between.includes(".");
+      const baseHasDot = baseBeforeHash.includes(".");
+      if (betweenStartsLikeIdent && (!betweenHasDot || baseHasDot)) {
+        splitAt = hashBeforeSep;
+        sepLen = 1;
+      } else {
+        splitAt = sepIdx;
+        sepLen = 2;
+      }
+    } else {
+      splitAt = sepIdx;
+      sepLen = 2;
+    }
+  } else {
+    const hashIdx = trimmed.lastIndexOf("#");
+    if (hashIdx >= 0) {
+      splitAt = hashIdx;
+      sepLen = 1;
+    }
+  }
+  if (splitAt <= 0) return null;
+  const filePath = trimmed.slice(0, splitAt).trim();
+  if (!filePath) return null;
+  return {
+    filePath,
+    namesPart: trimmed.slice(splitAt + sepLen)
+  };
+}
+
+// src/benchmark-core.ts
 var BLOCKING_TOOLS = /* @__PURE__ */ new Set([
   "ask_question",
   "swarm_wait",
@@ -972,6 +1020,18 @@ function countLineRangeSpecOps(spec) {
   const parts = rangePart.split(",").filter((p) => p.trim().length > 0);
   return Math.max(1, parts.length);
 }
+function isCliSymbolShorthand(spec) {
+  const trimmed = spec.trim();
+  return trimmed.includes("::") || trimmed.includes("#") && !/:\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*$/.test(trimmed);
+}
+function countSymbolSpecOps(spec) {
+  const trimmed = spec.trim();
+  if (!trimmed) return 0;
+  const split = splitSymbolShorthandSpec(trimmed);
+  if (!split) return 1;
+  const parts = split.namesPart.split(",").filter((p) => p.trim().length > 0);
+  return Math.max(1, parts.length);
+}
 function countApplyEditsOps(inner, cliVerify) {
   const eds = maybeParseJsonValue(inner.edits);
   let editOps = 0;
@@ -1016,6 +1076,25 @@ function countReadSlicesOps(inner) {
     }
   } else if (typeof lineRanges === "string" && lineRanges.trim().length > 0) {
     ops += countLineRangeSpecOps(lineRanges);
+  }
+  const symbols = maybeParseJsonValue(inner.symbols);
+  if (Array.isArray(symbols)) {
+    for (const item of symbols) {
+      if (typeof item === "string") {
+        ops += countSymbolSpecOps(item);
+      } else if (isPlainRecord(item)) {
+        const names = maybeParseJsonValue(item.names);
+        if (Array.isArray(names) && names.length > 0) {
+          ops += names.length;
+        } else if (typeof names === "string" && names.trim().length > 0) {
+          ops += 1;
+        } else {
+          ops += 1;
+        }
+      }
+    }
+  } else if (typeof symbols === "string" && symbols.trim().length > 0) {
+    ops += countSymbolSpecOps(symbols);
   }
   return Math.max(1, ops);
 }
@@ -1212,7 +1291,9 @@ var CLI_SLICE_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "--file",
   "--from-file",
   "--outline",
-  "-o"
+  "-o",
+  "--symbol",
+  "-s"
 ]);
 var CLI_OUTLINE_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "--cwd",
@@ -1329,7 +1410,7 @@ function countCliLogicalOps(inv, runChecksInfo) {
     for (let i = 0; i < args.length; i++) {
       const raw = args[i];
       if (afterDoubleDash) {
-        ops += countLineRangeSpecOps(raw);
+        ops += isCliSymbolShorthand(raw) ? countSymbolSpecOps(raw) : countLineRangeSpecOps(raw);
         continue;
       }
       if (raw === "--") {
@@ -1348,12 +1429,17 @@ function countCliLogicalOps(inv, runChecksInfo) {
         ops += 1;
         continue;
       }
+      if (flag === "--symbol" || flag === "-s") {
+        const val = consumeVal();
+        ops += val !== void 0 ? countSymbolSpecOps(val) : 1;
+        continue;
+      }
       if (CLI_SLICE_VALUE_FLAGS.has(flag)) {
         consumeVal();
         continue;
       }
       if (flag.startsWith("-")) continue;
-      ops += countLineRangeSpecOps(raw);
+      ops += isCliSymbolShorthand(raw) ? countSymbolSpecOps(raw) : countLineRangeSpecOps(raw);
     }
     if (jsonRaw !== void 0) {
       try {

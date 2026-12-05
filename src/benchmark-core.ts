@@ -1,6 +1,7 @@
 import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { splitSymbolShorthandSpec } from "./utils/symbol-shorthand.js";
 
 export interface TranscriptToolCall {
   id?: string;
@@ -1362,6 +1363,24 @@ function countLineRangeSpecOps(spec: string): number {
   return Math.max(1, parts.length);
 }
 
+function isCliSymbolShorthand(spec: string): boolean {
+  const trimmed = spec.trim();
+  return (
+    trimmed.includes("::") ||
+    (trimmed.includes("#") &&
+      !/:\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*$/.test(trimmed))
+  );
+}
+
+function countSymbolSpecOps(spec: string): number {
+  const trimmed = spec.trim();
+  if (!trimmed) return 0;
+  const split = splitSymbolShorthandSpec(trimmed);
+  if (!split) return 1;
+  const parts = split.namesPart.split(",").filter((p) => p.trim().length > 0);
+  return Math.max(1, parts.length);
+}
+
 function countApplyEditsOps(
   inner: Record<string, unknown>,
   cliVerify?: string,
@@ -1410,6 +1429,25 @@ function countReadSlicesOps(inner: Record<string, unknown>): number {
     }
   } else if (typeof lineRanges === "string" && lineRanges.trim().length > 0) {
     ops += countLineRangeSpecOps(lineRanges);
+  }
+  const symbols = maybeParseJsonValue(inner.symbols);
+  if (Array.isArray(symbols)) {
+    for (const item of symbols) {
+      if (typeof item === "string") {
+        ops += countSymbolSpecOps(item);
+      } else if (isPlainRecord(item)) {
+        const names = maybeParseJsonValue(item.names);
+        if (Array.isArray(names) && names.length > 0) {
+          ops += names.length;
+        } else if (typeof names === "string" && names.trim().length > 0) {
+          ops += 1;
+        } else {
+          ops += 1;
+        }
+      }
+    }
+  } else if (typeof symbols === "string" && symbols.trim().length > 0) {
+    ops += countSymbolSpecOps(symbols);
   }
   return Math.max(1, ops);
 }
@@ -1652,6 +1690,8 @@ const CLI_SLICE_VALUE_FLAGS = new Set([
   "--from-file",
   "--outline",
   "-o",
+  "--symbol",
+  "-s",
 ]);
 
 const CLI_OUTLINE_VALUE_FLAGS = new Set([
@@ -1782,7 +1822,9 @@ function countCliLogicalOps(
     for (let i = 0; i < args.length; i++) {
       const raw = args[i]!;
       if (afterDoubleDash) {
-        ops += countLineRangeSpecOps(raw);
+        ops += isCliSymbolShorthand(raw)
+          ? countSymbolSpecOps(raw)
+          : countLineRangeSpecOps(raw);
         continue;
       }
       if (raw === "--") {
@@ -1801,12 +1843,19 @@ function countCliLogicalOps(
         ops += 1;
         continue;
       }
+      if (flag === "--symbol" || flag === "-s") {
+        const val = consumeVal();
+        ops += val !== undefined ? countSymbolSpecOps(val) : 1;
+        continue;
+      }
       if (CLI_SLICE_VALUE_FLAGS.has(flag)) {
         consumeVal();
         continue;
       }
       if (flag.startsWith("-")) continue;
-      ops += countLineRangeSpecOps(raw);
+      ops += isCliSymbolShorthand(raw)
+        ? countSymbolSpecOps(raw)
+        : countLineRangeSpecOps(raw);
     }
     if (jsonRaw !== undefined) {
       try {

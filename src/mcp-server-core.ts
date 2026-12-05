@@ -15,6 +15,7 @@ import { runBatchSearch, type BatchSearchInput } from "./tools/batch-search.js";
 import {
   runQuickOutline,
   runReadSlices,
+  splitSymbolShorthandSpec,
   type QuickOutlineInput,
   type ReadSlicesInput,
 } from "./tools/read-slices.js";
@@ -417,8 +418,16 @@ function inferCwdFromExplicitAbsoluteTargets(
     const outlines = args.outlines !== undefined ? parseMaybeArrayForCwdCheck(args.outlines, true) : [];
     const slices = args.slices !== undefined ? parseMaybeArrayForCwdCheck(args.slices, false) : [];
     const lineRanges = args.lineRanges !== undefined ? parseMaybeArrayForCwdCheck(args.lineRanges, true) : [];
-    if (!outlines || !slices || !lineRanges) return null;
-    if (outlines.length === 0 && slices.length === 0 && lineRanges.length === 0) return null;
+    const symbols = args.symbols !== undefined ? parseMaybeArrayForCwdCheck(args.symbols, true) : [];
+    if (!outlines || !slices || !lineRanges || !symbols) return null;
+    if (
+      outlines.length === 0 &&
+      slices.length === 0 &&
+      lineRanges.length === 0 &&
+      symbols.length === 0
+    ) {
+      return null;
+    }
     for (const o of outlines) {
       if (typeof o !== "string" || !isFullAbsolutePath(o.trim())) return null;
       absTargets.push(o.trim());
@@ -440,6 +449,18 @@ function inferCwdFromExplicitAbsoluteTargets(
       const p = extractLineRangePathPrefix(lr);
       if (!p || !isFullAbsolutePath(p)) return null;
       absTargets.push(p);
+    }
+    for (const sym of symbols) {
+      if (typeof sym === "string") {
+        const split = splitSymbolShorthandSpec(sym);
+        if (!split || !isFullAbsolutePath(split.filePath)) return null;
+        absTargets.push(split.filePath);
+        continue;
+      }
+      if (!sym || typeof sym !== "object" || Array.isArray(sym)) return null;
+      const p = (sym as Record<string, unknown>).path;
+      if (typeof p !== "string" || !isFullAbsolutePath(p.trim())) return null;
+      absTargets.push(p.trim());
     }
   } else if (toolName === "apply_edits") {
     const hasVerify =
@@ -784,7 +805,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "read_slices",
       description:
-        "Batch outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 10-20, max 40) + tiny <=120-line slices. For >150 known lines total, prefer parallel read_file(StartLine, EndLine) if available (agy: 46KB/call, no remote check). Absolute cwd if no roots/list (Desktop 2.0 Hub). slices: 1-based inclusive [start,end]; lineRanges: 'path:start-end,s2-e2'. maxChars default 8500; 8800 UTF-8 bytes total.",
+        "Batch outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 10-20, max 40), symbol bodies, + tiny <=120-line slices. For >150 known lines total, prefer parallel read_file(StartLine, EndLine) if available (agy: 46KB/call, no remote check). Absolute cwd if no roots/list (Desktop 2.0 Hub). symbols: 'path::sym1,Cls.m'; lineRanges: 'path:start-end,s2-e2'; slices: 1-based [start,end]. maxChars 8500; 8800B cap.",
       inputSchema: {
         type: "object",
         properties: {
@@ -792,6 +813,11 @@ export function createAgyFastServer(
           outlines: {
             type: "array",
             maxItems: 40,
+            items: { type: "string" },
+          },
+          symbols: {
+            type: "array",
+            maxItems: 30,
             items: { type: "string" },
           },
           slices: {

@@ -8,6 +8,8 @@ import {
   withValidationExample,
   type CorruptedItem,
 } from "../utils/arg-validation.js";
+import { splitSymbolShorthandSpec } from "../utils/symbol-shorthand.js";
+export { splitSymbolShorthandSpec };
 import { readTextFile, resolvePath, toPosixPath } from "../utils/fs-utils.js";
 import {
   DEFAULT_INLINE_MAX_BYTES,
@@ -27,9 +29,15 @@ export interface SliceRequest {
   ranges: Array<[number, number]>;
 }
 
+export interface SymbolSliceRequest {
+  path: string;
+  names: string[];
+}
+
 export interface ReadSlicesInput {
   cwd?: string;
   outlines?: string[];
+  symbols?: Array<SymbolSliceRequest | string>;
   slices?: Array<SliceRequest | string>;
   lineRanges?: string[];
   maxChars?: number;
@@ -496,6 +504,171 @@ export async function runReadSlices(
     }
   }
 
+  const symbolRequests: SymbolSliceRequest[] = [];
+  const parseSymbolShorthand = (
+    raw: string,
+    label: string,
+  ): SymbolSliceRequest | null => {
+    const split = splitSymbolShorthandSpec(raw);
+    if (!split) {
+      if (sliceFormatError === null) {
+        sliceFormatError = withValidationExample(
+          `Error: ${label} must use 'path::sym1,sym2' or 'path#sym' format (got ${JSON.stringify(raw)}).`,
+          TOOL_VALIDATION_EXAMPLES.read_slices_symbols,
+        );
+      }
+      return null;
+    }
+    const { filePath, namesPart } = split;
+    const names = namesPart
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!filePath || names.length === 0) {
+      if (sliceFormatError === null) {
+        sliceFormatError = withValidationExample(
+          `Error: ${label} must provide both file path and symbol name(s) (got ${JSON.stringify(raw)}).`,
+          TOOL_VALIDATION_EXAMPLES.read_slices_symbols,
+        );
+      }
+      return null;
+    }
+    return { path: filePath, names };
+  };
+
+  if (input?.symbols !== undefined) {
+    const parsedSymbols = parseMaybeStringOrJsonArray(input.symbols);
+    if (!parsedSymbols.ok) {
+      if (
+        parsedSymbols.kind === "corrupted_literal" ||
+        input.symbols === null ||
+        typeof input.symbols === "boolean"
+      ) {
+        corruptedItems.push({
+          label: "symbols",
+          value: parsedSymbols.kind === "corrupted_literal" ? parsedSymbols.value : input.symbols,
+          expected: "an array of 'path::sym1,sym2' strings or { path, names } objects",
+        });
+      } else if (sliceFormatError === null) {
+        sliceFormatError = withValidationExample(
+          `Error: 'symbols' must be an array of 'path::sym1,sym2' strings or { path, names } objects (${parsedSymbols.detail}).`,
+          TOOL_VALIDATION_EXAMPLES.read_slices_symbols,
+        );
+      }
+    } else {
+      const normalizedSymReqs: SymbolSliceRequest[] = [];
+      for (let i = 0; i < parsedSymbols.value.length; i++) {
+        const item = parsedSymbols.value[i];
+        if (item === null || typeof item === "boolean") {
+          corruptedItems.push({
+            label: `symbols[${i}]`,
+            value: item,
+            expected: "a 'path::sym1,sym2' string or { path, names } object",
+          });
+          continue;
+        }
+        if (typeof item === "string") {
+          if (!item.trim()) {
+            if (sliceFormatError === null) {
+              sliceFormatError = withValidationExample(
+                `Error: symbols[${i}] must be a non-empty 'path::sym1,sym2' or 'path#sym' string.`,
+                TOOL_VALIDATION_EXAMPLES.read_slices_symbols,
+              );
+            }
+            continue;
+          }
+          const parsed = parseSymbolShorthand(item, `symbols[${i}]`);
+          if (parsed) normalizedSymReqs.push(parsed);
+          continue;
+        }
+        if (!isPlainObject(item)) {
+          if (sliceFormatError === null) {
+            sliceFormatError = withValidationExample(
+              `Error: symbols[${i}] must be a 'path::sym1,sym2' string or { path, names } object.`,
+              TOOL_VALIDATION_EXAMPLES.read_slices_symbols,
+            );
+          }
+          continue;
+        }
+        let itemValid = true;
+        if (item.path === null || typeof item.path === "boolean") {
+          corruptedItems.push({
+            label: `symbols[${i}].path`,
+            value: item.path,
+            expected: "a non-empty file path string",
+          });
+          itemValid = false;
+        } else if (typeof item.path !== "string" || !item.path.trim()) {
+          if (sliceFormatError === null) {
+            sliceFormatError = withValidationExample(
+              `Error: symbols[${i}].path must be a non-empty file path string.`,
+              TOOL_VALIDATION_EXAMPLES.read_slices_symbols,
+            );
+          }
+          itemValid = false;
+        }
+        const parsedNames = parseMaybeStringOrJsonArray(item.names);
+        const validNames: string[] = [];
+        if (!parsedNames.ok) {
+          if (
+            parsedNames.kind === "corrupted_literal" ||
+            item.names === null ||
+            typeof item.names === "boolean"
+          ) {
+            corruptedItems.push({
+              label: `symbols[${i}].names`,
+              value: parsedNames.kind === "corrupted_literal" ? parsedNames.value : item.names,
+              expected: "a non-empty array of symbol name strings",
+            });
+          } else if (sliceFormatError === null) {
+            sliceFormatError = withValidationExample(
+              `Error: symbols[${i}].names must be a non-empty array of symbol name strings (${parsedNames.detail}).`,
+              TOOL_VALIDATION_EXAMPLES.read_slices_symbols,
+            );
+          }
+          itemValid = false;
+        } else {
+          for (let j = 0; j < parsedNames.value.length; j++) {
+            const nameItem = parsedNames.value[j];
+            if (nameItem === null || typeof nameItem === "boolean") {
+              corruptedItems.push({
+                label: `symbols[${i}].names[${j}]`,
+                value: nameItem,
+                expected: "a non-empty symbol name string",
+              });
+              itemValid = false;
+            } else if (typeof nameItem !== "string" || !nameItem.trim()) {
+              if (sliceFormatError === null) {
+                sliceFormatError = withValidationExample(
+                  `Error: symbols[${i}].names[${j}] must be a non-empty symbol name string.`,
+                  TOOL_VALIDATION_EXAMPLES.read_slices_symbols,
+                );
+              }
+              itemValid = false;
+            } else {
+              validNames.push(nameItem.trim());
+            }
+          }
+          if (itemValid && validNames.length === 0) {
+            if (sliceFormatError === null) {
+              sliceFormatError = withValidationExample(
+                `Error: symbols[${i}].names must contain at least one symbol name.`,
+                TOOL_VALIDATION_EXAMPLES.read_slices_symbols,
+              );
+            }
+            itemValid = false;
+          }
+        }
+        if (itemValid && typeof item.path === "string") {
+          normalizedSymReqs.push({ path: item.path.trim(), names: validNames });
+        }
+      }
+      if (corruptedItems.length === 0) {
+        symbolRequests.push(...normalizedSymReqs);
+      }
+    }
+  }
+
   if (corruptedItems.length > 0) {
     return {
       text: formatCorruptedArrayError({
@@ -512,18 +685,21 @@ export async function runReadSlices(
     return { text: sliceFormatError, isError: true };
   }
 
-  if (outlines.length === 0 && slices.length === 0) {
+  if (outlines.length === 0 && slices.length === 0 && symbolRequests.length === 0) {
     return {
       text: withValidationExample(
-        "Error: provide at least one entry in 'outlines', 'slices', or 'lineRanges'.",
+        "Error: provide at least one entry in 'outlines', 'slices', 'lineRanges', or 'symbols'.",
         TOOL_VALIDATION_EXAMPLES.read_slices,
       ),
       isError: true,
     };
   }
-  if (outlines.length > MAX_OUTLINES || slices.length > MAX_SLICE_FILES) {
+  if (
+    outlines.length > MAX_OUTLINES ||
+    slices.length + symbolRequests.length > MAX_SLICE_FILES
+  ) {
     return {
-      text: `Error: limits exceeded (max ${MAX_OUTLINES} outlines and ${MAX_SLICE_FILES} slice files per call).`,
+      text: `Error: limits exceeded (max ${MAX_OUTLINES} outlines and ${MAX_SLICE_FILES} slice/symbol files per call).`,
       isError: true,
     };
   }
@@ -663,6 +839,194 @@ export async function runReadSlices(
     sectionEntries.push(...sliceResults);
   }
 
+  const normalizeContainerName = (kind: string, rawName: string): string => {
+    let name = rawName.trim();
+    if (kind === "impl") {
+      if (name.startsWith("<")) {
+        let angle = 0;
+        for (let k = 0; k < name.length; k++) {
+          if (name[k] === "<") angle++;
+          else if (name[k] === ">") {
+            angle--;
+            if (angle === 0) {
+              name = name.slice(k + 1).trim();
+              break;
+            }
+          }
+        }
+      }
+      name = name.replace(/\s+where\b[\s\S]*$/, "").trim();
+      const forMatch = /\s+for\s+([\s\S]+)$/.exec(name);
+      if (forMatch?.[1]) {
+        name = forMatch[1].trim();
+      }
+      name = name.replace(/^(?:&(?:\s*'[A-Za-z_]\w*)?(?:\s+mut\b)?\s*)+/, "").trim();
+    }
+    const ltIdx = name.indexOf("<");
+    if (ltIdx > 0) {
+      name = name.slice(0, ltIdx).trim();
+    }
+    return name;
+  };
+  const normalizeQualifiedSep = (name: string): string => name.replace(/::/g, ".");
+  const CONTAINER_SYMBOL_KINDS = new Set([
+    "class",
+    "interface",
+    "struct",
+    "impl",
+    "trait",
+    "mod",
+    "namespace",
+    "module",
+  ]);
+
+  // Resolve and read requested symbol bodies concurrently
+  if (symbolRequests.length > 0) {
+    const symbolResults = await Promise.all(
+      symbolRequests.map(async (req): Promise<RenderedSection> => {
+        const absPath = resolvePath(req.path, baseCwd);
+        const relPath =
+          toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
+        try {
+          const { lines } = await loadLines(absPath);
+          const totalLines = lines.length;
+          const allSymbols = extractSymbolsFromLines(absPath, lines);
+
+          const qualified: Array<{
+            sym: SymbolEntry;
+            qualifiedName: string;
+            immediateName: string;
+            qualifiedNorm: string;
+            immediateNorm: string;
+            rawNorm: string;
+          }> = [];
+          const containerStack: Array<{ name: string; endLine: number; depth: number }> = [];
+          for (const sym of allSymbols) {
+            while (
+              containerStack.length > 0 &&
+              (containerStack[containerStack.length - 1]!.endLine < sym.startLine ||
+                containerStack[containerStack.length - 1]!.depth >= sym.depth)
+            ) {
+              containerStack.pop();
+            }
+            const immediateParent =
+              containerStack.length > 0
+                ? containerStack[containerStack.length - 1]!.name
+                : "";
+            const fullChain = containerStack.map((c) => c.name).join(".");
+            const alreadyPrefixed =
+              immediateParent.length > 0 &&
+              (sym.name.startsWith(`${immediateParent}.`) ||
+                sym.name.startsWith(`${immediateParent}::`));
+            const qualifiedName = alreadyPrefixed
+              ? sym.name
+              : fullChain
+                ? `${fullChain}.${sym.name}`
+                : sym.name;
+            const immediateName = alreadyPrefixed
+              ? sym.name
+              : immediateParent
+                ? `${immediateParent}.${sym.name}`
+                : sym.name;
+            qualified.push({
+              sym,
+              qualifiedName,
+              immediateName,
+              qualifiedNorm: normalizeQualifiedSep(qualifiedName),
+              immediateNorm: normalizeQualifiedSep(immediateName),
+              rawNorm: normalizeQualifiedSep(sym.name),
+            });
+            if (CONTAINER_SYMBOL_KINDS.has(sym.kind)) {
+              const containerName = normalizeContainerName(sym.kind, sym.name);
+              if (containerName) {
+                containerStack.push({
+                  name: containerName,
+                  endLine: sym.endLine,
+                  depth: sym.depth,
+                });
+              }
+            }
+          }
+
+          const blocks: string[] = [];
+          for (const rawQuery of req.names) {
+            const q = rawQuery.trim();
+            const qNorm = normalizeQualifiedSep(q);
+            const qLower = q.toLowerCase();
+            const qNormLower = qNorm.toLowerCase();
+            let hits = qualified.filter(
+              (item) =>
+                item.qualifiedName === q ||
+                item.immediateName === q ||
+                item.sym.name === q ||
+                item.qualifiedNorm === qNorm ||
+                item.immediateNorm === qNorm ||
+                item.rawNorm === qNorm,
+            );
+            if (hits.length === 0) {
+              hits = qualified.filter(
+                (item) =>
+                  item.qualifiedName.toLowerCase() === qLower ||
+                  item.immediateName.toLowerCase() === qLower ||
+                  item.sym.name.toLowerCase() === qLower ||
+                  item.qualifiedNorm.toLowerCase() === qNormLower ||
+                  item.immediateNorm.toLowerCase() === qNormLower ||
+                  item.rawNorm.toLowerCase() === qNormLower,
+              );
+            }
+            if (hits.length === 0) {
+              hits = qualified.filter(
+                (item) =>
+                  item.sym.detail && item.sym.detail.toLowerCase().includes(qLower),
+              );
+            }
+            if (hits.length === 0) {
+              const sample = qualified
+                .slice(0, 12)
+                .map((x) => `${x.qualifiedName}(L${x.sym.startLine})`)
+                .join(", ");
+              blocks.push(
+                `--- Symbol '${q}' NOT FOUND ---\nAvailable symbols: ${sample || "(none)"}`,
+              );
+              continue;
+            }
+            const shownHits = hits.slice(0, 3);
+            for (const hit of shownHits) {
+              const start = Math.max(1, hit.sym.startLine);
+              const end = Math.min(totalLines, hit.sym.endLine);
+              const width = String(end).length;
+              const detailTag = hit.sym.detail ? ` ${hit.sym.detail}` : "";
+              const snippet: string[] = [
+                `--- [${hit.sym.kind}] ${hit.qualifiedName}${detailTag} L${start}-L${end} (of ${totalLines}) ---`,
+              ];
+              for (let ln = start; ln <= end; ln++) {
+                const num = String(ln).padStart(width, " ");
+                snippet.push(`${num}: ${lines[ln - 1] ?? ""}`);
+              }
+              blocks.push(snippet.join("\n"));
+            }
+            if (hits.length > shownHits.length) {
+              blocks.push(
+                `... (+${hits.length - shownHits.length} more matches for '${q}')`,
+              );
+            }
+          }
+
+          return {
+            kind: "static",
+            fullText: `## Symbols: ${relPath} (${totalLines} lines)\n${blocks.join("\n")}`,
+          };
+        } catch (err) {
+          return {
+            kind: "static",
+            fullText: `## Symbols: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }),
+    );
+    sectionEntries.push(...symbolResults);
+  }
+
   const separator = "\n\n";
   const sepChars = separator.length * Math.max(0, sectionEntries.length - 1);
   const sepBytes =
@@ -684,7 +1048,7 @@ export async function runReadSlices(
   }
 
   const activeTip =
-    slices.length > 0
+    slices.length > 0 || symbolRequests.length > 0
       ? SLICE_TRUNCATION_TIP
       : outlines.length > 20
         ? OUTLINE_BATCH_TIP
