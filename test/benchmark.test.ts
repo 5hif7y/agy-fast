@@ -20,6 +20,16 @@ import {
   type SkippedTranscriptFile,
   type TranscriptStep,
 } from "../src/benchmark-core.js";
+import {
+  discoverLocalBrainDirs,
+  expandHomePath,
+  formatAnalyzeZeroSessionHint,
+  formatSurfacesZeroSessionHint,
+  getHomeDir,
+  parsePositiveInt,
+  parseTimeFilter,
+  resolveSurfaceBrainDirs,
+} from "../src/utils/benchmark-cli-helpers.js";
 
 const BENCHMARK_CLI = path.resolve(process.cwd(), "dist", "benchmark.mjs");
 
@@ -2937,5 +2947,498 @@ describe("benchmark analyzer & CLI", () => {
     assert.equal(qaOnly.totalOutputTokens, 1200);
     assert.equal(qaOnly.activeTimeSec, 0);
     assert.equal(qaOnly.effectiveTps, 0);
+  });
+
+  it("parses relative time windows, validates strict calendar dates, and rejects malformed inputs", () => {
+    const fixedNow = Date.parse("2026-03-01T15:30:00.000Z");
+
+    // Relative offsets (case-insensitive)
+    assert.equal(parseTimeFilter("30m", { nowMs: fixedNow }), fixedNow - 30 * 60_000);
+    assert.equal(parseTimeFilter("24H", { nowMs: fixedNow }), fixedNow - 24 * 3_600_000);
+    assert.equal(parseTimeFilter("7d", { nowMs: fixedNow }), fixedNow - 7 * 86_400_000);
+    assert.equal(parseTimeFilter("2W", { nowMs: fixedNow }), fixedNow - 14 * 86_400_000);
+    assert.equal(parseTimeFilter("36500d", { nowMs: fixedNow }), fixedNow - 36_500 * 86_400_000);
+    assert.equal(parseTimeFilter("now", { nowMs: fixedNow }), fixedNow);
+    assert.equal(parseTimeFilter("NOW", { nowMs: fixedNow }), fixedNow);
+
+    // Local day boundaries for today & yesterday (including month rollover)
+    const nowDate = new Date(fixedNow);
+    const expectedTodayStart = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate(),
+      0,
+      0,
+      0,
+      0,
+    ).getTime();
+    const expectedTodayEnd = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate(),
+      23,
+      59,
+      59,
+      999,
+    ).getTime();
+    const expectedYesterdayStart = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate() - 1,
+      0,
+      0,
+      0,
+      0,
+    ).getTime();
+    const expectedYesterdayEnd = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate() - 1,
+      23,
+      59,
+      59,
+      999,
+    ).getTime();
+    assert.equal(parseTimeFilter("today", { nowMs: fixedNow }), expectedTodayStart);
+    assert.equal(
+      parseTimeFilter("TODAY", { nowMs: fixedNow, endOfDayIfDateOnly: true }),
+      expectedTodayEnd,
+    );
+    assert.equal(parseTimeFilter("yesterday", { nowMs: fixedNow }), expectedYesterdayStart);
+    assert.equal(
+      parseTimeFilter("Yesterday", { nowMs: fixedNow, endOfDayIfDateOnly: true }),
+      expectedYesterdayEnd,
+    );
+
+    // Valid ISO-8601 dates & timestamps (including leap years)
+    assert.equal(parseTimeFilter("2024-02-29"), Date.parse("2024-02-29T00:00:00.000Z"));
+    assert.equal(
+      parseTimeFilter("2024-02-29", { endOfDayIfDateOnly: true }),
+      Date.parse("2024-02-29T23:59:59.999Z"),
+    );
+    assert.equal(parseTimeFilter("2000-02-29"), Date.parse("2000-02-29T00:00:00.000Z"));
+    assert.equal(
+      parseTimeFilter("2026-11-19T12:51:00+08:00"),
+      Date.parse("2026-11-19T12:51:00+08:00"),
+    );
+    assert.equal(
+      parseTimeFilter("2026-11-19 12:51:00.123456Z"),
+      Date.parse("2026-11-19T12:51:00.123Z"),
+    );
+    assert.equal(
+      parseTimeFilter("2026-11-19T12:51-0530"),
+      Date.parse("2026-11-19T12:51:00-05:30"),
+    );
+    assert.equal(
+      parseTimeFilter("2026-11-19 12:51:00"),
+      Date.parse("2026-11-19T12:51:00"),
+    );
+    assert.equal(
+      parseTimeFilter("2026-11-30 09:12:01 +08:00"),
+      Date.parse("2026-11-30T09:12:01+08:00"),
+    );
+    assert.equal(
+      parseTimeFilter("2026-11-30 09:12:01 +0800"),
+      Date.parse("2026-11-30T09:12:01+08:00"),
+    );
+    assert.equal(
+      parseTimeFilter("2026-11-30 09:12:01 Z"),
+      Date.parse("2026-11-30T09:12:01Z"),
+    );
+
+    // Reject impossible calendar dates (must never silently roll over!) and invalid times/relative inputs
+    for (const bad of [
+      "2026-02-31",
+      "2026-02-29",
+      "2026-02-29T12:00:00Z",
+      "1900-02-29",
+      "2026-13-01",
+      "2026-00-15",
+      "2026-04-31",
+      "2026-06-31",
+      "2026-01-00",
+      "2026-11-19T24:00:00Z",
+      "2026-11-19T12:60:00Z",
+      "2026-11-19T12:00:60Z",
+      "2026-11-19T12:00:00+25:00",
+      "2026-11-19T",
+      "2026-11-19 garbage",
+      "0m",
+      "0h",
+      "0d",
+      "0w",
+      "-7d",
+      "36501d",
+      "999999d",
+      "7.5d",
+      "7x",
+      "tomorrow",
+      "--json",
+      "",
+      "   ",
+      "7d\n",
+      "2026-11-19\0",
+      `${"9".repeat(10_000)}d`,
+    ]) {
+      assert.equal(parseTimeFilter(bad, { nowMs: fixedNow }), null, `expected null for ${JSON.stringify(bad)}`);
+    }
+
+    assert.equal(parsePositiveInt("7", 3650), 7);
+    assert.equal(parsePositiveInt("3650", 3650), 3650);
+    assert.equal(parsePositiveInt("3651", 3650), null);
+    assert.equal(parsePositiveInt("0", 3650), null);
+    assert.equal(parsePositiveInt("-5", 3650), null);
+    assert.equal(parsePositiveInt("--json", 3650), null);
+  });
+
+  it("handles Windows HOMEDRIVE+HOMEPATH, tilde expansion, antigravity-acp discovery, control-char rejection, and zero-session hints", async () => {
+    // 1. getHomeDir Windows fallback chain: USERPROFILE -> HOMEDRIVE+HOMEPATH -> HOME
+    assert.equal(
+      getHomeDir({ USERPROFILE: "C:\\Users\\Alice", HOMEDRIVE: "D:", HOMEPATH: "\\Users\\Bob" }, "win32"),
+      "C:\\Users\\Alice",
+    );
+    assert.equal(
+      getHomeDir({ HOMEDRIVE: "D:", HOMEPATH: "\\Users\\Bob", HOME: "/fallback" }, "win32"),
+      "D:\\Users\\Bob",
+    );
+    assert.equal(
+      getHomeDir({ HOME: "E:\\Home" }, "win32"),
+      "E:\\Home",
+    );
+    assert.equal(
+      getHomeDir({ HOME: "/home/alice", USERPROFILE: "/other" }, "linux"),
+      "/home/alice",
+    );
+
+    // 2. expandHomePath expands ~, ~/..., ~\... and rejects control chars
+    assert.equal(expandHomePath("~", { HOME: "/home/alice" }, "linux"), "/home/alice");
+    assert.equal(expandHomePath("~/alt-gemini", { HOME: "/home/alice" }, "linux"), "/home/alice/alt-gemini");
+    assert.equal(
+      expandHomePath("~\\alt-gemini", { HOMEDRIVE: "D:", HOMEPATH: "\\Users\\Bob" }, "win32"),
+      "D:\\Users\\Bob\\alt-gemini",
+    );
+    assert.equal(expandHomePath("~other/dir", { HOME: "/home/alice" }, "linux"), "~other/dir");
+    assert.equal(expandHomePath("/tmp/bad\npath", { HOME: "/home/alice" }, "linux"), null);
+    assert.equal(expandHomePath("/tmp/bad\rpath", { HOME: "/home/alice" }, "linux"), null);
+    assert.equal(expandHomePath("/tmp/bad\0path", { HOME: "/home/alice" }, "linux"), null);
+
+    // 3. discoverLocalBrainDirs includes ~/.gemini/antigravity-acp/brain, expands tilde env vars, and ignores control-char env vars
+    const discHome = path.join(tmpDir, "disc-home");
+    const altGemini = path.join(discHome, "alt-gemini");
+    const altAppData = path.join(discHome, "alt-appdata");
+    const homeAcpBrain = path.join(discHome, ".gemini", "antigravity-acp", "brain");
+    const altGeminiBrain = path.join(altGemini, "antigravity", "brain");
+    const altAppDataBrain = path.join(altAppData, "brain");
+    await Promise.all([
+      fs.mkdir(homeAcpBrain, { recursive: true }),
+      fs.mkdir(altGeminiBrain, { recursive: true }),
+      fs.mkdir(altAppDataBrain, { recursive: true }),
+    ]);
+
+    const dirs = await discoverLocalBrainDirs({
+      HOME: discHome,
+      USERPROFILE: discHome,
+      GEMINI_HOME: "~/alt-gemini",
+      ANTIGRAVITY_APP_DATA_DIR: "~/alt-appdata",
+    });
+    assert.ok(dirs.includes(path.resolve(homeAcpBrain)));
+    assert.ok(dirs.includes(path.resolve(altGeminiBrain)));
+    assert.ok(dirs.includes(path.resolve(altAppDataBrain)));
+
+    const safeDirs = await discoverLocalBrainDirs({
+      HOME: discHome,
+      USERPROFILE: discHome,
+      GEMINI_HOME: `${altGemini}\ninjected`,
+      ANTIGRAVITY_APP_DATA_DIR: `${altAppData}\0injected`,
+    });
+    assert.ok(!safeDirs.some((d) => d.includes("injected")));
+
+    // 4. resolveSurfaceBrainDirs expands tilde, keeps GEMINI_HOME authoritative, and rejects control chars
+    const surfTilde = resolveSurfaceBrainDirs({
+      HOME: discHome,
+      USERPROFILE: discHome,
+      GEMINI_HOME: "~/alt-gemini",
+    });
+    assert.equal(surfTilde.fromGeminiHome, true);
+    assert.equal(surfTilde.desktopBrain, path.resolve(altGemini, "antigravity", "brain"));
+    assert.equal(surfTilde.cliBrain, path.resolve(altGemini, "antigravity-cli", "brain"));
+
+    assert.throws(
+      () => resolveSurfaceBrainDirs({ HOME: discHome, GEMINI_HOME: "/tmp/evil\npath" }),
+      /control characters/i,
+    );
+    assert.throws(
+      () => resolveSurfaceBrainDirs({ HOME: discHome, GEMINI_HOME: "\r\n" }),
+      /control characters/i,
+    );
+
+    // 5. Pure zero-session hint formatters
+    const localHint = formatAnalyzeZeroSessionHint({
+      targets: ["/a", "/b", "/c", "/d"],
+      isLocal: true,
+      hasTimeFilter: true,
+    });
+    assert.match(localHint, /4 scanned local brain dir\(s\)/);
+    assert.match(localHint, /Active time filter/);
+
+    const surfHint = formatSurfacesZeroSessionHint({
+      desktopBrain: "/iso/antigravity/brain",
+      cliBrain: "/iso/antigravity-cli/brain",
+      desktopSessions: 0,
+      cliSessions: 2,
+      hasTimeFilter: true,
+      fromGeminiHome: true,
+    });
+    assert.ok(surfHint);
+    assert.match(surfHint, /Desktop 2\.0 \(\/iso\/antigravity\/brain\)/);
+    assert.doesNotMatch(surfHint, /CLI \(/);
+    assert.match(surfHint, /Active time filter/);
+    assert.match(surfHint, /GEMINI_HOME is explicitly set/);
+    assert.equal(
+      formatSurfacesZeroSessionHint({
+        desktopBrain: "/d",
+        cliBrain: "/c",
+        desktopSessions: 1,
+        cliSessions: 1,
+        hasTimeFilter: false,
+        fromGeminiHome: false,
+      }),
+      null,
+    );
+  });
+
+  it("supports --days, relative --since/--until, tilde GEMINI_HOME, and pure-JSON zero-session stderr hints in CLI", async () => {
+    const cliUxDir = path.join(tmpDir, "cli-ux-relative");
+    const beforeDir = path.join(cliUxDir, "before");
+    const afterDir = path.join(cliUxDir, "after");
+    await Promise.all([
+      fs.mkdir(beforeDir, { recursive: true }),
+      fs.mkdir(afterDir, { recursive: true }),
+    ]);
+
+    const nowMs = Date.now();
+    const recentIso = new Date(nowMs - 2 * 3_600_000).toISOString(); // 2h ago
+    const oldIso = new Date(nowMs - 30 * 86_400_000).toISOString(); // 30d ago
+
+    const makeSession = (iso: string, tokens: number) =>
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        created_at: iso,
+        output_tokens: tokens,
+        tool_calls: [],
+      }) + "\n";
+
+    await fs.writeFile(path.join(beforeDir, "recent.jsonl"), makeSession(recentIso, 300), "utf8");
+    await fs.writeFile(path.join(beforeDir, "old.jsonl"), makeSession(oldIso, 900), "utf8");
+    await fs.writeFile(path.join(afterDir, "recent.jsonl"), makeSession(recentIso, 150), "utf8");
+    await fs.writeFile(path.join(afterDir, "old.jsonl"), makeSession(oldIso, 800), "utf8");
+
+    // --days 7 filters out the 30d-old session on analyze
+    const daysRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "analyze", beforeDir, "--days", "7", "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(daysRes.status, 0, daysRes.stderr);
+    const daysMetrics = JSON.parse(daysRes.stdout) as { sessions: number; totalOutputTokens: number };
+    assert.equal(daysMetrics.sessions, 1);
+    assert.equal(daysMetrics.totalOutputTokens, 300);
+
+    // --since 24h --until now works identically
+    const relRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "analyze", beforeDir, "--since", "24h", "--until", "now", "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(relRes.status, 0, relRes.stderr);
+    assert.equal(JSON.parse(relRes.stdout).sessions, 1);
+
+    // compare --before/--after supports --days=7
+    const cmpDaysRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "compare", "--before", beforeDir, "--after", afterDir, "--days=7", "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(cmpDaysRes.status, 0, cmpDaysRes.stderr);
+    const cmpDays = JSON.parse(cmpDaysRes.stdout) as {
+      before: { sessions: number; totalOutputTokens: number };
+      after: { sessions: number; totalOutputTokens: number };
+    };
+    assert.equal(cmpDays.before.sessions, 1);
+    assert.equal(cmpDays.before.totalOutputTokens, 300);
+    assert.equal(cmpDays.after.sessions, 1);
+    assert.equal(cmpDays.after.totalOutputTokens, 150);
+
+    // Leap-year date 2024-02-29 is accepted on CLI
+    const leapRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "analyze", beforeDir, "--since", "2024-02-29", "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(leapRes.status, 0, leapRes.stderr);
+    assert.equal(JSON.parse(leapRes.stdout).sessions, 2);
+
+    // Zero-session analyze with time filter keeps --json stdout pure and writes hint to stderr
+    const zeroSplitRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "analyze", beforeDir, "--until", "2020-01-01", "--split-usage", "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(zeroSplitRes.status, 0, zeroSplitRes.stderr);
+    const zeroSplit = JSON.parse(zeroSplitRes.stdout) as { overall: { sessions: number } };
+    assert.equal(zeroSplit.overall.sessions, 0);
+    assert.match(zeroSplitRes.stderr, /Hint: no matching sessions found/);
+    assert.match(zeroSplitRes.stderr, /Active time filter/);
+
+    // --local discovers ~/.gemini/antigravity-acp/brain AND tilde GEMINI_HOME even from a different cwd
+    const tildeHome = path.join(tmpDir, "tilde-cli-home");
+    const otherCwd = path.join(tmpDir, "other-cwd");
+    const acpHomeLogs = path.join(
+      tildeHome,
+      ".gemini",
+      "antigravity-acp",
+      "brain",
+      "acp-direct",
+      ".system_generated",
+      "logs",
+    );
+    const tildeGeminiLogs = path.join(
+      tildeHome,
+      "alt-gemini",
+      "antigravity",
+      "brain",
+      "tg-1",
+      ".system_generated",
+      "logs",
+    );
+    await Promise.all([
+      fs.mkdir(otherCwd, { recursive: true }),
+      fs.mkdir(acpHomeLogs, { recursive: true }),
+      fs.mkdir(tildeGeminiLogs, { recursive: true }),
+    ]);
+    await fs.writeFile(path.join(acpHomeLogs, "transcript.jsonl"), makeSession(recentIso, 111), "utf8");
+    await fs.writeFile(path.join(tildeGeminiLogs, "transcript.jsonl"), makeSession(recentIso, 222), "utf8");
+    const tildeEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: tildeHome,
+      USERPROFILE: tildeHome,
+      GEMINI_HOME: "~/alt-gemini",
+    };
+    delete tildeEnv.ANTIGRAVITY_APP_DATA_DIR;
+    const tildeLocalRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "analyze", "--local", "--json"],
+      { cwd: otherCwd, env: tildeEnv, encoding: "utf8" },
+    );
+    assert.equal(tildeLocalRes.status, 0, tildeLocalRes.stderr);
+    const tildeLocal = JSON.parse(tildeLocalRes.stdout) as {
+      sessions: number;
+      totalOutputTokens: number;
+    };
+    assert.equal(tildeLocal.sessions, 2);
+    assert.equal(tildeLocal.totalOutputTokens, 333);
+
+    // compare --surfaces with empty isolated GEMINI_HOME stays isolated (0 sessions), keeps --json pure, and hints on stderr
+    const emptyIsoGemini = path.join(tmpDir, "empty-iso-surfaces");
+    await fs.mkdir(emptyIsoGemini, { recursive: true });
+    const isoSurfRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "compare", "--surfaces", "--days", "7", "--json"],
+      {
+        env: { ...process.env, HOME: tildeHome, USERPROFILE: tildeHome, GEMINI_HOME: emptyIsoGemini },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(isoSurfRes.status, 0, isoSurfRes.stderr);
+    const isoSurf = JSON.parse(isoSurfRes.stdout) as {
+      desktop: { sessions: number };
+      cli: { sessions: number };
+    };
+    assert.equal(isoSurf.desktop.sessions, 0);
+    assert.equal(isoSurf.cli.sessions, 0);
+    assert.match(isoSurfRes.stderr, /Hint: 0 matching sessions found for Desktop 2\.0/);
+    assert.match(isoSurfRes.stderr, /GEMINI_HOME is explicitly set/);
+    assert.match(isoSurfRes.stderr, /Active time filter/);
+
+    // --help documents node dist/benchmark.mjs, --days, relative date examples, and compare --before/--after filters
+    const helpRes = spawnSync(process.execPath, [BENCHMARK_CLI, "--help"], { encoding: "utf8" });
+    assert.equal(helpRes.status, 0);
+    assert.match(helpRes.stdout, /node dist\/benchmark\.mjs analyze/);
+    assert.match(helpRes.stdout, /--days <N>/);
+    assert.match(helpRes.stdout, /7d.*24h.*today.*yesterday/);
+    assert.match(helpRes.stdout, /compare --before <path> --after <path>.*--days <N>/);
+
+    // Validation errors for conflicting flags, bad calendar dates, flag-like values, and control-char GEMINI_HOME
+    const errorCases: Array<{ args: string[]; expected: RegExp; env?: NodeJS.ProcessEnv }> = [
+      {
+        args: ["analyze", beforeDir, "--days", "7", "--since", "3d"],
+        expected: /--days cannot be combined with --since/,
+      },
+      {
+        args: ["analyze", beforeDir, "--since", "3d", "--days", "7"],
+        expected: /--days cannot be combined with --since/,
+      },
+      {
+        args: ["compare", "--before", beforeDir, "--after", afterDir, "--days", "7", "--since", "3d"],
+        expected: /--days cannot be combined with --since/,
+      },
+      {
+        args: ["analyze", beforeDir, "--since", "2026-02-31"],
+        expected: /--since must be a valid/,
+      },
+      {
+        args: ["analyze", beforeDir, "--since", "2026-02-29"],
+        expected: /--since must be a valid/,
+      },
+      {
+        args: ["analyze", beforeDir, "--until", "2026-04-31"],
+        expected: /--until must be a valid/,
+      },
+      {
+        args: ["analyze", beforeDir, "--since", "--json"],
+        expected: /--since requires a value/,
+      },
+      {
+        args: ["analyze", beforeDir, "--until", "--json"],
+        expected: /--until requires a value/,
+      },
+      {
+        args: ["analyze", beforeDir, "--days", "0"],
+        expected: /--days must be a positive integer/,
+      },
+      {
+        args: ["analyze", beforeDir, "--days", "-5"],
+        expected: /--days must be a positive integer/,
+      },
+      {
+        args: ["analyze", beforeDir, "--days", "abc"],
+        expected: /--days must be a positive integer/,
+      },
+      {
+        args: ["analyze", beforeDir, "--days", "3651"],
+        expected: /--days must be a positive integer/,
+      },
+      {
+        args: ["analyze", beforeDir, "--days", "--json"],
+        expected: /--days must be a positive integer/,
+      },
+      {
+        args: ["analyze", beforeDir, "--days", "7", "--until", "2020-01-01"],
+        expected: /--days window starts after --until/,
+      },
+      {
+        args: ["compare", "--surfaces"],
+        expected: /control characters/i,
+        env: { ...process.env, GEMINI_HOME: `${emptyIsoGemini}\nevil` },
+      },
+    ];
+    for (const tc of errorCases) {
+      const res = spawnSync(process.execPath, [BENCHMARK_CLI, ...tc.args], {
+        env: tc.env ?? process.env,
+        encoding: "utf8",
+      });
+      assert.notEqual(res.status, 0, `expected failure for ${tc.args.join(" ")}`);
+      assert.match(res.stderr, tc.expected, `unexpected stderr for ${tc.args.join(" ")}: ${res.stderr}`);
+    }
   });
 });

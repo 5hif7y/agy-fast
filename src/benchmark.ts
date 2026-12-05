@@ -1,5 +1,4 @@
 import { promises as fs } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import {
   analyzePaths,
@@ -10,6 +9,16 @@ import {
   type AnalyzeOptions,
   type SkippedTranscriptFile,
 } from "./benchmark-core.js";
+import {
+  MAX_DAYS_VALUE,
+  discoverLocalBrainDirs,
+  formatAnalyzeZeroSessionHint,
+  formatSurfacesZeroSessionHint,
+  hasUnsafeControlChars,
+  parsePositiveInt,
+  parseTimeFilter,
+  resolveSurfaceBrainDirs,
+} from "./utils/benchmark-cli-helpers.js";
 
 function warnSkippedFiles(skippedFiles: SkippedTranscriptFile[]): void {
   if (skippedFiles.length === 0) return;
@@ -38,113 +47,167 @@ async function assertPathsExist(paths: string[]): Promise<boolean> {
   return true;
 }
 
-function parsePositiveInt(raw: string): number | null {
-  if (!/^\d+$/.test(raw)) return null;
-  const n = Number(raw);
-  if (!Number.isSafeInteger(n) || n < 1) return null;
-  return n;
-}
-
-function parseIsoTimestamp(raw: string, endOfDayIfDateOnly = false): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed || !/^\d{4}-\d{2}-\d{2}(?:[T\s].*)?$/.test(trimmed)) return null;
-  const normalized =
-    endOfDayIfDateOnly && /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
-      ? `${trimmed}T23:59:59.999Z`
-      : trimmed;
-  const ms = Date.parse(normalized);
-  return Number.isFinite(ms) ? ms : null;
-}
-
-function getHomeDir(env: NodeJS.ProcessEnv = process.env): string {
-  return process.platform === "win32"
-    ? env.USERPROFILE || env.HOME || os.homedir()
-    : env.HOME || env.USERPROFILE || os.homedir();
-}
-
-async function discoverLocalBrainDirs(
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<string[]> {
-  const home = getHomeDir(env);
-  const seen = new Set<string>();
-  const dirs: string[] = [];
-  const addDir = (p: string): void => {
-    const resolved = path.resolve(p);
-    const key =
-      process.platform === "win32" || process.platform === "darwin"
-        ? resolved.toLowerCase()
-        : resolved;
-    if (seen.has(key)) return;
-    seen.add(key);
-    dirs.push(resolved);
-  };
-
-  addDir(path.join(home, ".gemini", "antigravity", "brain"));
-  addDir(path.join(home, ".gemini", "antigravity-cli", "brain"));
-  addDir(path.join(home, ".gemini", "antigravity-ide", "brain"));
-
-  const addIfExistingDir = async (p: string): Promise<void> => {
-    try {
-      const st = await fs.stat(p);
-      if (st.isDirectory()) addDir(p);
-    } catch {
-      // Ignore missing brain dir
-    }
-  };
-
-  // Also discover ACP / T3 Code Antigravity provider brains under ~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain
-  const t3ProvidersDir = path.join(
-    home,
-    ".t3",
-    "userdata",
-    "providers",
-    "antigravity",
-  );
-  try {
-    const entries = await fs.readdir(t3ProvidersDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      await addIfExistingDir(
-        path.join(t3ProvidersDir, entry.name, "antigravity-acp", "brain"),
+function warnInvalidEnvDirs(env: NodeJS.ProcessEnv = process.env): void {
+  const envVars = ["GEMINI_HOME", "ANTIGRAVITY_APP_DATA_DIR"] as const;
+  for (const name of envVars) {
+    const val = env[name];
+    if (typeof val === "string" && hasUnsafeControlChars(val)) {
+      process.stderr.write(
+        `Warning: ignoring ${name} because it contains invalid control characters\n`,
       );
     }
-  } catch {
-    // ~/.t3 not present
   }
+}
 
-  // Also discover brains under an explicit isolated GEMINI_HOME or ANTIGRAVITY_APP_DATA_DIR
-  const envGeminiHome = env.GEMINI_HOME?.trim();
-  if (envGeminiHome) {
-    await addIfExistingDir(path.join(envGeminiHome, "antigravity", "brain"));
-    await addIfExistingDir(path.join(envGeminiHome, "antigravity-acp", "brain"));
-    await addIfExistingDir(path.join(envGeminiHome, "antigravity-cli", "brain"));
-    await addIfExistingDir(path.join(envGeminiHome, "antigravity-ide", "brain"));
+function parseTimeOption(
+  flagName: "--since" | "--until",
+  raw: string | undefined,
+  fromEquals: boolean,
+  endOfDayIfDateOnly: boolean,
+  nowMs: number,
+): number | null {
+  if (raw === undefined || (!fromEquals && raw.startsWith("--"))) {
+    process.stderr.write(
+      `Error: ${flagName} requires a value (ISO-8601 date/timestamp or relative window like 7d, 24h, today, yesterday)\n`,
+    );
+    return null;
   }
-  const envAppDataDir = env.ANTIGRAVITY_APP_DATA_DIR?.trim();
-  if (envAppDataDir) {
-    await addIfExistingDir(path.join(envAppDataDir, "brain"));
+  const parsed = parseTimeFilter(raw, { endOfDayIfDateOnly, nowMs });
+  if (parsed === null) {
+    process.stderr.write(
+      `Error: ${flagName} must be a valid ISO-8601 date/timestamp or relative window (e.g. 2026-11-19, 7d, 24h, 30m, 2w, today, yesterday, now)\n`,
+    );
+    return null;
   }
+  return parsed;
+}
 
-  return dirs;
+interface SharedWindowState {
+  recent?: number;
+  sinceMs?: number;
+  untilMs?: number;
+  days?: number;
+  hasSince: boolean;
+  hasDays: boolean;
+}
+
+interface ResolvedWindowOptions {
+  recent?: number;
+  sinceMs?: number;
+  untilMs?: number;
+}
+
+type ConsumeWindowFlagResult =
+  | { kind: "unmatched" }
+  | { kind: "consumed"; nextIndex: number }
+  | { kind: "error" };
+
+function createSharedWindowState(): SharedWindowState {
+  return { hasSince: false, hasDays: false };
+}
+
+function tryConsumeSharedWindowFlag(
+  args: string[],
+  index: number,
+  state: SharedWindowState,
+  nowMs: number,
+): ConsumeWindowFlagResult {
+  const a = args[index]!;
+  if (a === "--recent" || a.startsWith("--recent=")) {
+    const fromEquals = a.startsWith("--recent=");
+    const nextIndex = fromEquals ? index : index + 1;
+    const raw = fromEquals ? a.slice("--recent=".length) : args[nextIndex];
+    const parsed = raw !== undefined ? parsePositiveInt(raw) : null;
+    if (parsed === null) {
+      process.stderr.write("Error: --recent must be a positive integer\n");
+      return { kind: "error" };
+    }
+    state.recent = parsed;
+    return { kind: "consumed", nextIndex };
+  }
+  if (a === "--since" || a.startsWith("--since=")) {
+    const fromEquals = a.startsWith("--since=");
+    const nextIndex = fromEquals ? index : index + 1;
+    const raw = fromEquals ? a.slice("--since=".length) : args[nextIndex];
+    const parsed = parseTimeOption("--since", raw, fromEquals, false, nowMs);
+    if (parsed === null) return { kind: "error" };
+    state.sinceMs = parsed;
+    state.hasSince = true;
+    return { kind: "consumed", nextIndex };
+  }
+  if (a === "--until" || a.startsWith("--until=")) {
+    const fromEquals = a.startsWith("--until=");
+    const nextIndex = fromEquals ? index : index + 1;
+    const raw = fromEquals ? a.slice("--until=".length) : args[nextIndex];
+    const parsed = parseTimeOption("--until", raw, fromEquals, true, nowMs);
+    if (parsed === null) return { kind: "error" };
+    state.untilMs = parsed;
+    return { kind: "consumed", nextIndex };
+  }
+  if (a === "--days" || a.startsWith("--days=")) {
+    const fromEquals = a.startsWith("--days=");
+    const nextIndex = fromEquals ? index : index + 1;
+    const raw = fromEquals ? a.slice("--days=".length) : args[nextIndex];
+    const parsed =
+      raw !== undefined ? parsePositiveInt(raw, MAX_DAYS_VALUE) : null;
+    if (parsed === null) {
+      process.stderr.write(
+        `Error: --days must be a positive integer between 1 and ${MAX_DAYS_VALUE}\n`,
+      );
+      return { kind: "error" };
+    }
+    state.days = parsed;
+    state.hasDays = true;
+    return { kind: "consumed", nextIndex };
+  }
+  return { kind: "unmatched" };
+}
+
+function finalizeTimeWindow(
+  state: SharedWindowState,
+  nowMs: number,
+): ResolvedWindowOptions | null {
+  if (state.hasDays && state.hasSince) {
+    process.stderr.write("Error: --days cannot be combined with --since\n");
+    return null;
+  }
+  const sinceMs =
+    state.days !== undefined ? nowMs - state.days * 86_400_000 : state.sinceMs;
+  const { recent, untilMs } = state;
+  if (sinceMs !== undefined && untilMs !== undefined && sinceMs > untilMs) {
+    process.stderr.write(
+      state.hasDays
+        ? "Error: --days window starts after --until\n"
+        : "Error: --since must be earlier than or equal to --until\n",
+    );
+    return null;
+  }
+  const resolved: ResolvedWindowOptions = {};
+  if (recent !== undefined) resolved.recent = recent;
+  if (sinceMs !== undefined) resolved.sinceMs = sinceMs;
+  if (untilMs !== undefined) resolved.untilMs = untilMs;
+  return resolved;
 }
 
 function printUsage(): void {
   process.stdout.write(
     [
       "Usage:",
-      "  node dist/benchmark.mjs analyze <path...> [--recent <N>] [--since <ISO>] [--until <ISO>] [--split-usage] [--json]",
-      "  node dist/benchmark.mjs analyze --local [--recent <N>] [--since <ISO>] [--until <ISO>] [--split-usage] [--json]",
-      "  node dist/benchmark.mjs compare --before <path> --after <path> [--json]",
-      "  node dist/benchmark.mjs compare --surfaces [--recent <N>] [--since <ISO>] [--until <ISO>] [--json]",
+      "  node dist/benchmark.mjs analyze <path...> [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--split-usage] [--json]",
+      "  node dist/benchmark.mjs analyze --local [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--split-usage] [--json]",
+      "  node dist/benchmark.mjs compare --before <path> --after <path> [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--json]",
+      "  node dist/benchmark.mjs compare --surfaces [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--json]",
       "",
       "Options:",
-      "  --local        Scan local Antigravity brain dirs (Desktop 2.0, CLI, IDE, and ACP)",
-      "  --surfaces     Compare local Desktop 2.0 (~/.gemini/antigravity/brain) vs. CLI (~/.gemini/antigravity-cli/brain)",
-      "  --recent <N>   Analyze only the N most recently modified transcripts",
-      "  --since <ISO>  Include only steps at or after an ISO-8601 timestamp (e.g. 2026-11-19T12:51:00+08:00)",
-      "  --until <ISO>  Include only steps at or before an ISO-8601 timestamp",
-      "  --split-usage  Split metrics into sessions with vs. without agy-fast tool calls",
-      "  --json         Output raw JSON metrics",
+      "  --local         Scan local Antigravity brain dirs (Desktop 2.0, CLI, IDE, and ACP)",
+      "  --surfaces      Compare local Desktop 2.0 (~/.gemini/antigravity/brain) vs. CLI (~/.gemini/antigravity-cli/brain)",
+      "  --recent <N>    Analyze only the N most recently modified transcripts",
+      "  --since <TIME>  Include only steps at or after an ISO-8601 date/timestamp or relative time",
+      "                  (e.g. 2026-11-19T12:51:00+08:00, 2026-11-19, 7d, 24h, 30m, 2w, today, yesterday, now)",
+      "  --until <TIME>  Include only steps at or before an ISO-8601 date/timestamp or relative time",
+      "  --days <N>      Shorthand for --since <N>d (positive integer 1..3650; cannot combine with --since)",
+      "  --split-usage   Split metrics into sessions with vs. without agy-fast tool calls",
+      "  --json          Output raw JSON metrics",
     ].join("\n") + "\n",
   );
 }
@@ -157,16 +220,15 @@ async function main(argv: string[]): Promise<void> {
   }
 
   const cmd = args[0];
+  const nowMs = Date.now();
 
   if (cmd === "analyze") {
-    const targets: string[] = [];
     const explicitTargets: string[] = [];
-    let recent: number | undefined;
-    let sinceMs: number | undefined;
-    let untilMs: number | undefined;
+    let useLocal = false;
     let splitUsage = false;
     let asJson = false;
     let afterDoubleDash = false;
+    const windowState = createSharedWindowState();
     for (let i = 1; i < args.length; i++) {
       const a = args[i]!;
       if (!afterDoubleDash && a === "--") {
@@ -182,57 +244,34 @@ async function main(argv: string[]): Promise<void> {
         continue;
       }
       if (!afterDoubleDash && a === "--local") {
-        targets.push(...(await discoverLocalBrainDirs()));
+        useLocal = true;
         continue;
       }
-      if (!afterDoubleDash && (a === "--recent" || a.startsWith("--recent="))) {
-        const raw = a === "--recent" ? args[++i] : a.slice("--recent=".length);
-        const parsed = raw !== undefined ? parsePositiveInt(raw) : null;
-        if (parsed === null) {
-          process.stderr.write("Error: --recent must be a positive integer\n");
+      if (!afterDoubleDash) {
+        const winRes = tryConsumeSharedWindowFlag(args, i, windowState, nowMs);
+        if (winRes.kind === "error") {
           process.exitCode = 1;
           return;
         }
-        recent = parsed;
-        continue;
-      }
-      if (!afterDoubleDash && (a === "--since" || a.startsWith("--since="))) {
-        const raw = a === "--since" ? args[++i] : a.slice("--since=".length);
-        const parsed = raw !== undefined ? parseIsoTimestamp(raw) : null;
-        if (parsed === null) {
-          process.stderr.write("Error: --since must be a valid ISO-8601 date or timestamp\n");
-          process.exitCode = 1;
-          return;
+        if (winRes.kind === "consumed") {
+          i = winRes.nextIndex;
+          continue;
         }
-        sinceMs = parsed;
-        continue;
-      }
-      if (!afterDoubleDash && (a === "--until" || a.startsWith("--until="))) {
-        const raw = a === "--until" ? args[++i] : a.slice("--until=".length);
-        const parsed = raw !== undefined ? parseIsoTimestamp(raw, true) : null;
-        if (parsed === null) {
-          process.stderr.write("Error: --until must be a valid ISO-8601 date or timestamp\n");
-          process.exitCode = 1;
-          return;
-        }
-        untilMs = parsed;
-        continue;
       }
       if (!afterDoubleDash && a.startsWith("-")) {
         process.stderr.write(`Error: unknown option: ${a}\n`);
         process.exitCode = 1;
         return;
       }
-      targets.push(a);
       explicitTargets.push(a);
     }
-    if (targets.length === 0) {
-      printUsage();
+    const windowOpts = finalizeTimeWindow(windowState, nowMs);
+    if (windowOpts === null) {
       process.exitCode = 1;
       return;
     }
-    if (sinceMs !== undefined && untilMs !== undefined && sinceMs > untilMs) {
-      process.stderr.write("Error: --since must be earlier than or equal to --until\n");
+    if (!useLocal && explicitTargets.length === 0) {
+      printUsage();
       process.exitCode = 1;
       return;
     }
@@ -240,15 +279,35 @@ async function main(argv: string[]): Promise<void> {
       process.exitCode = 1;
       return;
     }
+    const targets: string[] = [];
+    if (useLocal) {
+      warnInvalidEnvDirs();
+      targets.push(...(await discoverLocalBrainDirs()));
+    }
+    targets.push(...explicitTargets);
+    if (targets.length === 0) {
+      printUsage();
+      process.exitCode = 1;
+      return;
+    }
     const skippedFiles: SkippedTranscriptFile[] = [];
-    const opts: AnalyzeOptions = { skippedFiles };
-    if (recent !== undefined) opts.recent = recent;
-    if (sinceMs !== undefined) opts.sinceMs = sinceMs;
-    if (untilMs !== undefined) opts.untilMs = untilMs;
+    const opts: AnalyzeOptions = { ...windowOpts, skippedFiles };
+    const hasTimeFilter =
+      windowOpts.sinceMs !== undefined || windowOpts.untilMs !== undefined;
+    const isLocalOnly = useLocal && explicitTargets.length === 0;
 
     if (splitUsage) {
       const split = await analyzePathsByUsage(targets, opts);
       warnSkippedFiles(skippedFiles);
+      if (split.overall.sessions === 0) {
+        process.stderr.write(
+          formatAnalyzeZeroSessionHint({
+            targets,
+            isLocal: isLocalOnly,
+            hasTimeFilter,
+          }),
+        );
+      }
       process.stdout.write(
         asJson
           ? `${JSON.stringify(split, null, 2)}\n`
@@ -259,6 +318,15 @@ async function main(argv: string[]): Promise<void> {
 
     const metrics = await analyzePaths(targets, opts);
     warnSkippedFiles(skippedFiles);
+    if (metrics.sessions === 0) {
+      process.stderr.write(
+        formatAnalyzeZeroSessionHint({
+          targets,
+          isLocal: isLocalOnly,
+          hasTimeFilter,
+        }),
+      );
+    }
     process.stdout.write(
       asJson
         ? `${JSON.stringify(metrics, null, 2)}\n`
@@ -271,43 +339,14 @@ async function main(argv: string[]): Promise<void> {
     let beforePath = "";
     let afterPath = "";
     let compareSurfaces = false;
-    let recent: number | undefined;
-    let sinceMs: number | undefined;
-    let untilMs: number | undefined;
     let asJson = false;
+    const windowState = createSharedWindowState();
     for (let i = 1; i < args.length; i++) {
       const a = args[i]!;
       if (a === "--json") {
         asJson = true;
       } else if (a === "--surfaces") {
         compareSurfaces = true;
-      } else if (a === "--recent" || a.startsWith("--recent=")) {
-        const raw = a === "--recent" ? args[++i] : a.slice("--recent=".length);
-        const parsed = raw !== undefined ? parsePositiveInt(raw) : null;
-        if (parsed === null) {
-          process.stderr.write("Error: --recent must be a positive integer\n");
-          process.exitCode = 1;
-          return;
-        }
-        recent = parsed;
-      } else if (a === "--since" || a.startsWith("--since=")) {
-        const raw = a === "--since" ? args[++i] : a.slice("--since=".length);
-        const parsed = raw !== undefined ? parseIsoTimestamp(raw) : null;
-        if (parsed === null) {
-          process.stderr.write("Error: --since must be a valid ISO-8601 date or timestamp\n");
-          process.exitCode = 1;
-          return;
-        }
-        sinceMs = parsed;
-      } else if (a === "--until" || a.startsWith("--until=")) {
-        const raw = a === "--until" ? args[++i] : a.slice("--until=".length);
-        const parsed = raw !== undefined ? parseIsoTimestamp(raw, true) : null;
-        if (parsed === null) {
-          process.stderr.write("Error: --until must be a valid ISO-8601 date or timestamp\n");
-          process.exitCode = 1;
-          return;
-        }
-        untilMs = parsed;
       } else if (a === "--before" || a.startsWith("--before=")) {
         const val = a === "--before" ? args[++i] : a.slice("--before=".length);
         if (!val || (a === "--before" && val.startsWith("-"))) {
@@ -325,13 +364,22 @@ async function main(argv: string[]): Promise<void> {
         }
         afterPath = val;
       } else {
+        const winRes = tryConsumeSharedWindowFlag(args, i, windowState, nowMs);
+        if (winRes.kind === "error") {
+          process.exitCode = 1;
+          return;
+        }
+        if (winRes.kind === "consumed") {
+          i = winRes.nextIndex;
+          continue;
+        }
         process.stderr.write(`Error: unknown option: ${a}\n`);
         process.exitCode = 1;
         return;
       }
     }
-    if (sinceMs !== undefined && untilMs !== undefined && sinceMs > untilMs) {
-      process.stderr.write("Error: --since must be earlier than or equal to --until\n");
+    const windowOpts = finalizeTimeWindow(windowState, nowMs);
+    if (windowOpts === null) {
       process.exitCode = 1;
       return;
     }
@@ -341,22 +389,37 @@ async function main(argv: string[]): Promise<void> {
         process.exitCode = 1;
         return;
       }
-      const geminiRoot = process.env.GEMINI_HOME?.trim()
-        ? path.resolve(process.env.GEMINI_HOME.trim())
-        : path.join(getHomeDir(), ".gemini");
-      const desktopBrain = path.join(geminiRoot, "antigravity", "brain");
-      const cliBrain = path.join(geminiRoot, "antigravity-cli", "brain");
+      let surfaceDirs;
+      try {
+        surfaceDirs = resolveSurfaceBrainDirs();
+      } catch (err) {
+        process.stderr.write(
+          `Error: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const { desktopBrain, cliBrain, fromGeminiHome } = surfaceDirs;
       const desktopSkipped: SkippedTranscriptFile[] = [];
       const cliSkipped: SkippedTranscriptFile[] = [];
-      const baseOpts: AnalyzeOptions = {};
-      if (recent !== undefined) baseOpts.recent = recent;
-      if (sinceMs !== undefined) baseOpts.sinceMs = sinceMs;
-      if (untilMs !== undefined) baseOpts.untilMs = untilMs;
+      const baseOpts: AnalyzeOptions = { ...windowOpts };
       const [desktop, cli] = await Promise.all([
         analyzePaths([desktopBrain], { ...baseOpts, skippedFiles: desktopSkipped }),
         analyzePaths([cliBrain], { ...baseOpts, skippedFiles: cliSkipped }),
       ]);
       warnSkippedFiles([...desktopSkipped, ...cliSkipped]);
+      const zeroHint = formatSurfacesZeroSessionHint({
+        desktopBrain,
+        cliBrain,
+        desktopSessions: desktop.sessions,
+        cliSessions: cli.sessions,
+        hasTimeFilter:
+          windowOpts.sinceMs !== undefined || windowOpts.untilMs !== undefined,
+        fromGeminiHome,
+      });
+      if (zeroHint) {
+        process.stderr.write(zeroHint);
+      }
       process.stdout.write(
         asJson
           ? `${JSON.stringify({ desktop, cli }, null, 2)}\n`
@@ -379,10 +442,7 @@ async function main(argv: string[]): Promise<void> {
     }
     const beforeSkipped: SkippedTranscriptFile[] = [];
     const afterSkipped: SkippedTranscriptFile[] = [];
-    const baseOpts: AnalyzeOptions = {};
-    if (recent !== undefined) baseOpts.recent = recent;
-    if (sinceMs !== undefined) baseOpts.sinceMs = sinceMs;
-    if (untilMs !== undefined) baseOpts.untilMs = untilMs;
+    const baseOpts: AnalyzeOptions = { ...windowOpts };
     const [before, after] = await Promise.all([
       analyzePaths([beforePath], { ...baseOpts, skippedFiles: beforeSkipped }),
       analyzePaths([afterPath], { ...baseOpts, skippedFiles: afterSkipped }),
