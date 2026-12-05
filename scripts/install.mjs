@@ -1950,6 +1950,180 @@ async function hasLocalRuleFiles(pluginDir) {
   }
 }
 
+const LOCAL_RULE_OVERHEAD_WARN_BYTES = 4096;
+const LOCAL_RULE_OVERHEAD_WARN_TOKENS = 1000;
+const MAX_INSPECTED_LOCAL_RULE_FILES = 32;
+
+function parseRuleFrontmatterTrigger(text) {
+  const normalized = text.replace(/^\uFEFF/, "");
+  const openMatch = /^---[ \t]*\r?\n/.exec(normalized);
+  if (!openMatch) return { hasFrontmatter: false, trigger: null };
+  const rest = normalized.slice(openMatch[0].length);
+  const closeMatch = /^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/m.exec(rest);
+  if (!closeMatch) return { hasFrontmatter: false, trigger: null };
+  const frontmatter = rest.slice(0, closeMatch.index);
+  const triggerMatch =
+    /^trigger[ \t]*:[ \t]*("([^"\r\n]+)"|'([^'\r\n]+)'|([^#\r\n]+?))[ \t]*(?:#.*)?\r?$/m.exec(
+      frontmatter,
+    );
+  if (!triggerMatch) return { hasFrontmatter: true, trigger: null };
+  const raw = (triggerMatch[2] ?? triggerMatch[3] ?? triggerMatch[4] ?? "").trim();
+  return { hasFrontmatter: true, trigger: raw || null };
+}
+
+function estimateRuleTokens(text) {
+  if (!text) return 0;
+  const cjkMatches = text.match(
+    /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/g,
+  );
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  const nonCjkCount = text.length - cjkCount;
+  return Math.max(1, Math.round(nonCjkCount / 4 + cjkCount * 1.5));
+}
+
+async function inspectLocalRuleFiles(pluginDir) {
+  const empty = {
+    files: [],
+    skipped: [],
+    totalBytes: 0,
+    totalEstimatedTokens: 0,
+    activeBytes: 0,
+    activeEstimatedTokens: 0,
+    missingFrontmatter: [],
+    nonAlwaysOn: [],
+    oversized: [],
+    nearCap: [],
+    truncatedScan: false,
+  };
+  if (!pluginDir) return empty;
+  let dirStat;
+  try {
+    dirStat = await fs.stat(pluginDir);
+  } catch {
+    return empty;
+  }
+  if (!dirStat.isDirectory()) return empty;
+  const rulesDir = path.join(pluginDir, "rules");
+  const rulesStat = await lstatSafe(rulesDir);
+  if (!rulesStat || rulesStat.isSymbolicLink() || !rulesStat.isDirectory()) {
+    return empty;
+  }
+  let entries;
+  try {
+    entries = await fs.readdir(rulesDir, { withFileTypes: true });
+  } catch {
+    return empty;
+  }
+  const candidates = entries
+    .map((e) => e.name)
+    .filter(
+      (name) =>
+        name &&
+        !name.startsWith(".") &&
+        name.toLowerCase().endsWith(".local.md") &&
+        name.length > ".local.md".length &&
+        !name.includes("/") &&
+        !name.includes("\\") &&
+        !name.includes("\0") &&
+        path.basename(name) === name,
+    )
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const truncatedScan = candidates.length > MAX_INSPECTED_LOCAL_RULE_FILES;
+  const files = [];
+  const skipped = [];
+  const missingFrontmatter = [];
+  const nonAlwaysOn = [];
+  const oversized = [];
+  const nearCap = [];
+  let totalBytes = 0;
+  let totalEstimatedTokens = 0;
+  let activeBytes = 0;
+  let activeEstimatedTokens = 0;
+
+  for (const name of candidates.slice(0, MAX_INSPECTED_LOCAL_RULE_FILES)) {
+    const fullPath = path.join(rulesDir, name);
+    const st = await lstatSafe(fullPath);
+    if (!st) continue;
+    if (st.isSymbolicLink()) {
+      skipped.push({ name, reason: "symlink" });
+      continue;
+    }
+    if (!st.isFile()) continue;
+    if (st.size > MAX_LOCAL_RULE_BYTES) {
+      skipped.push({
+        name,
+        bytes: st.size,
+        reason: `exceeds ${Math.round(MAX_LOCAL_RULE_BYTES / 1024)}KB limit`,
+      });
+      continue;
+    }
+    let content;
+    try {
+      content = await fs.readFile(fullPath);
+    } catch {
+      skipped.push({ name, reason: "unreadable" });
+      continue;
+    }
+    if (content.length > MAX_LOCAL_RULE_BYTES) {
+      skipped.push({
+        name,
+        bytes: content.length,
+        reason: `exceeds ${Math.round(MAX_LOCAL_RULE_BYTES / 1024)}KB limit`,
+      });
+      continue;
+    }
+    const text = content.toString("utf8");
+    const bytes = content.length;
+    const estimatedTokens = estimateRuleTokens(text);
+    const { hasFrontmatter, trigger } = parseRuleFrontmatterTrigger(text);
+    const alwaysOn = hasFrontmatter && trigger === "always_on";
+    const exceedsCap = bytes > ANTIGRAVITY_RULE_CAP_BYTES;
+    const isNearCap = !exceedsCap && bytes >= ANTIGRAVITY_RULE_NEAR_CAP_BYTES;
+    const item = {
+      name,
+      bytes,
+      estimatedTokens,
+      hasFrontmatter,
+      trigger,
+      hasAlwaysOnFrontmatter: alwaysOn,
+      exceedsCap,
+      nearCap: isNearCap,
+      truncatedBytes: exceedsCap ? bytes - ANTIGRAVITY_RULE_CAP_BYTES : 0,
+    };
+    files.push(item);
+    totalBytes += bytes;
+    totalEstimatedTokens += estimatedTokens;
+    if (alwaysOn) {
+      activeBytes += bytes;
+      activeEstimatedTokens += estimatedTokens;
+    } else if (!hasFrontmatter || !trigger) {
+      missingFrontmatter.push(item);
+    } else {
+      nonAlwaysOn.push(item);
+    }
+    if (exceedsCap) {
+      oversized.push(item);
+    } else if (isNearCap) {
+      nearCap.push(item);
+    }
+  }
+
+  return {
+    files,
+    skipped,
+    totalBytes,
+    totalEstimatedTokens,
+    activeBytes,
+    activeEstimatedTokens,
+    missingFrontmatter,
+    nonAlwaysOn,
+    oversized,
+    nearCap,
+    truncatedScan,
+  };
+}
+
 async function isDirSafe(p) {
   try {
     return (await fs.stat(p)).isDirectory();
@@ -2596,6 +2770,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     binShims: [],
     localStorage: null,
     hostHygiene: null,
+    localRules: null,
   };
 
   if (!dstLstat) {
@@ -2813,6 +2988,9 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     : null;
   report.hostHygiene = doctorOpts.checkHygiene
     ? await inspectHostContextHygiene(doctorOpts.workspaceDir || process.cwd())
+    : null;
+  report.localRules = doctorOpts.checkHygiene
+    ? await inspectLocalRuleFiles(targetDir)
     : null;
 
   const binShims = doctorOpts.skipBinShims
@@ -3038,6 +3216,91 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
         console.log(
           `  - Rule cap    : NEAR 24,000 B cap (Desktop v2.34-v2.36 / CLI v1.5.x): ${items}`,
         );
+      }
+      const localRules = report.localRules;
+      if (localRules && (localRules.files.length > 0 || localRules.skipped.length > 0)) {
+        const formatLocalRuleStatusTag = (f) => {
+          if (f.hasAlwaysOnFrontmatter) return "";
+          if (!f.hasFrontmatter || !f.trigger) return ", missing frontmatter";
+          const safeTrigger = /^[A-Za-z0-9_-]{1,24}$/.test(f.trigger)
+            ? f.trigger
+            : "non-always_on";
+          return `, trigger: ${safeTrigger}`;
+        };
+        const skippedList =
+          localRules.skipped
+            .slice(0, 3)
+            .map((s) => `rules/${s.name}: ${s.reason}`)
+            .join(", ") +
+          (localRules.skipped.length > 3 ? `, +${localRules.skipped.length - 3} more` : "");
+        const skippedPart =
+          localRules.skipped.length > 0
+            ? `; ${localRules.skipped.length} skipped (${skippedList})`
+            : "";
+        const scanCapNote = localRules.truncatedScan
+          ? `; scan cap ${MAX_INSPECTED_LOCAL_RULE_FILES} reached`
+          : "";
+        if (localRules.files.length === 1) {
+          const f = localRules.files[0];
+          const statusTag = formatLocalRuleStatusTag(f);
+          console.log(
+            `  - Local rules : 1 file (rules/${f.name}: ${formatByteSize(f.bytes)}, ~${f.estimatedTokens} est. tokens/turn${statusTag}${skippedPart}${scanCapNote})`,
+          );
+        } else if (localRules.files.length > 1) {
+          const preview = localRules.files
+            .slice(0, 4)
+            .map(
+              (f) =>
+                `rules/${f.name} (${formatByteSize(f.bytes)}, ~${f.estimatedTokens} tok${formatLocalRuleStatusTag(f)})`,
+            )
+            .join("; ");
+          const moreFiles =
+            localRules.files.length > 4 ? `; +${localRules.files.length - 4} more` : "";
+          console.log(
+            `  - Local rules : ${localRules.files.length} files (${formatByteSize(localRules.totalBytes)}, ~${localRules.totalEstimatedTokens} est. tokens/turn: ${preview}${moreFiles}${skippedPart}${scanCapNote})`,
+          );
+        } else {
+          console.log(
+            `  - Local rules : 0 readable (${localRules.skipped.length} skipped: ${skippedList}${scanCapNote})`,
+          );
+        }
+        if (localRules.missingFrontmatter.length > 0) {
+          const names = localRules.missingFrontmatter
+            .slice(0, 4)
+            .map((f) => `rules/${f.name}`)
+            .join(", ");
+          console.log(
+            `      Warning: missing YAML frontmatter (\`trigger: always_on\`) in ${names}; Antigravity requires frontmatter to load and validate custom rules.`,
+          );
+        }
+        if (localRules.oversized.length > 0) {
+          const overItems = localRules.oversized
+            .slice(0, 4)
+            .map(
+              (f) =>
+                `rules/${f.name} (${formatByteSize(f.bytes)}, -${formatByteSize(f.truncatedBytes)} truncated)`,
+            )
+            .join("; ");
+          console.log(
+            `      Warning: >24,000 B silent truncation cap (Desktop v2.34-v2.36 / CLI v1.5.x): ${overItems}`,
+          );
+        } else if (localRules.nearCap.length > 0) {
+          const nearItems = localRules.nearCap
+            .slice(0, 4)
+            .map((f) => `rules/${f.name} (${formatByteSize(f.bytes)})`)
+            .join("; ");
+          console.log(
+            `      Notice: near 24,000 B rule cap (Desktop v2.34-v2.36 / CLI v1.5.x): ${nearItems}`,
+          );
+        }
+        if (
+          localRules.activeBytes >= LOCAL_RULE_OVERHEAD_WARN_BYTES ||
+          localRules.activeEstimatedTokens >= LOCAL_RULE_OVERHEAD_WARN_TOKENS
+        ) {
+          console.log(
+            `      Tip: active rules/*.local.md overrides add ~${localRules.activeEstimatedTokens} est. tokens (${formatByteSize(localRules.activeBytes)}) every turn on top of rules/AGENTS.md and persist across updates; periodically prune rules already covered by upstream rules/AGENTS.md.`,
+          );
+        }
       }
       if (hyg.mcpSurfaces.length > 0 || hyg.staleDisabledMcp.length > 0) {
         const surfText = hyg.mcpSurfaces
