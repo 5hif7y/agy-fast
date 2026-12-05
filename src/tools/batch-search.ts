@@ -557,11 +557,277 @@ interface FileMatches {
   count?: number;
 }
 
+const ALWAYS_SAFE_RG_IDENTITY_ESCAPE_CHARS = new Set([
+  "/",
+  "!",
+  '"',
+  "'",
+  ";",
+  ",",
+  "@",
+  "%",
+  "=",
+  "`",
+  "_",
+]);
+
+const OUTSIDE_CLASS_SAFE_RG_IDENTITY_ESCAPE_CHARS = new Set([
+  ":",
+  "~",
+  "&",
+]);
+
+const ALL_SAFE_RG_IDENTITY_ESCAPE_CHARS = new Set([
+  ...ALWAYS_SAFE_RG_IDENTITY_ESCAPE_CHARS,
+  ...OUTSIDE_CLASS_SAFE_RG_IDENTITY_ESCAPE_CHARS,
+  "#",
+]);
+
+// Standard Rust `regex` letter escapes (other ASCII letters are unrecognized in rg 13 & 14+).
+const VALID_RG_LETTER_ESCAPES = new Set([
+  "a",
+  "b",
+  "d",
+  "f",
+  "n",
+  "r",
+  "s",
+  "t",
+  "v",
+  "w",
+  "z",
+  "A",
+  "B",
+  "D",
+  "P",
+  "S",
+  "U",
+  "W",
+  "p",
+  "u",
+  "x",
+]);
+
+// Meta characters and word-boundary escapes (`\<`, `\>`) that carry regex semantics in Rust `regex`.
+const RG_META_ESCAPE_CHARS = new Set([
+  "\\",
+  ".",
+  "+",
+  "*",
+  "?",
+  "(",
+  ")",
+  "|",
+  "[",
+  "]",
+  "{",
+  "}",
+  "^",
+  "$",
+  "-",
+  "<",
+  ">",
+]);
+
+const RG_INLINE_FLAG_RE = /\(\?([imsUuRx]*)(?:-([imsUuRx]*))?([):])/y;
+
+interface RgEscapeAnalysis {
+  sanitized: string;
+  hasPreservedSafeIdentityEscape: boolean;
+  hasUnknownEscape: boolean;
+}
+
+/**
+ * Context-aware sanitizer for unnecessary ASCII punctuation identity escapes (`\/`, `\:`, `\#`, etc.)
+ * that older ripgrep (< 14.0) rejects with `error: unrecognized escape sequence`.
+ *
+ * Preserves semantic escapes:
+ * - `\#` whenever extended `(?x)` mode is active (tracks `(?x)`, `(?-x)`, `(?x:...)`, and `(...)` scoping)
+ * - `\:`, `\~`, `\&`, `\#` inside `[...]` character classes (including nested classes & leading `]` / `^]`)
+ * - Unknown letter/backref escapes such as `\q` (never stripped and flagged as unknown)
+ */
+function analyzeRgIdentityEscapes(pattern: string): RgEscapeAnalysis {
+  if (!pattern.includes("\\")) {
+    return {
+      sanitized: pattern,
+      hasPreservedSafeIdentityEscape: false,
+      hasUnknownEscape: false,
+    };
+  }
+  let out = "";
+  let xMode = false;
+  const xModeStack: boolean[] = [];
+  const classStack: Array<{ allowLeadingClose: boolean; allowNegation: boolean }> = [];
+  let hasPreservedSafeIdentityEscape = false;
+  let hasUnknownEscape = false;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+
+    // In Rust regex `(?x)` mode, `#` starts a comment up to `\n` both outside and inside `[...]`.
+    if (xMode && ch === "#") {
+      const nl = pattern.indexOf("\n", i);
+      if (nl === -1) {
+        out += pattern.slice(i);
+        break;
+      }
+      out += pattern.slice(i, nl + 1);
+      i = nl;
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < pattern.length) {
+      const next = pattern[i + 1]!;
+      const inClass = classStack.length > 0;
+      if (inClass) {
+        const top = classStack[classStack.length - 1]!;
+        top.allowLeadingClose = false;
+        top.allowNegation = false;
+      }
+
+      const canStrip =
+        ALWAYS_SAFE_RG_IDENTITY_ESCAPE_CHARS.has(next) ||
+        (!inClass &&
+          OUTSIDE_CLASS_SAFE_RG_IDENTITY_ESCAPE_CHARS.has(next) &&
+          !(next === ":" && out.endsWith("(?"))) ||
+        (!inClass && !xMode && next === "#");
+
+      if (canStrip) {
+        out += next;
+        i += 1;
+        continue;
+      }
+
+      if (ALL_SAFE_RG_IDENTITY_ESCAPE_CHARS.has(next)) {
+        hasPreservedSafeIdentityEscape = true;
+      } else if (
+        !RG_META_ESCAPE_CHARS.has(next) &&
+        !VALID_RG_LETTER_ESCAPES.has(next) &&
+        !(xMode && /\s/.test(next))
+      ) {
+        hasUnknownEscape = true;
+      }
+
+      out += ch + next;
+      i += 1;
+      continue;
+    }
+
+    if (classStack.length > 0) {
+      const top = classStack[classStack.length - 1]!;
+      if (xMode && /\s/.test(ch)) {
+        out += ch;
+        continue;
+      }
+      if (ch === "^" && top.allowNegation) {
+        top.allowNegation = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "]" && top.allowLeadingClose) {
+        top.allowLeadingClose = false;
+        top.allowNegation = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "[") {
+        top.allowLeadingClose = false;
+        top.allowNegation = false;
+        classStack.push({ allowLeadingClose: true, allowNegation: true });
+        out += ch;
+        continue;
+      }
+      if (ch === "]") {
+        classStack.pop();
+        out += ch;
+        continue;
+      }
+      top.allowLeadingClose = false;
+      top.allowNegation = false;
+      out += ch;
+      continue;
+    }
+
+    if (ch === "[") {
+      classStack.push({ allowLeadingClose: true, allowNegation: true });
+      out += ch;
+      continue;
+    }
+
+    if (ch === "(") {
+      RG_INLINE_FLAG_RE.lastIndex = i;
+      const flagMatch = RG_INLINE_FLAG_RE.exec(pattern);
+      if (flagMatch) {
+        const onFlags = flagMatch[1] ?? "";
+        const offFlags = flagMatch[2] ?? "";
+        const closer = flagMatch[3]!;
+        if (closer === ":") {
+          xModeStack.push(xMode);
+          if (onFlags.includes("x")) xMode = true;
+          if (offFlags.includes("x")) xMode = false;
+          out += flagMatch[0];
+          i += flagMatch[0].length - 1;
+          continue;
+        }
+        if (onFlags.length > 0 || offFlags.length > 0) {
+          if (onFlags.includes("x")) xMode = true;
+          if (offFlags.includes("x")) xMode = false;
+          out += flagMatch[0];
+          i += flagMatch[0].length - 1;
+          continue;
+        }
+      }
+      xModeStack.push(xMode);
+      out += ch;
+      continue;
+    }
+
+    if (ch === ")") {
+      if (xModeStack.length > 0) {
+        xMode = xModeStack.pop()!;
+      }
+      out += ch;
+      continue;
+    }
+
+    out += ch;
+  }
+
+  return {
+    sanitized: out,
+    hasPreservedSafeIdentityEscape,
+    hasUnknownEscape,
+  };
+}
+
+export function sanitizeRgIdentityEscapes(pattern: string): string {
+  return analyzeRgIdentityEscapes(pattern).sanitized;
+}
+
+export function patternTargetsHiddenPath(raw?: string): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("!")) return false;
+  const norm = trimmed.replace(/\\/g, "/");
+  return /(?:^|[/{,(\s])\.(?!\.?(?:\/|$|,|\}|\)|\s))/.test(norm);
+}
+
+function shouldIncludeHidden(
+  searchRoot: string,
+  baseCwd: string,
+  ...patterns: Array<string | undefined>
+): boolean {
+  const relSearchRoot = toPosixPath(path.relative(baseCwd, searchRoot));
+  if (patternTargetsHiddenPath(relSearchRoot)) return true;
+  return patterns.some((p) => patternTargetsHiddenPath(p));
+}
+
 async function runTextOrRegexWithRg(
   query: SearchQuery,
   searchRoot: string,
   baseCwd: string,
   budget: QueryBudgetContext,
+  patternOverride?: string,
 ): Promise<{ files: FileMatches[]; totalMatches: number; truncated: boolean; budgetExceeded?: boolean }> {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
   const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
@@ -601,6 +867,9 @@ async function runTextOrRegexWithRg(
   const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
 
   const args = ["--no-config", "--no-messages", "--max-filesize", "2M", "--crlf"];
+  if (shouldIncludeHidden(searchRoot, baseCwd, query.glob)) {
+    args.push("--hidden");
+  }
   if (query.multiline) args.push("--multiline", "--multiline-dotall");
   if (typeGlobs) {
     for (const glob of typeGlobs) args.push("--type-add", `agyfilter:${glob}`);
@@ -639,17 +908,7 @@ async function runTextOrRegexWithRg(
     : toPosixPath(searchRoot).split("/").filter(Boolean);
   const positiveGlob =
     query.glob && !query.glob.startsWith("!") ? query.glob : null;
-  for (const dir of [
-    "node_modules",
-    ".git",
-    "dist",
-    "build",
-    "target",
-    "coverage",
-    "__pycache__",
-    ".venv",
-    ".next",
-  ]) {
+  for (const dir of DEFAULT_IGNORE_DIRS) {
     if (
       !rootSegments.includes(dir) &&
       !(positiveGlob && globTargetsDir(positiveGlob, dir))
@@ -659,6 +918,7 @@ async function runTextOrRegexWithRg(
   }
 
   let rgTimedOut = false;
+  const rgPattern = patternOverride ?? query.pattern;
   const runRg = async (
     runArgs: string[],
     opts?: { allowPartialError?: boolean },
@@ -706,7 +966,7 @@ async function runTextOrRegexWithRg(
         ? [query.multiline ? "--count-matches" : "--count", "--with-filename", "--null"]
         : ["--files-with-matches", "--null"]),
       "--",
-      query.pattern,
+      rgPattern,
       rgSearchTarget,
     ]);
     const files: FileMatches[] = [];
@@ -763,7 +1023,7 @@ async function runTextOrRegexWithRg(
       "--with-filename",
       "--null",
       "--",
-      query.pattern,
+      rgPattern,
       rgSearchTarget,
     ]);
     const counted: Array<{ rawFile: string; relFile: string; count: number }> = [];
@@ -835,7 +1095,7 @@ async function runTextOrRegexWithRg(
         "--json",
         ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
         "--",
-        query.pattern,
+        rgPattern,
         ...chunk,
       ],
       { allowPartialError: !isFileTarget },
@@ -1104,9 +1364,7 @@ async function runTextOrRegexWithNode(
       ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }]
       : [];
   } else {
-    const includeHidden = Boolean(
-      rawGlob && !globNegated && patternTargetsHidden(rawGlob),
-    );
+    const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, query.glob);
     let ignoreDirs: Set<string> | undefined;
     if (rawGlob && !globNegated) {
       const targeted = [...DEFAULT_IGNORE_DIRS].filter((dir) =>
@@ -1459,10 +1717,12 @@ async function runGlobQuery(
   const maxResults = clampInt(query.maxResults, 1, 300, 80);
   const pattern = query.pattern.trim() || "**/*";
   const matcher = globToRegExp(pattern);
+  const matchesType = fileTypeMatcher(query.fileType);
   const matchBasename = !pattern.includes("/");
-  const includeHidden = patternTargetsHidden(pattern);
+  const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, pattern);
 
   if (isFileTarget) {
+    if (!matchesType(searchRoot)) return "(no files matched)";
     const rel = toPosixPath(path.relative(baseCwd, searchRoot)) || path.basename(searchRoot);
     const base = path.basename(searchRoot);
     const matched = matcher.test(rel) || (matchBasename && matcher.test(base));
@@ -1489,6 +1749,7 @@ async function runGlobQuery(
     maxDirs: budget.walkMaxDirs,
     dirCache: budget.dirCache,
     fileFilter: (relPosix) => {
+      if (!matchesType(relPosix)) return false;
       if (matcher.test(relPosix)) return true;
       if (matchBasename) {
         const base = relPosix.split("/").pop() ?? relPosix;
@@ -1519,6 +1780,7 @@ async function runGlobQuery(
       maxDirs: budget.walkMaxDirs,
       dirCache: budget.dirCache,
       fileFilter: (relPosix) => {
+        if (!matchesType(relPosix)) return false;
         const base = relPosix.split("/").pop() ?? relPosix;
         return fallback.match(relPosix, base);
       },
@@ -1556,6 +1818,18 @@ async function runFuzzyQuery(
   const pattern = query.pattern.trim();
   if (!pattern) throw new Error("Fuzzy pattern must not be blank");
   const matchesType = fileTypeMatcher(query.fileType);
+  const globNegated = Boolean(query.glob && query.glob.startsWith("!"));
+  const rawGlob = query.glob ? (globNegated ? query.glob.slice(1) : query.glob) : null;
+  const globRe = rawGlob ? globToRegExp(rawGlob) : null;
+  const matchesCandidate = (relPosix: string): boolean => {
+    if (!matchesType(relPosix)) return false;
+    if (!globRe) return true;
+    const hit =
+      globRe.test(relPosix) ||
+      (!rawGlob!.includes("/") && globRe.test(relPosix.split("/").pop() ?? relPosix));
+    return globNegated ? !hit : hit;
+  };
+  const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, pattern, query.glob);
   const maxResults = clampInt(query.maxResults, 1, 200, 30);
   const walkRemainingMs = getEffectiveWalkTimeoutMs(budget);
   if (!isFileTarget && walkRemainingMs <= 0) {
@@ -1565,26 +1839,31 @@ async function runFuzzyQuery(
     ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false }
     : await walkFiles(searchRoot, {
         maxFiles: 8000,
-        fileFilter: matchesType,
+        includeHidden,
+        fileFilter: matchesCandidate,
         timeoutMs: walkRemainingMs,
         maxDirs: budget.walkMaxDirs,
         dirCache: budget.dirCache,
       });
   const candidates = walked.files
-    .filter(matchesType)
-    .map((file) => relativeFile(baseCwd, path.resolve(searchRoot, file)));
+    .map((file) => relativeFile(baseCwd, path.resolve(searchRoot, file)))
+    .filter((rel) => !isFileTarget || matchesCandidate(rel));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
   const budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
   if (matches.length === 0) {
-    return budgetHit
-      ? "(no files matched before scan budget reached — narrow 'path')"
+    if (budgetHit) {
+      return "(no files matched before scan budget reached — narrow 'path')";
+    }
+    return walked.truncated
+      ? "(no files matched in first 8000 scanned files; narrow 'path' or 'fileType')"
       : "(no files matched)";
   }
   const body = matches.map((match) => match.path).join("\n");
   const budgetNote = budgetHit ? "; scan budget reached — narrow 'path'" : "";
-  const footer = walked.truncated || totalMatched > maxResults
-    ? `\n... [truncated; showing ${matches.length} files${budgetNote}]`
-    : "";
+  const footer =
+    walked.truncated || totalMatched > maxResults
+      ? `\n... [truncated; showing ${matches.length} files${budgetNote}]`
+      : "";
   return body + footer;
 }
 
@@ -1846,7 +2125,7 @@ function buildTruncatedNotice(
         ? "in 1 file"
         : `across ${totalFiles} files`;
   if (omittedContextOnly) {
-    return `\n... [truncated: showed all ${shownMatches} ${shownMatches === 1 ? "match" : "matches"} ${filesLabel}; omitted context lines${maxResultsTruncated ? `; capped at ${totalMatches} matches` : ""}]`;
+    return `\n... [truncated: showed all ${shownMatches} ${shownMatches === 1 ? "match" : "matches"} ${filesLabel}; omitted context lines${maxResultsTruncated ? `; capped at ${totalMatches} ${totalMatches === 1 ? "match" : "matches"}` : ""}]`;
   }
   return `\n... [truncated: showed ${shownMatches} of ${totalLabel} matches ${filesLabel}]`;
 }
@@ -1997,7 +2276,7 @@ function formatBudgetedContentSection(params: {
       shownFiles += 1;
     }
   } else {
-    const worstTruncNotice = measureCost(
+    const stdTruncNotice = measureCost(
       buildTruncatedNotice(
         actualTotalMatches,
         actualTotalMatches,
@@ -2007,6 +2286,23 @@ function formatBudgetedContentSection(params: {
         false,
       ),
     );
+    const ctxTruncNotice =
+      totalContextCount > 0
+        ? measureCost(
+            buildTruncatedNotice(
+              actualTotalMatches,
+              actualTotalMatches,
+              totalFiles,
+              totalFiles,
+              maxResultsTruncated,
+              true,
+            ),
+          )
+        : stdTruncNotice;
+    const worstTruncNotice = {
+      chars: Math.max(stdTruncNotice.chars, ctxTruncNotice.chars),
+      bytes: Math.max(stdTruncNotice.bytes, ctxTruncNotice.bytes),
+    };
     const minOmittedNotice =
       totalFiles > 1
         ? measureCost(
@@ -2093,6 +2389,96 @@ function formatBudgetedContentSection(params: {
         }
       }
       break;
+    }
+
+    if (shownFiles === 0) {
+      const minimalTruncNotice = measureCost("\n... [truncated]");
+      const canOmitNoticeForSingleExactMatch =
+        totalFiles === 1 &&
+        states[0]!.matchEntries.length === 1 &&
+        !maxResultsTruncated &&
+        totalContextCount > 0;
+      const fallbackReserves: TextCost[] = [];
+      if (
+        stdTruncNotice.chars < worstTruncNotice.chars ||
+        stdTruncNotice.bytes < worstTruncNotice.bytes
+      ) {
+        fallbackReserves.push(stdTruncNotice);
+      }
+      if (
+        minimalTruncNotice.chars < stdTruncNotice.chars ||
+        minimalTruncNotice.bytes < stdTruncNotice.bytes
+      ) {
+        fallbackReserves.push(minimalTruncNotice);
+      }
+      if (canOmitNoticeForSingleExactMatch) {
+        fallbackReserves.push({ chars: 0, bytes: 0 });
+      }
+      const st = states[0]!;
+      const first = st.matchEntries[0]!;
+      const markerCost = measureCost(fileOmissionMarker(st.matchEntries.length - 1));
+      const omitReserves: TextCost[] =
+        totalFiles > 1
+          ? [minOmittedNotice, { chars: 0, bytes: 0 }]
+          : [{ chars: 0, bytes: 0 }];
+
+      outer: for (const truncRes of fallbackReserves) {
+        for (const omitRes of omitReserves) {
+          const addChars = st.headerCost.chars + first.cost.chars + markerCost.chars;
+          const addBytes = st.headerCost.bytes + first.cost.bytes + markerCost.bytes;
+          if (
+            usedChars + addChars + truncRes.chars + omitRes.chars <= charBudget &&
+            usedBytes + addBytes + truncRes.bytes + omitRes.bytes <= byteBudget
+          ) {
+            st.shownMatches = 1;
+            st.selectedLineNums.add(first.lineNumber);
+            usedChars += addChars;
+            usedBytes += addBytes;
+            shownMatches += 1;
+            shownFiles += 1;
+            break outer;
+          }
+          const availLineChars =
+            charBudget -
+            usedChars -
+            st.headerCost.chars -
+            markerCost.chars -
+            truncRes.chars -
+            omitRes.chars -
+            1;
+          const availLineBytes =
+            byteBudget -
+            usedBytes -
+            st.headerCost.bytes -
+            markerCost.bytes -
+            truncRes.bytes -
+            omitRes.bytes -
+            1;
+          const shrunk = fitShrunkMatchLine(
+            st.firstMatchLine,
+            availLineChars,
+            availLineBytes,
+          );
+          if (shrunk) {
+            const shrunkCost: TextCost = {
+              chars: 1 + shrunk.length,
+              bytes: 1 + Buffer.byteLength(shrunk, "utf8"),
+            };
+            st.matchEntries[0] = {
+              ...st.matchEntries[0]!,
+              formatted: shrunk,
+              cost: shrunkCost,
+            };
+            st.shownMatches = 1;
+            st.selectedLineNums.add(st.matchEntries[0]!.lineNumber);
+            usedChars += st.headerCost.chars + shrunkCost.chars + markerCost.chars;
+            usedBytes += st.headerCost.bytes + shrunkCost.bytes + markerCost.bytes;
+            shownMatches += 1;
+            shownFiles += 1;
+            break outer;
+          }
+        }
+      }
     }
 
     if (shownFiles === 0) {
@@ -2325,9 +2711,44 @@ function formatBudgetedContentSection(params: {
     }
   }
 
-  const result = `${parts.join("")}${omittedFilesLine}${truncLine}`;
-  if (result.length <= charBudget && Buffer.byteLength(result, "utf8") <= byteBudget) {
+  const bodyText = parts.join("");
+  const fitsBudget = (candidate: string): boolean =>
+    candidate.length <= charBudget &&
+    Buffer.byteLength(candidate, "utf8") <= byteBudget;
+
+  const result = `${bodyText}${omittedFilesLine}${truncLine}`;
+  if (fitsBudget(result)) {
     return result;
+  }
+  if (omittedContextOnly) {
+    const compactTrunc = buildTruncatedNotice(
+      shownMatches,
+      actualTotalMatches,
+      shownFiles,
+      totalFiles,
+      maxResultsTruncated,
+      false,
+    );
+    const compactResult = `${bodyText}${omittedFilesLine}${compactTrunc}`;
+    if (fitsBudget(compactResult)) {
+      return compactResult;
+    }
+  }
+  if (truncLine) {
+    const minimalTrunc = "\n... [truncated]";
+    const withOmitted = `${bodyText}${omittedFilesLine}${minimalTrunc}`;
+    if (fitsBudget(withOmitted)) {
+      return withOmitted;
+    }
+    if (omittedFilesLine) {
+      const withoutOmitted = `${bodyText}${minimalTrunc}`;
+      if (fitsBudget(withoutOmitted)) {
+        return withoutOmitted;
+      }
+    }
+  }
+  if (omittedContextOnly && !maxResultsTruncated && fitsBudget(bodyText)) {
+    return bodyText;
   }
   return null;
 }
@@ -2414,9 +2835,53 @@ async function executeSingleQuery(
         try {
           res = await runTextOrRegexWithRg(query, searchRoot, baseCwd, budget);
         } catch (err) {
-          // Only fallback on spawn error; surface regex errors directly
           if (err instanceof Error && err.message.startsWith("rg spawn error:")) {
             res = await runTextOrRegexWithNode(query, searchRoot, baseCwd, budget);
+          } else if (
+            err instanceof Error &&
+            query.type === "regex" &&
+            /unrecognized escape sequence/i.test(err.message)
+          ) {
+            // Older ripgrep (< 14.0) rejects harmless ASCII punctuation identity escapes (`\/`, `\:`, etc.).
+            // Retry rg with context-aware sanitization first; only fall back to Node if rg still rejects
+            // preserved safe identity escapes and the pattern has no genuinely invalid escapes (e.g. `\q`).
+            const analysis = analyzeRgIdentityEscapes(query.pattern);
+            if (analysis.sanitized !== query.pattern) {
+              try {
+                res = await runTextOrRegexWithRg(
+                  query,
+                  searchRoot,
+                  baseCwd,
+                  budget,
+                  analysis.sanitized,
+                );
+              } catch (retryErr) {
+                if (retryErr instanceof Error && retryErr.message.startsWith("rg spawn error:")) {
+                  res = await runTextOrRegexWithNode(query, searchRoot, baseCwd, budget);
+                } else if (
+                  retryErr instanceof Error &&
+                  /unrecognized escape sequence/i.test(retryErr.message) &&
+                  analysis.hasPreservedSafeIdentityEscape &&
+                  !analysis.hasUnknownEscape
+                ) {
+                  res = await runTextOrRegexWithNode(
+                    { ...query, pattern: analysis.sanitized },
+                    searchRoot,
+                    baseCwd,
+                    budget,
+                  );
+                } else {
+                  throw retryErr;
+                }
+              }
+            } else if (
+              analysis.hasPreservedSafeIdentityEscape &&
+              !analysis.hasUnknownEscape
+            ) {
+              res = await runTextOrRegexWithNode(query, searchRoot, baseCwd, budget);
+            } else {
+              throw err;
+            }
           } else {
             throw err;
           }
@@ -2667,7 +3132,23 @@ export async function runBatchSearch(
           charBudget,
           byteBudget,
         });
-        return budgeted ?? ex.text;
+        if (budgeted !== null) return budgeted;
+        if (ex.contentResult.contextLines > 0) {
+          const matchOnlyFiles: FileMatches[] = ex.contentResult.files
+            .map((fm) => ({
+              ...fm,
+              lines: fm.lines.filter((l) => l.isMatch),
+            }))
+            .filter((fm) => fm.lines.length > 0);
+          if (matchOnlyFiles.length > 0) {
+            return `${ex.header}\n${formatFileMatches(
+              matchOnlyFiles,
+              ex.contentResult.totalMatches,
+              ex.contentResult.truncated,
+            )}`;
+          }
+        }
+        return ex.text;
       });
     }
 
@@ -2750,11 +3231,6 @@ export async function runBatchSearch(
     text: renderWithOptionalTip(maxChars, maxBytes, wasTruncated),
     isError: false,
   };
-}
-
-function patternTargetsHidden(pattern: string): boolean {
-  const normalized = pattern.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
-  return /(?:^|[/,{])\.[^./]/.test(normalized);
 }
 
 function globTargetsDir(glob: string, dir: string): boolean {

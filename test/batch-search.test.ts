@@ -5,11 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
+  patternTargetsHiddenPath,
   runBatchSearch,
+  sanitizeRgIdentityEscapes,
   tokenizeArgs,
   validateReadonlyGitArgs,
 } from "../src/tools/batch-search.js";
+import { isRipgrepAvailable } from "../src/utils/exec-utils.js";
 import { globToRegExp, resolvePath, walkFiles } from "../src/utils/fs-utils.js";
+import { fuzzyScorePath, rankFuzzyPaths } from "../src/utils/fuzzy-match.js";
 
 describe("batch_search", () => {
   let tmpDir: string;
@@ -1268,6 +1272,60 @@ describe("batch_search", () => {
       assert.equal(fitRes.isError, false);
       assert.doesNotMatch(fitRes.text, /\(\+\d+ more match/);
       assert.match(fitRes.text, /\.\.\. \[truncated at 10 matches\]$/);
+
+      // 6. Tight budget with contextLines: 5 and maxResults: 1 NEVER emits orphan context lines without the match line
+      const ctxTightFile = path.join(budgetDir, "ctx-tight.ts");
+      await fs.writeFile(
+        ctxTightFile,
+        [
+          ...Array.from({ length: 6 }, (_, i) => `const preContextLine_${i} = "padding_context_before_${"x".repeat(24)}";`),
+          'export function targetValidationEntrypoint() { return "EXACT_MATCH_LINE"; }',
+          ...Array.from({ length: 6 }, (_, i) => `const postContextLine_${i} = "padding_context_after_${"y".repeat(24)}";`),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const tightCtxRes = await runBatchSearch({
+        cwd: budgetDir,
+        maxChars: 500,
+        queries: [
+          { type: "text", pattern: "padding_context_before", path: "ctx-tight.ts", maxResults: 2 },
+          { type: "text", pattern: "targetValidationEntrypoint", path: "ctx-tight.ts", contextLines: 5, maxResults: 1 },
+        ],
+      });
+      assert.equal(tightCtxRes.isError, false);
+      const q2Tight = tightCtxRes.text.split("\n\n")[1] ?? "";
+      assert.match(q2Tight, /7: export function targetValidationEntrypoint/);
+      assertNoOrphanContext(q2Tight, 5);
+
+      // 7. Hidden-dir glob parity (.github/**), glob fileType filter, fuzzy hidden/glob + minimal-span boundary ranking
+      await fs.mkdir(path.join(budgetDir, ".github", "workflows"), { recursive: true });
+      await fs.writeFile(path.join(budgetDir, ".github", "workflows", "ci.yml"), "runs-on: ubuntu-latest\n", "utf8");
+      await fs.writeFile(path.join(budgetDir, "u_long_irrelevant_prefix_user_service.ts"), "// svc\n", "utf8");
+      await fs.writeFile(path.join(budgetDir, "u_short_x_s_r_s_v_c.ts"), "// scattered\n", "utf8");
+
+      const rgHidden = await runBatchSearch({
+        cwd: budgetDir,
+        queries: [
+          { type: "text", pattern: "ubuntu-latest", glob: ".github/**" },
+          { type: "glob", pattern: "**/*", path: "four", fileType: "json" },
+          { type: "fuzzy", pattern: ".github/ci" },
+          { type: "fuzzy", pattern: "usrsvc", fileType: "ts" },
+        ],
+      });
+      const nodeHidden = await runBatchSearch(
+        {
+          cwd: budgetDir,
+          queries: [{ type: "text", pattern: "ubuntu-latest", glob: ".github/**" }],
+        },
+        { forceNodeFallback: true },
+      );
+      const hSecs = rgHidden.text.split("\n\n");
+      assert.match(hSecs[0]!, /\.github\/workflows\/ci\.yml/);
+      assert.equal(hSecs[0], nodeHidden.text);
+      assert.match(hSecs[1]!, /\(no files matched\)/);
+      assert.match(hSecs[2]!, /\.github\/workflows\/ci\.yml/);
+      const fuzzyRankLines = hSecs[3]!.split("\n").slice(1);
+      assert.equal(fuzzyRankLines[0], "u_long_irrelevant_prefix_user_service.ts");
     } finally {
       await fs.rm(budgetDir, { recursive: true, force: true });
     }
@@ -1852,6 +1910,277 @@ describe("batch_search", () => {
       }
     } finally {
       await fs.rm(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses context-aware sanitizeRgIdentityEscapes, preserves rg 14+ regex semantics, and rejects invalid escapes like \\q", async () => {
+    // 1. Unit tests for context-aware sanitizeRgIdentityEscapes
+    // Preserves `\#` in `(?x)` extended mode (including scoped `(?x:...)` and `((?x)...)`),
+    // while sanitizing `\#` outside `(?x)` or after `(?-x)`.
+    assert.equal(sanitizeRgIdentityEscapes("(?x)foo\\#bar"), "(?x)foo\\#bar");
+    assert.equal(sanitizeRgIdentityEscapes("(?x)foo\\#bar\n"), "(?x)foo\\#bar\n");
+    assert.equal(sanitizeRgIdentityEscapes("(?x)[a\\#b]"), "(?x)[a\\#b]");
+    assert.equal(sanitizeRgIdentityEscapes("(?x:foo\\#bar)\\#baz"), "(?x:foo\\#bar)#baz");
+    assert.equal(sanitizeRgIdentityEscapes("((?x)foo\\#bar)\\#baz"), "((?x)foo\\#bar)#baz");
+    assert.equal(sanitizeRgIdentityEscapes("(?x)(?-x)foo\\#bar"), "(?x)(?-x)foo#bar");
+    assert.equal(sanitizeRgIdentityEscapes("(?x)foo#(?-x)\nbar\\#baz"), "(?x)foo#(?-x)\nbar\\#baz");
+
+    // Preserves `\:`, `\~`, `\&`, and class meta escapes inside `[...]` (including nested classes),
+    // while sanitizing safe punctuation escapes outside `[...]`.
+    assert.equal(sanitizeRgIdentityEscapes("[[\\:alpha\\:]]"), "[[\\:alpha\\:]]");
+    assert.equal(sanitizeRgIdentityEscapes("[a\\~\\~b]"), "[a\\~\\~b]");
+    assert.equal(sanitizeRgIdentityEscapes("[a\\&\\&b]"), "[a\\&\\&b]");
+    assert.equal(sanitizeRgIdentityEscapes("[a\\-z\\]\\\\\\^]"), "[a\\-z\\]\\\\\\^]");
+    assert.equal(sanitizeRgIdentityEscapes("foo\\/bar"), "foo/bar");
+    assert.equal(sanitizeRgIdentityEscapes("foo\\:bar"), "foo:bar");
+    assert.equal(sanitizeRgIdentityEscapes("foo\\#bar"), "foo#bar");
+    assert.equal(sanitizeRgIdentityEscapes("foo\\~bar"), "foo~bar");
+    assert.equal(sanitizeRgIdentityEscapes("[]a]\\:"), "[]a]:");
+    assert.equal(sanitizeRgIdentityEscapes("[^]a]\\:"), "[^]a]:");
+    assert.equal(sanitizeRgIdentityEscapes("[[:alpha:]]\\:"), "[[:alpha:]]:");
+    assert.equal(sanitizeRgIdentityEscapes("\\\\:"), "\\\\:");
+
+    // Never strips unknown letter escapes (`\q`) or word-boundary escapes (`\<`, `\>`)
+    assert.equal(sanitizeRgIdentityEscapes("foo\\qbar"), "foo\\qbar");
+    assert.equal(sanitizeRgIdentityEscapes("\\<foo\\>"), "\\<foo\\>");
+
+    // 2. End-to-end verification with real ripgrep
+    if (await isRipgrepAvailable()) {
+      const rgVerOut = execFileSync("rg", ["--version"], { encoding: "utf8" });
+      const rgMajor = Number(rgVerOut.match(/ripgrep\s+(\d+)\./)?.[1] ?? "0");
+      const escDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rg-esc-"));
+      try {
+        await fs.writeFile(
+          path.join(escDir, "sample.txt"),
+          ["foo#bar", "foo", "z", ":", "a", "~", "b", "fooqbar", "foo/barqbaz"].join("\n") + "\n",
+          "utf8",
+        );
+        const res = await runBatchSearch({
+          cwd: escDir,
+          queries: [
+            { type: "regex", pattern: "(?x)foo\\#bar" },
+            { type: "regex", pattern: "(?x)foo\\#bar\n" },
+            { type: "regex", pattern: "[a\\~\\~b]" },
+            { type: "regex", pattern: "foo\\qbar" },
+            { type: "regex", pattern: "foo\\/bar\\qbaz" },
+          ],
+        });
+        assert.equal(res.isError, false);
+        const secs = res.text.split(/\n\n(?=## Query \d+ \[)/);
+        // Q1 & Q2: `(?x)foo\#bar` matches literal `foo#bar` and NEVER turns `#bar` into a comment matching `foo`
+        assert.match(secs[0]!, /1: foo#bar/);
+        assert.doesNotMatch(secs[0]!, /2: foo/);
+        assert.doesNotMatch(secs[0]!, /ERROR:/);
+        assert.match(secs[1]!, /1: foo#bar/);
+        assert.doesNotMatch(secs[1]!, /2: foo/);
+        // Q3: `[a\~\~b]` preserves literal `~` (does NOT turn into symmetric difference `~~`)
+        assert.match(secs[2]!, /5: a/);
+        assert.match(secs[2]!, /6: ~/);
+        assert.match(secs[2]!, /7: b/);
+        // Q4 & Q5: invalid `\q` escape returns rg's real regex error and NEVER matches `fooqbar` / `foo/barqbaz`
+        assert.match(secs[3]!, /ERROR:.*unrecognized escape sequence/i);
+        assert.doesNotMatch(secs[3]!, /fooqbar/);
+        assert.match(secs[4]!, /ERROR:.*unrecognized escape sequence/i);
+        assert.doesNotMatch(secs[4]!, /foo\/barqbaz/);
+
+        if (rgMajor >= 14) {
+          const posixRes = await runBatchSearch({
+            cwd: escDir,
+            queries: [{ type: "regex", pattern: "[[\\:alpha\\:]]" }],
+          });
+          assert.equal(posixRes.isError, false);
+          // Matches literal `:` (and chars a,l,p,h) — must NOT turn into `[[:alpha:]]` matching `z`
+          assert.match(posixRes.text, /4: :/);
+          assert.doesNotMatch(posixRes.text, /3: z/);
+        }
+      } finally {
+        await fs.rm(escDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("enforces --hidden and DEFAULT_IGNORE_DIRS parity across rg/Node and handles whitespace-bounded fuzzy hidden paths", async () => {
+    assert.equal(patternTargetsHiddenPath(".github ci"), true);
+    assert.equal(patternTargetsHiddenPath("ci .github"), true);
+    assert.equal(patternTargetsHiddenPath("../.github"), true);
+    assert.equal(patternTargetsHiddenPath("../src"), false);
+    assert.equal(patternTargetsHiddenPath("./**/*.ts"), false);
+    assert.equal(patternTargetsHiddenPath("foo . bar"), false);
+
+    const hiddenDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-hidden-parity-"));
+    try {
+      const files: Record<string, string> = {
+        ".github/.env": "SECRET_PARITY=from_github\n",
+        ".github/workflows/ci.yml": "runs-on: ubuntu-latest\n",
+        ".cache/.env": "SECRET_PARITY=from_cache\n",
+        ".idea/.env": "SECRET_PARITY=from_idea\n",
+        ".pytest_cache/.env": "SECRET_PARITY=from_pytest\n",
+        "src/.env": "SECRET_PARITY=from_src\n",
+      };
+      for (const [rel, content] of Object.entries(files)) {
+        const abs = path.join(hiddenDir, rel);
+        await fs.mkdir(path.dirname(abs), { recursive: true });
+        await fs.writeFile(abs, content, "utf8");
+      }
+
+      const parityQueries = [
+        { type: "text" as const, pattern: "SECRET_PARITY", path: ".github" },
+        { type: "text" as const, pattern: "SECRET_PARITY", glob: "**/.env" },
+        { type: "text" as const, pattern: "SECRET_PARITY", glob: ".*/**" },
+        { type: "text" as const, pattern: "SECRET_PARITY", path: ".cache" },
+        { type: "text" as const, pattern: "SECRET_PARITY", glob: ".idea/**" },
+      ];
+      const rgRes = await runBatchSearch({ cwd: hiddenDir, queries: parityQueries });
+      const nodeRes = await runBatchSearch(
+        { cwd: hiddenDir, queries: parityQueries },
+        { forceNodeFallback: true },
+      );
+      assert.equal(rgRes.isError, false);
+      assert.equal(nodeRes.isError, false);
+      assert.equal(rgRes.text, nodeRes.text, "rg and Node fallback must match 100% on hidden paths & ignore dirs");
+
+      const secs = rgRes.text.split("\n\n");
+      // Q1: `path: ".github"` finds `.github/.env`
+      assert.match(secs[0]!, /\.github\/\.env/);
+      // Q2: `glob: "**/.env"` finds `.github/.env` and `src/.env` without leaking `.cache`/`.idea`/`.pytest_cache`
+      assert.match(secs[1]!, /\.github\/\.env/);
+      assert.match(secs[1]!, /src\/\.env/);
+      assert.doesNotMatch(secs[1]!, /\.cache\/\.env/);
+      assert.doesNotMatch(secs[1]!, /\.idea\/\.env/);
+      assert.doesNotMatch(secs[1]!, /\.pytest_cache\/\.env/);
+      // Q3: `glob: ".*/**"` finds `.github/.env` without leaking `.cache`/`.idea`
+      assert.match(secs[2]!, /\.github\/\.env/);
+      assert.doesNotMatch(secs[2]!, /\.cache\/\.env/);
+      assert.doesNotMatch(secs[2]!, /\.idea\/\.env/);
+      // Q4 & Q5: explicit `path: ".cache"` and `glob: ".idea/**"` remain searchable
+      assert.match(secs[3]!, /\.cache\/\.env/);
+      assert.match(secs[4]!, /\.idea\/\.env/);
+      assert.doesNotMatch(secs[4]!, /\.cache\/\.env/);
+
+      // Fuzzy queries with whitespace-separated hidden tokens match in either token order
+      const fuzzyRes = await runBatchSearch({
+        cwd: hiddenDir,
+        queries: [
+          { type: "fuzzy", pattern: ".github ci" },
+          { type: "fuzzy", pattern: "ci .github" },
+        ],
+      });
+      assert.equal(fuzzyRes.isError, false);
+      const fSecs = fuzzyRes.text.split("\n\n");
+      assert.match(fSecs[0]!, /\.github\/workflows\/ci\.yml/);
+      assert.match(fSecs[1]!, /\.github\/workflows\/ci\.yml/);
+    } finally {
+      await fs.rm(hiddenDir, { recursive: true, force: true });
+    }
+  });
+
+  it("ranks exact contiguous fuzzy matches strictly above gapped matches and scans deep repeated-char paths", () => {
+    // 1. Exact contiguous path match beats gapped start-of-string match
+    const exactPathScore = fuzzyScorePath("utils/auth", "packages/backend/src/utils/auth.ts");
+    const gappedPathScore = fuzzyScorePath("utils/auth", "utils_x/auth.ts");
+    assert.ok(
+      exactPathScore > gappedPathScore,
+      `Expected contiguous (${exactPathScore}) > gapped (${gappedPathScore})`,
+    );
+    const rankedPath = rankFuzzyPaths(
+      "utils/auth",
+      ["utils_x/auth.ts", "packages/backend/src/utils/auth.ts"],
+      5,
+    );
+    assert.equal(rankedPath.matches[0]?.path, "packages/backend/src/utils/auth.ts");
+
+    // 2. Exact contiguous basename match beats gapped start-of-basename match
+    const exactBaseScore = fuzzyScorePath("server", "app_my_api_http_server.ts");
+    const gappedBaseScore = fuzzyScorePath("server", "serve_r.ts");
+    assert.ok(
+      exactBaseScore > gappedBaseScore,
+      `Expected contiguous (${exactBaseScore}) > gapped (${gappedBaseScore})`,
+    );
+    const rankedBase = rankFuzzyPaths(
+      "server",
+      ["serve_r.ts", "app_my_api_http_server.ts"],
+      5,
+    );
+    assert.equal(rankedBase.matches[0]?.path, "app_my_api_http_server.ts");
+
+    // 3. Deep monorepo path with >12 repeated starting letters still discovers optimal late start
+    const deepExact = "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/auth_service.ts";
+    const scattered = "a_u_t_h_s_v_c.ts";
+    const rankedDeep = rankFuzzyPaths("authsvc", [scattered, deepExact], 5);
+    assert.equal(rankedDeep.matches[0]?.path, deepExact);
+  });
+
+  it("never emits orphan pre-context lines without a match line under tight maxChars: 500 across 4 contextLines: 10 queries", async () => {
+    const tightDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-tight-ctx10-"));
+    try {
+      const lines = [
+        ...Array.from({ length: 12 }, (_, i) => `const pre_${i} = "pre_context_padding_${"a".repeat(28)}";`),
+        'export function alphaTargetEntry() { return "MATCH_ALPHA"; }',
+        ...Array.from({ length: 12 }, (_, i) => `const mid_${i} = "mid_context_padding_${"b".repeat(28)}";`),
+        'export function betaTargetEntry() { return "MATCH_BETA"; }',
+        ...Array.from({ length: 12 }, (_, i) => `const post_${i} = "post_context_padding_${"c".repeat(28)}";`),
+        'export function gammaTargetEntry() { return "MATCH_GAMMA"; }',
+        ...Array.from({ length: 12 }, (_, i) => `const tail_${i} = "tail_context_padding_${"d".repeat(28)}";`),
+        'export function deltaTargetEntry() { return "MATCH_DELTA"; }',
+        ...Array.from({ length: 12 }, (_, i) => `const end_${i} = "end_context_padding_${"e".repeat(28)}";`),
+      ];
+      await fs.writeFile(path.join(tightDir, "ctx10.ts"), lines.join("\n") + "\n", "utf8");
+      await fs.writeFile(path.join(tightDir, "s.ts"), "export const X = 1;\n", "utf8");
+
+      const assertNoOrphanSections = (text: string) => {
+        assert.ok(text.length <= 500, `Expected <= 500 chars, got ${text.length}:\n${text}`);
+        assert.ok(Buffer.byteLength(text, "utf8") <= 8_800);
+        for (const sec of text.split("\n\n")) {
+          const hasContextLine = /^\s+\d+- /m.test(sec);
+          const hasMatchLine = /^\s+\d+: /m.test(sec);
+          assert.ok(
+            !hasContextLine || hasMatchLine,
+            `Found orphan context line without a ':' match line:\n${sec}`,
+          );
+        }
+      };
+
+      for (const forceNodeFallback of [false, true]) {
+        // Case A: 4 contextLines: 10, maxResults: 1 queries sharing maxChars: 500
+        const res4 = await runBatchSearch(
+          {
+            cwd: tightDir,
+            maxChars: 500,
+            queries: [
+              { type: "text", pattern: "alphaTargetEntry", path: "ctx10.ts", contextLines: 10, maxResults: 1 },
+              { type: "text", pattern: "betaTargetEntry", path: "ctx10.ts", contextLines: 10, maxResults: 1 },
+              { type: "text", pattern: "gammaTargetEntry", path: "ctx10.ts", contextLines: 10, maxResults: 1 },
+              { type: "text", pattern: "deltaTargetEntry", path: "ctx10.ts", contextLines: 10, maxResults: 1 },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(res4.isError, false);
+        assertNoOrphanSections(res4.text);
+
+        // Case B: 1 tiny query + 3 contextLines: 10, maxResults: 1 queries (~140-170 char budget band each)
+        const resBand = await runBatchSearch(
+          {
+            cwd: tightDir,
+            maxChars: 500,
+            queries: [
+              { type: "text", pattern: "X", path: "s.ts", maxResults: 1 },
+              { type: "text", pattern: "alphaTargetEntry", path: "ctx10.ts", contextLines: 10, maxResults: 1 },
+              { type: "text", pattern: "betaTargetEntry", path: "ctx10.ts", contextLines: 10, maxResults: 1 },
+              { type: "text", pattern: "gammaTargetEntry", path: "ctx10.ts", contextLines: 10, maxResults: 1 },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(resBand.isError, false);
+        assertNoOrphanSections(resBand.text);
+        const bandSecs = resBand.text.split("\n\n");
+        for (let i = 1; i <= 3; i++) {
+          assert.match(bandSecs[i]!, /^\s+\d+: /m, `Expected match line in Query ${i + 1}:\n${bandSecs[i]}`);
+        }
+      }
+    } finally {
+      await fs.rm(tightDir, { recursive: true, force: true });
     }
   });
 });
