@@ -11254,12 +11254,13 @@ function formatCliUsage() {
     "  slice   | read_slices   <path:start-end,...> [--outline <file>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
     "  search  | batch_search  [--text <p>] [--regex <p>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
     "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
-    "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>]",
+    "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
     "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
-    "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
-    "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] --from-file <edits.json> | --json '<json>' | --stdin",
+    "  check   | run_checks    <cmd...> [--compact|--full] [--output-mode compact|full] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
+    "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>]",
+    "                          [--verify-timeout <sec>] [--max-verify-chars <N>] --from-file <edits.json> | --json '<json>' | --stdin",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
     "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
@@ -11340,6 +11341,10 @@ async function readStdinText(stream, explicitStdin) {
         if (totalBytes === 0) {
           if (typeof stream.pause === "function") {
             stream.pause();
+          }
+          const maybeUnref = stream.unref;
+          if (typeof maybeUnref === "function") {
+            maybeUnref.call(stream);
           }
           finish("");
         }
@@ -11490,6 +11495,9 @@ function parseToolFlags(tool, rawArgs) {
   };
   let pendingMods = {};
   let pendingType;
+  let dashDashMods = {};
+  let dashDashType;
+  let dashDashConsumed = false;
   const pushScopedQuery = (base, explicitType) => {
     const idx = opts.searchQueries.length;
     opts.searchQueries.push(applySearchModifiers(base, pendingMods));
@@ -11504,8 +11512,15 @@ function parseToolFlags(tool, rawArgs) {
     const rawArg = rawArgs[i];
     if (afterDoubleDash) {
       if (tool === "batch_search") {
-        const explicit = pendingType !== void 0;
-        pushScopedQuery({ type: pendingType ?? "text", pattern: rawArg }, explicit);
+        dashDashConsumed = true;
+        const explicit = dashDashType !== void 0;
+        const idx = opts.searchQueries.length;
+        opts.searchQueries.push(
+          applySearchModifiers({ type: dashDashType ?? "text", pattern: rawArg }, dashDashMods)
+        );
+        if (!explicit) {
+          opts.implicitTypeQueryIndices.add(idx);
+        }
       } else {
         opts.positionals.push(rawArg);
       }
@@ -11513,6 +11528,10 @@ function parseToolFlags(tool, rawArgs) {
     }
     if (rawArg === "--") {
       afterDoubleDash = true;
+      dashDashType = pendingType;
+      dashDashMods = pendingMods;
+      pendingType = void 0;
+      pendingMods = {};
       continue;
     }
     let arg = rawArg;
@@ -11621,7 +11640,7 @@ function parseToolFlags(tool, rawArgs) {
         continue;
       }
       if (arg === "--output-mode") {
-        const mode = consumeValue();
+        const mode = consumeValue().trim().toLowerCase();
         if (mode !== "content" && mode !== "files_with_matches" && mode !== "count") {
           throw new Error(`Invalid --output-mode: ${mode}`);
         }
@@ -11629,7 +11648,7 @@ function parseToolFlags(tool, rawArgs) {
         continue;
       }
       if (arg === "--sort-by") {
-        const sortBy = consumeValue();
+        const sortBy = consumeValue().trim().toLowerCase();
         if (sortBy !== "path" && sortBy !== "mtime") {
           throw new Error(`Invalid --sort-by: ${sortBy}`);
         }
@@ -11667,7 +11686,7 @@ function parseToolFlags(tool, rawArgs) {
         continue;
       }
       if (arg === "--output-mode") {
-        const mode = consumeValue();
+        const mode = consumeValue().trim().toLowerCase();
         if (mode !== "compact" && mode !== "full") {
           throw new Error(`Invalid --output-mode for check: ${mode}`);
         }
@@ -11720,8 +11739,8 @@ function parseToolFlags(tool, rawArgs) {
       opts.positionals.push(rawArg);
     }
   }
-  opts.trailingSearchType = pendingType;
-  opts.trailingSearchMods = pendingMods;
+  opts.trailingSearchType = afterDoubleDash && !dashDashConsumed ? dashDashType : pendingType;
+  opts.trailingSearchMods = afterDoubleDash && !dashDashConsumed ? dashDashMods : pendingMods;
   return opts;
 }
 async function runAgyFastCli(argv, io = {}) {
@@ -11756,6 +11775,10 @@ async function runAgyFastCli(argv, io = {}) {
     stdout.write(`${formatCliUsage()}
 `);
     return 0;
+  }
+  if (opts.cwd !== void 0 && !opts.cwd.trim()) {
+    stderr.write("Error: '--cwd' must be a non-empty directory path.\n");
+    return 1;
   }
   const hasShorthandArgs = opts.positionals.length > 0 || opts.searchQueries.length > 0 || opts.outlineFiles.length > 0 || opts.trailingSearchType !== void 0 || Object.keys(opts.trailingSearchMods).length > 0;
   let jsonInput = null;
@@ -11850,11 +11873,17 @@ async function runAgyFastCli(argv, io = {}) {
       const stdinText = (await readStdinText(stdin, opts.explicitStdin)).replace(/^\uFEFF/, "").trim();
       if (stdinText) {
         jsonInput = parseJsonPayload(stdinText, tool);
+      } else if (opts.explicitStdin) {
+        throw new Error("'--stdin' was specified but stdin is empty.");
       }
     }
   } catch (err) {
     stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}
 `);
+    return 1;
+  }
+  if (jsonInput && Object.prototype.hasOwnProperty.call(jsonInput, "cwd") && jsonInput.cwd !== void 0 && typeof jsonInput.cwd !== "string") {
+    stderr.write("Error: 'cwd' in JSON input must be a string.\n");
     return 1;
   }
   let result;
@@ -11990,10 +12019,41 @@ async function runAgyFastCli(argv, io = {}) {
 `);
   return shouldCliExitNonZero(tool, result) ? 1 : 0;
 }
+var GIT_QUERY_ERROR_LINE_RE = /^## Query \d+ \[git\] [^\n]*\nERROR: (?:Path does not exist:|Query 'pattern' must be |multiline must be |Invalid |Unsupported |Unterminated quote in git query|Empty git query\.|Git (?:query must start with |subcommand ')|Shell operator '|Flag '|Expected commit ref |Positional (?:branch|tag) argument|Mutating |Remote target '|git (?:query timed out|execution error:|exited with code )|fatal:|error:|usage: git |致命错误：|错误：|用法：git )/;
+var SLICE_VALID_BLOCK_RE = /\n--- L\d+-L\d+ \((?:of \d+|out of bounds; file has \d+ lines)\) ---/;
+function isOutlineOrSliceErrorSection(sec) {
+  if (/^## Outline: [^\n]*\nERROR: /.test(sec)) {
+    return true;
+  }
+  return /^## Slice: [^\n]*\nERROR: /.test(sec) && !SLICE_VALID_BLOCK_RE.test(sec);
+}
+function isBatchSearchErrorSection(sec) {
+  if (/^## Query \d+ \[git\] /.test(sec)) {
+    return GIT_QUERY_ERROR_LINE_RE.test(sec);
+  }
+  return /^## Query \d+ \[[^\n]*\nERROR: /.test(sec);
+}
 function shouldCliExitNonZero(tool, result) {
-  return result.isError || tool === "run_checks" && /^Checks:\s+\d+\/\d+\s+passed,\s+(?:[1-9]\d*\s+failed|[1-9]\d*\s+not run)\b/.test(
-    result.text
-  ) || tool === "apply_edits" && /(?:^|\n)Verify \[(?:FAIL|TIMEOUT|ERROR)\b/.test(result.text);
+  if (result.isError) return true;
+  if (tool === "run_checks") {
+    return /^Checks:\s+\d+\/\d+\s+passed,\s+(?:[1-9]\d*\s+failed|[1-9]\d*\s+not run)\b/.test(
+      result.text
+    );
+  }
+  if (tool === "apply_edits") {
+    return /(?:^|\n)Verify \[(?:FAIL|TIMEOUT|ERROR)\b/.test(result.text);
+  }
+  if (tool === "quick_outline" || tool === "read_slices") {
+    const sections = result.text.split(/(?=(?:^|\n)## (?:Outline|Slice): )/).map((s) => s.replace(/^\n+/, "")).filter((s) => /^## (?:Outline|Slice): /.test(s));
+    if (sections.length === 0) return false;
+    return sections.every(isOutlineOrSliceErrorSection);
+  }
+  if (tool === "batch_search") {
+    const sections = result.text.split(/(?=(?:^|\n)## Query \d+ \[)/).map((s) => s.replace(/^\n+/, "")).filter((s) => /^## Query \d+ \[/.test(s));
+    if (sections.length === 0) return false;
+    return sections.every(isBatchSearchErrorSection);
+  }
+  return false;
 }
 
 // src/mcp-server-core.ts

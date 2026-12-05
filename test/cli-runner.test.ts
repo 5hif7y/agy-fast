@@ -1,6 +1,6 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -602,5 +602,333 @@ describe("agy-fast --cli direct runner", () => {
     assert.equal(unknownSlice.code, 1);
     assert.match(unknownSlice.stderr, /Unknown option '--definitely-unknown' for 'read_slices'\. Valid flags:/);
     assert.doesNotMatch(unknownSlice.stderr, /Pass .* instead|Use --outline/);
+  });
+
+  it("hardens usage text, '--' modifiers/mixed flags, cwd/stdin validation, and all-error exit codes", async () => {
+    // 1. Usage advertises complete flags including --output-mode, --verify-timeout, --max-verify-chars, --context <0..10>
+    const helpRes = await runCliSubprocess(["--help"], { cwd: tmpDir });
+    assert.equal(helpRes.code, 0);
+    assert.match(helpRes.stdout, /--file\|--from-file <p>/);
+    assert.match(helpRes.stdout, /--context <0\.\.10>/);
+    assert.match(helpRes.stdout, /--output-mode compact\|full/);
+    assert.match(helpRes.stdout, /--verify-timeout <sec>/);
+    assert.match(helpRes.stdout, /--max-verify-chars <N>/);
+
+    // 2. Multiple post-'--' patterns retain preceding --type and --path modifiers
+    const ddDir = path.join(tmpDir, "dd-scope");
+    await fs.mkdir(ddDir, { recursive: true });
+    await fs.writeFile(
+      path.join(ddDir, "opts.ts"),
+      "export const f1 = '--first-flag';\nexport const f2 = '--second-flag';\n",
+      "utf8",
+    );
+    const multiDashRes = await runCliSubprocess(
+      ["search", "--path=dd-scope", "--type=regex", "--", "--first-fl[a]g", "--second-fl[a]g"],
+      { cwd: tmpDir },
+    );
+    assert.equal(multiDashRes.code, 0, multiDashRes.stderr);
+    assert.match(multiDashRes.stdout, /Query 1 \[regex\] --first-fl\[a\]g \(in dd-scope\)/);
+    assert.match(multiDashRes.stdout, /Query 2 \[regex\] --second-fl\[a\]g \(in dd-scope\)/);
+    assert.match(multiDashRes.stdout, /f1 = '--first-flag'/);
+    assert.match(multiDashRes.stdout, /f2 = '--second-flag'/);
+
+    // Trailing '--' with no post-'--' args must NOT drop preceding modifiers (rejects mixed JSON + shorthand!)
+    const searchPayloadPath = path.join(tmpDir, "dash-mixed-search.json");
+    await fs.writeFile(
+      searchPayloadPath,
+      JSON.stringify({ queries: [{ type: "text", pattern: "multiply", path: "src" }] }),
+      "utf8",
+    );
+    const mixedPathDash = await runCliSubprocess(
+      ["search", "--from-file", searchPayloadPath, "--path", "src", "--"],
+      { cwd: tmpDir },
+    );
+    assert.equal(mixedPathDash.code, 1);
+    assert.match(mixedPathDash.stderr, /Cannot combine JSON input/);
+
+    const mixedTypeDash = await runCliSubprocess(
+      ["search", "--from-file", searchPayloadPath, "--type", "regex", "--"],
+      { cwd: tmpDir },
+    );
+    assert.equal(mixedTypeDash.code, 1);
+    assert.match(mixedTypeDash.stderr, /Cannot combine JSON input/);
+
+    // Trailing modifier before bare '--' still applies to earlier shorthand query
+    const trailingModDash = await runCliSubprocess(
+      ["search", "--text", "multiply", "--path", "src", "--"],
+      { cwd: tmpDir },
+    );
+    assert.equal(trailingModDash.code, 0, trailingModDash.stderr);
+    assert.match(trailingModDash.stdout, /Query 1 \[text\] multiply \(in src\)/);
+    assert.match(trailingModDash.stdout, /src\/math\.ts/);
+
+    // Case-insensitive/trimmed --output-mode and --sort-by
+    const caseSearch = await runCliSubprocess(
+      ["search", "--path", "src", "--output-mode", " COUNT ", "--sort-by", " MTIME ", "--text", "multiply"],
+      { cwd: tmpDir },
+    );
+    assert.equal(caseSearch.code, 0, caseSearch.stderr);
+    assert.match(caseSearch.stdout, /src\/math\.ts: 1 matching lines/);
+
+    const caseCheck = await runCliSubprocess(
+      ["check", "--output-mode", " FULL ", "node -e \"console.log('CASE_FULL_OK')\""],
+      { cwd: tmpDir },
+    );
+    assert.equal(caseCheck.code, 0, caseCheck.stderr);
+    assert.match(caseCheck.stdout, /CASE_FULL_OK/);
+
+    // 3. Reject non-string jsonInput.cwd, blank --cwd, and empty explicit --stdin
+    const badJsonCwdNum = await runCliSubprocess(
+      ["edit", "--json", JSON.stringify({ cwd: 123, edits: [] })],
+      { cwd: tmpDir },
+    );
+    assert.equal(badJsonCwdNum.code, 1);
+    assert.match(badJsonCwdNum.stderr, /'cwd' in JSON input must be a string/);
+
+    const badJsonCwdNull = await runCliSubprocess(
+      ["search", "--json", JSON.stringify({ cwd: null, queries: [{ type: "text", pattern: "add" }] })],
+      { cwd: tmpDir },
+    );
+    assert.equal(badJsonCwdNull.code, 1);
+    assert.match(badJsonCwdNull.stderr, /'cwd' in JSON input must be a string/);
+
+    const blankCwdFlag = await runCliSubprocess(
+      ["search", "--cwd", "   ", "--text", "add"],
+      { cwd: tmpDir },
+    );
+    assert.equal(blankCwdFlag.code, 1);
+    assert.match(blankCwdFlag.stderr, /'--cwd' must be a non-empty directory path/);
+
+    const emptyExplicitStdin = await runCliSubprocess(["search", "--stdin"], {
+      cwd: tmpDir,
+      stdin: "",
+    });
+    assert.equal(emptyExplicitStdin.code, 1);
+    assert.match(emptyExplicitStdin.stderr, /'--stdin' was specified but stdin is empty/);
+
+    // Open real OS stdin pipe with no args or EOF still exits cleanly after the 500ms guard
+    const startedOpenPipeAt = Date.now();
+    const openPipeSearch = await runCliSubprocess(["search"], {
+      cwd: tmpDir,
+      closeStdin: false,
+    });
+    assert.equal(openPipeSearch.code, 1);
+    assert.match(openPipeSearch.stderr, /requires at least one query/);
+    assert.ok(Date.now() - startedOpenPipeAt < 3000);
+
+    // 4. All-error outline / slice (including existing file with all-invalid ranges) / search (including unknown query type) exit 1; partial success exits 0
+    const allErrOutline = await runCliSubprocess(["outline", "no-such-file.ts"], { cwd: tmpDir });
+    assert.equal(allErrOutline.code, 1);
+    assert.match(allErrOutline.stdout, /## Outline: no-such-file\.ts\nERROR:/);
+
+    const partialOutline = await runCliSubprocess(
+      ["outline", "src/math.ts", "no-such-file.ts"],
+      { cwd: tmpDir },
+    );
+    assert.equal(partialOutline.code, 0, partialOutline.stderr);
+    assert.match(partialOutline.stdout, /\[function\] add/);
+    assert.match(partialOutline.stdout, /ERROR:/);
+
+    const allErrSlice = await runCliSubprocess(["slice", "no-such-file.ts:1-5"], { cwd: tmpDir });
+    assert.equal(allErrSlice.code, 1);
+    assert.match(allErrSlice.stdout, /## Slice: no-such-file\.ts\nERROR:/);
+
+    const invalidRangeExistingFile = await runCliSubprocess(["slice", "src/math.ts:6-2"], {
+      cwd: tmpDir,
+    });
+    assert.equal(invalidRangeExistingFile.code, 1);
+    assert.match(invalidRangeExistingFile.stdout, /## Slice: src\/math\.ts \(\d+ lines\)\nERROR: startLine \(6\) > endLine \(2\)/);
+
+    const allInvalidRangesJson = await runCliSubprocess(
+      [
+        "slice",
+        "--json",
+        JSON.stringify({ slices: [{ path: "src/math.ts", ranges: [[6, 2], ["bad", "x"]] }] }),
+      ],
+      { cwd: tmpDir },
+    );
+    assert.equal(allInvalidRangesJson.code, 1);
+    assert.match(allInvalidRangesJson.stdout, /ERROR: startLine/);
+    assert.match(allInvalidRangesJson.stdout, /ERROR: invalid range/);
+
+    const partialRangeSlice = await runCliSubprocess(["slice", "src/math.ts:6-2,1-3"], {
+      cwd: tmpDir,
+    });
+    assert.equal(partialRangeSlice.code, 0, partialRangeSlice.stderr);
+    assert.match(partialRangeSlice.stdout, /ERROR: startLine/);
+    assert.match(partialRangeSlice.stdout, /--- L1-L3 \(of \d+\) ---/);
+
+    const partialSliceWithOutline = await runCliSubprocess(
+      ["slice", "src/math.ts:6-2", "--outline", "src/greet.ts"],
+      { cwd: tmpDir },
+    );
+    assert.equal(partialSliceWithOutline.code, 0, partialSliceWithOutline.stderr);
+    assert.match(partialSliceWithOutline.stdout, /\[function\] greet/);
+
+    const allFailedSliceAndOutline = await runCliSubprocess(
+      ["slice", "src/math.ts:6-2", "--outline", "no-such-file.ts"],
+      { cwd: tmpDir },
+    );
+    assert.equal(allFailedSliceAndOutline.code, 1);
+
+    const oobSlice = await runCliSubprocess(["slice", "src/math.ts:99-100"], { cwd: tmpDir });
+    assert.equal(oobSlice.code, 0, oobSlice.stderr);
+    assert.match(oobSlice.stdout, /out of bounds/);
+
+    const allErrSearch = await runCliSubprocess(
+      ["search", "--path", "missing-dir", "--text", "alpha"],
+      { cwd: tmpDir },
+    );
+    assert.equal(allErrSearch.code, 1);
+    assert.match(allErrSearch.stdout, /## Query 1 \[text\] alpha \(in missing-dir\)\nERROR:/);
+
+    const bogusTypeSearch = await runCliSubprocess(
+      ["search", "--json", JSON.stringify({ queries: [{ type: "bogus", pattern: "foo" }] })],
+      { cwd: tmpDir },
+    );
+    assert.equal(bogusTypeSearch.code, 1);
+    assert.match(bogusTypeSearch.stdout, /## Query 1 \[bogus\] foo\nERROR: Unsupported query type: bogus/);
+
+    const partialBogusSearch = await runCliSubprocess(
+      [
+        "search",
+        "--json",
+        JSON.stringify({
+          queries: [
+            { type: "bogus", pattern: "foo" },
+            { type: "text", pattern: "multiply", path: "src" },
+          ],
+        }),
+      ],
+      { cwd: tmpDir },
+    );
+    assert.equal(partialBogusSearch.code, 0, partialBogusSearch.stderr);
+    assert.match(partialBogusSearch.stdout, /src\/math\.ts/);
+
+    const noMatchSearch = await runCliSubprocess(
+      ["search", "--path", "src", "--text", "NEVER_EXISTS_XYZ_123"],
+      { cwd: tmpDir },
+    );
+    assert.equal(noMatchSearch.code, 0, noMatchSearch.stderr);
+  });
+
+  it("exits non-zero on real [git] validation/exec errors while preserving commit-subject false-positive guard", async () => {
+    const gitPushRes = await runCliSubprocess(["search", "--git", "push"], { cwd: tmpDir });
+    assert.equal(gitPushRes.code, 1);
+    assert.match(
+      gitPushRes.stdout,
+      /## Query 1 \[git\] push\nERROR: Git subcommand 'push' is not allowed/,
+    );
+
+    const gitQuoteRes = await runCliSubprocess(["search", "--git", 'log "unterminated'], {
+      cwd: tmpDir,
+    });
+    assert.equal(gitQuoteRes.code, 1);
+    assert.match(gitQuoteRes.stdout, /ERROR: Unterminated quote in git query/);
+
+    const gitEmptyRes = await runCliSubprocess(["search", "--git", "   "], { cwd: tmpDir });
+    assert.equal(gitEmptyRes.code, 1);
+    assert.match(gitEmptyRes.stdout, /ERROR: Empty git query\./);
+
+    const gitLeadFlagRes = await runCliSubprocess(["search", "--git", "-c core.pager=sh status"], {
+      cwd: tmpDir,
+    });
+    assert.equal(gitLeadFlagRes.code, 1);
+    assert.match(gitLeadFlagRes.stdout, /ERROR: Git query must start with a read-only subcommand/);
+
+    const gitShellOpRes = await runCliSubprocess(["search", "--git", "status && diff"], {
+      cwd: tmpDir,
+    });
+    assert.equal(gitShellOpRes.code, 1);
+    assert.match(gitShellOpRes.stdout, /ERROR: Shell operator '&&' is not supported/);
+
+    const gitBranchPosRes = await runCliSubprocess(["search", "--git", "branch new-branch"], {
+      cwd: tmpDir,
+    });
+    assert.equal(gitBranchPosRes.code, 1);
+    assert.match(gitBranchPosRes.stdout, /ERROR: Positional branch argument/);
+
+    // Real git repository: healthy commit subject starting with "ERROR: " exits 0, real git errors exit 1
+    const gitRepo = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-cli-git-"));
+    try {
+      execFileSync("git", ["init", "-q"], { cwd: gitRepo });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: gitRepo });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: gitRepo });
+      execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: gitRepo });
+      await fs.writeFile(path.join(gitRepo, "README.md"), "hello\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: gitRepo });
+      execFileSync("git", ["commit", "-q", "-m", "ERROR: retry handler"], { cwd: gitRepo });
+
+      const noisySubjectRes = await runCliSubprocess(
+        ["search", "--git", "log -n 1 --format=%s"],
+        { cwd: gitRepo },
+      );
+      assert.equal(noisySubjectRes.code, 0, noisySubjectRes.stderr);
+      assert.match(noisySubjectRes.stdout, /ERROR: retry handler/);
+
+      const blameUsageRes = await runCliSubprocess(["search", "--git", "blame"], { cwd: gitRepo });
+      assert.equal(blameUsageRes.code, 1);
+
+      const badGitFlagRes = await runCliSubprocess(
+        ["search", "--git", "log --definitely-not-a-git-flag"],
+        { cwd: gitRepo },
+      );
+      assert.equal(badGitFlagRes.code, 1);
+    } finally {
+      await fs.rm(gitRepo, { recursive: true, force: true });
+    }
+
+    // Comprehensive unit coverage of every [git] error prefix in batch-search.ts
+    const realGitErrors = [
+      "Git subcommand 'push' is not allowed in batch_search",
+      "Unterminated quote in git query",
+      "Empty git query. Example: 'status --short' or 'log -n 5 --oneline'",
+      "Git query must start with a read-only subcommand (got '-c')",
+      "Shell operator '&&' is not supported in git queries",
+      "Expected commit ref after commit filter flag (got '-D')",
+      "Remote target 'https://example.com/repo.git' must be a configured remote name",
+      "Flag '-v' is not allowed in read-only git status query",
+      "Positional branch argument 'evil' is only allowed with --list in read-only mode",
+      "Positional tag arguments are only allowed with --list in read-only mode",
+      "Mutating git remote subcommand 'add' is not allowed",
+      "usage: git blame [<options>]",
+      "Path does not exist: missing-subdir",
+      "git query timed out",
+      "git execution error: spawn git ENOENT",
+      "git exited with code 128",
+      "fatal: bad revision 'nope'",
+      "error: unknown switch 'x'",
+      "Query 'pattern' must be a non-empty string",
+      "multiline must be a boolean",
+      "Invalid outputMode",
+      "Unsupported query type: bogus",
+    ];
+    for (const msg of realGitErrors) {
+      assert.equal(
+        shouldCliExitNonZero("batch_search", {
+          text: `## Query 1 [git] test\nERROR: ${msg}`,
+          isError: false,
+        }),
+        true,
+        `Expected shouldCliExitNonZero=true for: ${msg}`,
+      );
+    }
+
+    for (const subject of [
+      "ERROR: something",
+      "ERROR: retry handler",
+      "ERROR: simulate noisy commit subject",
+      "ERROR: invalid lowercase prefix without colon",
+      "ERROR: fatal crash without colon",
+    ]) {
+      assert.equal(
+        shouldCliExitNonZero("batch_search", {
+          text: `## Query 1 [git] log -n 1 --format=%s\n${subject}`,
+          isError: false,
+        }),
+        false,
+        `Expected shouldCliExitNonZero=false for commit subject: ${subject}`,
+      );
+    }
   });
 });
