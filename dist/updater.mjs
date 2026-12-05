@@ -139,6 +139,7 @@ function decodeProcessOutput(buf, truncated = false, fallbackEncoding) {
     return parts.join("");
   }
 }
+var activeChildTrees = /* @__PURE__ */ new Map();
 function killChildTree(pid, detached) {
   if (!pid) return null;
   if (process.platform === "win32") {
@@ -256,6 +257,9 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       });
       return;
     }
+    if (child.pid) {
+      activeChildTrees.set(child.pid, detached);
+    }
     let settleFallbackTimer = null;
     let onAbort = null;
     const timer = setTimeout(() => {
@@ -273,6 +277,9 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     const finish = (exitCode, signal, error) => {
       if (settled) return;
       settled = true;
+      if (child.pid) {
+        activeChildTrees.delete(child.pid);
+      }
       clearTimeout(timer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
       if (onAbort) {
@@ -991,9 +998,19 @@ function sanitizeGithubHtmlUrl(raw, fallback) {
   }
   return fallback;
 }
+function isValidRepoUrlFormat(trimmed) {
+  if (!trimmed || trimmed.startsWith("-") || /[\0\r\n]/.test(trimmed)) {
+    return false;
+  }
+  if (/^(?:https?|ssh|git):\/\/\S+$/i.test(trimmed)) return true;
+  if (/^file:\/\/.+$/i.test(trimmed)) return true;
+  if (/^[^@\s/:]+@[^:\s/]+:\S+$/.test(trimmed)) return true;
+  if (/^(?:\/|\.\.?[\\/]|~[\\/]|[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) return true;
+  return false;
+}
 function validateRepoUrl(rawUrl) {
   const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.startsWith("-") || /[\0\r\n]/.test(trimmed)) {
+  if (!isValidRepoUrlFormat(trimmed)) {
     throw new Error(`Invalid update repository URL: ${rawUrl}`);
   }
   return trimmed;
@@ -1734,6 +1751,26 @@ function consumeFlagValue(args, idx, flag) {
   }
   return { value, nextIdx };
 }
+function printUpdaterHelp() {
+  process.stdout.write(
+    [
+      "Usage: node dist/updater.mjs [options]",
+      "",
+      "Options:",
+      "  --check                    Check for available updates without installing",
+      "  --force                    Bypass check interval / skipped version checks",
+      "  --background               Run silently in background mode",
+      "  --json                     Emit structured JSON result on stdout",
+      "  --plugin-dir <dir>         Target installed plugin directory",
+      "  --channel <release|main>   Override update channel for this run",
+      "  --repo <url>               Override git repository URL for this run",
+      "  --skip-version <semver>    Skip notifications for a specific release version",
+      "  --clear-skip               Clear skipped version preference",
+      "  -h, --help                 Show this help message",
+      ""
+    ].join("\n")
+  );
+}
 function parseCliArgs(argv) {
   const args = argv.slice(2);
   const defaultPluginDir = path3.resolve(
@@ -1745,13 +1782,16 @@ function parseCliArgs(argv) {
   let checkOnly = false;
   let force = false;
   let json = false;
+  let help = false;
   let skipVersion;
   let clearSkip = false;
   let channel;
   let repoUrl;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === "--background") {
+    if (a === "--help" || a === "-h") {
+      help = true;
+    } else if (a === "--background") {
       background = true;
     } else if (a === "--check") {
       checkOnly = true;
@@ -1793,6 +1833,7 @@ function parseCliArgs(argv) {
     checkOnly,
     force,
     json,
+    help,
     skipVersion,
     clearSkip,
     channel,
@@ -1801,6 +1842,10 @@ function parseCliArgs(argv) {
 }
 async function main() {
   const opts = parseCliArgs(process.argv);
+  if (opts.help) {
+    printUpdaterHelp();
+    return;
+  }
   if (opts.clearSkip) {
     await clearSkippedVersion(process.env, opts.pluginDir);
     const res = {

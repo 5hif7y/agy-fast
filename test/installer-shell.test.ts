@@ -149,6 +149,43 @@ test("explicit and installed shell invocations forward mcp and mcp-config withou
     assert.equal(pipedInstalledRes.status, 0, pipedInstalledRes.stderr);
     assert.deepEqual(JSON.parse(pipedInstalledRes.stdout), ["mcp-config", "--quiet"]);
     assert.doesNotMatch(pipedInstalledRes.stderr, /REMOTE_CLONE_ATTEMPT/);
+
+    // Flags before a subcommand still detect the subcommand instead of prepending install
+    const leadingFlagRes = spawnSync("sh", [localShell, "--quiet", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(leadingFlagRes.status, 0, leadingFlagRes.stderr);
+    assert.deepEqual(JSON.parse(leadingFlagRes.stdout), ["--quiet", "doctor"]);
+
+    // Value flags consuming a word matching a subcommand name still default to install
+    const valueFlagRes = spawnSync("sh", [localShell, "--project", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(valueFlagRes.status, 0, valueFlagRes.stderr);
+    assert.deepEqual(JSON.parse(valueFlagRes.stdout), ["install", "--project", "doctor"]);
+  });
+});
+
+test("piped install rejects dash-prefixed AGY_FAST_REPO before invoking git and passes -- to git clone", posixOnly, async () => {
+  await withFixture(async ({ project, env }) => {
+    const source = await fs.readFile(INSTALL_SH, "utf8");
+    assert.match(source, /git clone --depth 1 -- "\$\{REPO_URL\}" "\$\{TMP_CLONE\}"/);
+
+    for (const badRepo of ["--upload-pack=evil", "--version", "-bad"]) {
+      const res = spawnSync("sh", ["-s"], {
+        cwd: project,
+        env: { ...env, AGY_FAST_REPO: badRepo },
+        input: source,
+        encoding: "utf8",
+      });
+      assert.equal(res.status, 1, `Expected exit 1 for AGY_FAST_REPO=${badRepo}`);
+      assert.match(res.stderr, /Invalid AGY_FAST_REPO URL/);
+      assert.doesNotMatch(res.stderr, /REMOTE_CLONE_ATTEMPT/);
+    }
   });
 });
 

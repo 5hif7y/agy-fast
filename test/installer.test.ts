@@ -1710,9 +1710,10 @@ describe("installer", () => {
         env: envOverrideRun,
         encoding: "utf8",
       });
-      assert.match(docText, /Auto-update : off \(interval: 4h, channel: main;/);
-      assert.match(docText, /Repo\s+: https:\/\/example\.com\/team\/agy-fast\.git/);
-      assert.match(docText, /Tool loading: lazy \(5\/5 tools eager in mcp_config\.json\)/);
+      assert.match(docText, /Auto-update : off \(interval: 4h, channel: main;[^)]*\) \[env: AGY_FAST_AUTO_UPDATE, AGY_FAST_UPDATE_CHANNEL\]/);
+      assert.match(docText, /Repo\s+: https:\/\/example\.com\/team\/agy-fast\.git \[env: AGY_FAST_REPO\]/);
+      assert.match(docText, /Host compat : editsFormat=string \(active edits schema: string; host=[^)]+\) \[env: AGY_FAST_EDITS_FORMAT\]/);
+      assert.match(docText, /Tool loading: lazy \(5\/5 tools eager in mcp_config\.json\) \[env: AGY_FAST_TOOL_LOADING\]/);
       assert.match(
         docText,
         /Hint: AGY_FAST_TOOL_LOADING=lazy overrides mcp_config\.json; unset it or run 'node ".*install\.mjs" config --tool-loading lazy' to persist & sync\./,
@@ -2172,6 +2173,42 @@ describe("installer", () => {
         { env, encoding: "utf8" },
       );
       assert.match(resetPinText, /1 existing tag pin\(s\) remain in .*update-state\.json/);
+
+      // 7. --repo=reset clears repoUrl, invalid bare slug is rejected, and invalid AGY_FAST_REPO warns in doctor/config
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--repo=https://example.com/fork/agy-fast.git", "--quiet"],
+        { env, encoding: "utf8" },
+      );
+      const resetTokJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--repo=reset", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(resetTokJson.saved.repoUrl, undefined);
+
+      const badSlugRes = spawnSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--repo=custom/fork", "--json"],
+        { env, encoding: "utf8" },
+      );
+      assert.notEqual(badSlugRes.status, 0);
+      assert.match(badSlugRes.stderr, /Invalid repository URL after --repo/);
+
+      const badEnv = makeCleanEnv({ AGY_FAST_REPO: "-evil" });
+      const badEnvDocText = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env: badEnv,
+        encoding: "utf8",
+      });
+      assert.match(badEnvDocText, /Warning: AGY_FAST_REPO="-evil" is invalid/);
+      const badEnvDocJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
+          env: badEnv,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(badEnvDocJson.updater.invalidRepoEnv, "-evil");
     } finally {
       await fs.rm(uxHome, { recursive: true, force: true });
       await fs.rm(projDir, { recursive: true, force: true });

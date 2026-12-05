@@ -1749,4 +1749,66 @@ describe("MCP Stdio Server end-to-end", () => {
       await fs.rm(fakeHome, { recursive: true, force: true });
     }
   });
+
+  it("terminates active detached run_checks child process groups on SIGTERM and documents failFast in rules/AGENTS.md", async () => {
+    const agentsMd = await fs.readFile(path.resolve(process.cwd(), "rules", "AGENTS.md"), "utf8");
+    assert.match(agentsMd, /- `run_checks`:[^\n]*failFast\?: boolean/);
+
+    if (process.platform === "win32") return;
+
+    const sigDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-sigterm-"));
+    const markerFile = path.join(sigDir, "orphan.marker");
+    try {
+      const child = spawn(process.execPath, [MCP_SERVER_SCRIPT], {
+        cwd: sigDir,
+        stdio: ["pipe", "pipe", "pipe"],
+        env: buildCleanServerEnv(),
+      });
+
+      const exitPromise = new Promise<number | null>((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", (code) => resolve(code));
+      });
+
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0.0" } },
+        })}\n`,
+      );
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "run_checks",
+            arguments: {
+              cwd: sigDir,
+              commands: [
+                {
+                  name: "sleep-marker",
+                  command: `sleep 0.5 && echo SURVIVED > ${JSON.stringify(markerFile)}`,
+                },
+              ],
+            },
+          },
+        })}\n`,
+      );
+
+      await new Promise((r) => setTimeout(r, 150));
+      child.kill("SIGTERM");
+      const code = await exitPromise;
+      assert.equal(code, 0);
+
+      await new Promise((r) => setTimeout(r, 600));
+      const markerExists = await fs.access(markerFile).then(() => true, () => false);
+      assert.equal(markerExists, false, "Detached child process group survived MCP server SIGTERM");
+    } finally {
+      await fs.rm(sigDir, { recursive: true, force: true });
+    }
+  });
 });

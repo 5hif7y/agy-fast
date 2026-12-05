@@ -33,12 +33,34 @@ function consumeFlagValue(
   return { value, nextIdx };
 }
 
+function printUpdaterHelp(): void {
+  process.stdout.write(
+    [
+      "Usage: node dist/updater.mjs [options]",
+      "",
+      "Options:",
+      "  --check                    Check for available updates without installing",
+      "  --force                    Bypass check interval / skipped version checks",
+      "  --background               Run silently in background mode",
+      "  --json                     Emit structured JSON result on stdout",
+      "  --plugin-dir <dir>         Target installed plugin directory",
+      "  --channel <release|main>   Override update channel for this run",
+      "  --repo <url>               Override git repository URL for this run",
+      "  --skip-version <semver>    Skip notifications for a specific release version",
+      "  --clear-skip               Clear skipped version preference",
+      "  -h, --help                 Show this help message",
+      "",
+    ].join("\n"),
+  );
+}
+
 function parseCliArgs(argv: string[]): {
   pluginDir: string;
   background: boolean;
   checkOnly: boolean;
   force: boolean;
   json: boolean;
+  help: boolean;
   skipVersion?: string;
   clearSkip: boolean;
   channel?: UpdateChannel;
@@ -54,6 +76,7 @@ function parseCliArgs(argv: string[]): {
   let checkOnly = false;
   let force = false;
   let json = false;
+  let help = false;
   let skipVersion: string | undefined;
   let clearSkip = false;
   let channel: UpdateChannel | undefined;
@@ -61,7 +84,9 @@ function parseCliArgs(argv: string[]): {
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "--background") {
+    if (a === "--help" || a === "-h") {
+      help = true;
+    } else if (a === "--background") {
       background = true;
     } else if (a === "--check") {
       checkOnly = true;
@@ -104,6 +129,7 @@ function parseCliArgs(argv: string[]): {
     checkOnly,
     force,
     json,
+    help,
     skipVersion,
     clearSkip,
     channel,
@@ -113,6 +139,11 @@ function parseCliArgs(argv: string[]): {
 
 async function main(): Promise<void> {
   const opts = parseCliArgs(process.argv);
+
+  if (opts.help) {
+    printUpdaterHelp();
+    return;
+  }
 
   if (opts.clearSkip) {
     await clearSkippedVersion(process.env, opts.pluginDir);

@@ -25,6 +25,6 @@ Built-in `read_file` is locally allowlisted by `agy_tool_safety` (**0** cloud re
 - `apply_edits`: `{ cwd?, edits: [{ path, hunks?: [{ target, replacement, startLine?, endLine?, replaceAll? }], create?: string, overwrite?: boolean }], dryRun?, bestEffort?, diff?, verify?: string, verifyTimeoutSec?, maxVerifyChars?: 300..7500 }` (1–50; `create` XOR `hunks`; lazy mode accepts JSON string `edits`—follow `[agy-fast compat]` notice)
 - `quick_outline`: `{ cwd?, paths: string[], maxChars?: 1000..8800 }` (max 40)
 - `read_slices`: `{ cwd?, outlines?: string[], slices?: [{ path, ranges: [[startLine, endLine], ...] }], lineRanges?: string[], maxChars?: 1000..8800 }` (`outlines` max 40; `slices`/`lineRanges` max 30; `lineRanges`: `"path:s-e,s2-e2"`)
-- `run_checks`: `{ cwd?, commands: [{ name?, command, cwd?, timeoutSec? }], concurrency?: 1..8, timeoutSec?, outputMode?: "compact"|"full", maxChars?: 500..8800 }` (1–12)
+- `run_checks`: `{ cwd?, commands: [{ name?, command, cwd?, timeoutSec? }], concurrency?: 1..8, timeoutSec?, outputMode?: "compact"|"full", failFast?: boolean, maxChars?: 500..8800 }` (1–12)
 
 > Tip: Add personal overrides in `rules/AGENTS.local.md` with `---\ntrigger: always_on\n---` frontmatter (gitignored, preserved on updates).

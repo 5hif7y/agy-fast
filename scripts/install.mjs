@@ -33,7 +33,13 @@ const BIN_SHIM_SPECS = [
 const DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 const DEFAULT_CHECK_INTERVAL_HOURS = 4;
 const CONTROL_CHAR_RE = /[\0\r\n]/;
-const REPO_RESET_TOKENS = new Set(["default", "none", "clear"]);
+const REPO_RESET_TOKENS = new Set(["default", "none", "clear", "reset"]);
+const VALID_LOCAL_RULE_TRIGGERS = new Set([
+  "always_on",
+  "model_decision",
+  "glob",
+  "manual",
+]);
 const CONFIG_PREFERENCE_KEYS = [
   "autoUpdate",
   "checkIntervalHours",
@@ -188,10 +194,21 @@ function parseUpdateChannel(raw) {
   return "";
 }
 
+function isValidRepoUrlFormat(trimmed) {
+  if (!trimmed || trimmed.startsWith("-") || CONTROL_CHAR_RE.test(trimmed)) {
+    return false;
+  }
+  if (/^(?:https?|ssh|git):\/\/\S+$/i.test(trimmed)) return true;
+  if (/^file:\/\/.+$/i.test(trimmed)) return true;
+  if (/^[^@\s/:]+@[^:\s/]+:\S+$/.test(trimmed)) return true;
+  if (/^(?:\/|\.\.?[\\/]|~[\\/]|[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) return true;
+  return false;
+}
+
 function parseRepoUrlValue(raw) {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.startsWith("-") || CONTROL_CHAR_RE.test(trimmed)) {
+  if (!isValidRepoUrlFormat(trimmed)) {
     return "";
   }
   return trimmed;
@@ -246,7 +263,15 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   if (envEditsFormat) envOverrides.editsFormat = "AGY_FAST_EDITS_FORMAT";
   if (envToolLoading) envOverrides.toolLoading = "AGY_FAST_TOOL_LOADING";
 
-  return { saved, effective, envOverrides };
+  const invalidEnvOverrides = {};
+  if (typeof env.AGY_FAST_REPO === "string" && env.AGY_FAST_REPO.trim() && !envRepoUrl) {
+    invalidEnvOverrides.repoUrl = {
+      envVar: "AGY_FAST_REPO",
+      value: env.AGY_FAST_REPO.trim(),
+    };
+  }
+
+  return { saved, effective, envOverrides, invalidEnvOverrides };
 }
 
 async function writeUpdaterConfigFile(patch, { deleteKeys = [] } = {}) {
@@ -460,8 +485,10 @@ function parseArgs(argv) {
         repoUrl = "";
         clearRepoUrl = true;
       } else {
-        if (!trimmedRepo || trimmedRepo.startsWith("-") || CONTROL_CHAR_RE.test(trimmedRepo)) {
-          throw new Error(`Invalid repository URL after --repo: ${value}`);
+        if (!isValidRepoUrlFormat(trimmedRepo)) {
+          throw new Error(
+            `Invalid repository URL after --repo: ${value} (expected https://..., ssh://..., git@host:..., file://..., or local path)`,
+          );
         }
         repoUrl = trimmedRepo;
         clearRepoUrl = false;
@@ -770,7 +797,7 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --auto-update notify|auto|off Configure background update mode (default notify)
   --interval <hours>            Configure background check interval in hours (default 4)
   --channel release|main        Configure update channel (default release)
-  --repo <url|default>          Override git repository URL ('default'/'none'/'clear' resets)
+  --repo <url|default>          Override git repository URL ('default'/'none'/'clear'/'reset' resets in config; one-shot on update)
   --edits-format auto|array|string
                                 Configure apply_edits.edits schema preference (default auto)
   --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default eager)
@@ -2033,6 +2060,7 @@ async function inspectLocalRuleFiles(pluginDir) {
   const files = [];
   const skipped = [];
   const missingFrontmatter = [];
+  const invalidTrigger = [];
   const nonAlwaysOn = [];
   const oversized = [];
   const nearCap = [];
@@ -2078,6 +2106,9 @@ async function inspectLocalRuleFiles(pluginDir) {
     const estimatedTokens = estimateRuleTokens(text);
     const { hasFrontmatter, trigger } = parseRuleFrontmatterTrigger(text);
     const alwaysOn = hasFrontmatter && trigger === "always_on";
+    const hasInvalidTrigger = Boolean(
+      hasFrontmatter && trigger && !VALID_LOCAL_RULE_TRIGGERS.has(trigger),
+    );
     const exceedsCap = bytes > ANTIGRAVITY_RULE_CAP_BYTES;
     const isNearCap = !exceedsCap && bytes >= ANTIGRAVITY_RULE_NEAR_CAP_BYTES;
     const item = {
@@ -2087,6 +2118,7 @@ async function inspectLocalRuleFiles(pluginDir) {
       hasFrontmatter,
       trigger,
       hasAlwaysOnFrontmatter: alwaysOn,
+      hasInvalidTrigger,
       exceedsCap,
       nearCap: isNearCap,
       truncatedBytes: exceedsCap ? bytes - ANTIGRAVITY_RULE_CAP_BYTES : 0,
@@ -2099,6 +2131,8 @@ async function inspectLocalRuleFiles(pluginDir) {
       activeEstimatedTokens += estimatedTokens;
     } else if (!hasFrontmatter || !trigger) {
       missingFrontmatter.push(item);
+    } else if (hasInvalidTrigger) {
+      invalidTrigger.push(item);
     } else {
       nonAlwaysOn.push(item);
     }
@@ -2117,6 +2151,7 @@ async function inspectLocalRuleFiles(pluginDir) {
     activeBytes,
     activeEstimatedTokens,
     missingFrontmatter,
+    invalidTrigger,
     nonAlwaysOn,
     oversized,
     nearCap,
@@ -2889,7 +2924,10 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const statePath = await getUpdaterStatePath(targetDir);
   const updaterCfg = (await readJsonSafe(path.join(cacheDir, "config.json"))) || {};
   const updaterState = (await readJsonSafe(statePath)) || {};
-  const { saved, effective, envOverrides } = resolveEffectiveConfig(updaterCfg, process.env);
+  const { saved, effective, envOverrides, invalidEnvOverrides } = resolveEffectiveConfig(
+    updaterCfg,
+    process.env,
+  );
   const effectiveAutoMode = effective.autoUpdate;
   const effectiveInterval = effective.checkIntervalHours;
   const effectiveChannel = effective.channel;
@@ -2971,6 +3009,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     repoUrl: effectiveRepoUrl,
     isCustomRepo: effectiveRepoUrl !== DEFAULT_REPO_URL,
     envOverrides: updaterEnvOverrides,
+    ...(invalidEnvOverrides.repoUrl ? { invalidRepoEnv: invalidEnvOverrides.repoUrl.value } : {}),
     lastCheckAt: updaterState.lastCheckAt || null,
     availableVersion: hasUnskippedSemverUpdate ? updaterState.availableVersion : null,
     availableRef: hasMainUpdate ? updaterState.availableRef || "main" : null,
@@ -3048,7 +3087,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       }`,
     );
     console.log(
-      `  - Tool loading: ${effectiveToolLoading} (${eagerToolCount}/${EXPECTED_MCP_TOOLS.length} tools eager in mcp_config.json)`,
+      `  - Tool loading: ${effectiveToolLoading} (${eagerToolCount}/${EXPECTED_MCP_TOOLS.length} tools eager in mcp_config.json)${envOverrides.toolLoading ? ` [env: ${envOverrides.toolLoading}]` : ""}`,
     );
     if (toolLoadingMismatch) {
       const installerScriptPath = path.join(targetDir, "scripts", "install.mjs");
@@ -3074,7 +3113,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       }
     }
     console.log(
-      `  - Host compat : editsFormat=${effectiveEditsFormat} (active edits schema: ${mcpCheck.applyEditsSchemaType}; host=${hostEnvLabel})`,
+      `  - Host compat : editsFormat=${effectiveEditsFormat} (active edits schema: ${mcpCheck.applyEditsSchemaType}; host=${hostEnvLabel})${envOverrides.editsFormat ? ` [env: ${envOverrides.editsFormat}]` : ""}`,
     );
     console.log(
       `  - SessionStart: ${
@@ -3103,11 +3142,26 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       const compactErr = String(updaterState.lastError).replace(/\s+/g, " ").trim().slice(0, 120);
       checkParts.push(`last error: ${compactErr}`);
     }
+    const autoUpdateEnvVars = [
+      envOverrides.autoUpdate,
+      envOverrides.checkIntervalHours,
+      envOverrides.channel,
+    ].filter(Boolean);
+    const autoUpdateEnvTag =
+      autoUpdateEnvVars.length > 0 ? ` [env: ${autoUpdateEnvVars.join(", ")}]` : "";
     console.log(
-      `  - Auto-update : ${effectiveAutoMode} (interval: ${effectiveInterval}h, channel: ${effectiveChannel}; ${checkParts.join("; ")})`,
+      `  - Auto-update : ${effectiveAutoMode} (interval: ${effectiveInterval}h, channel: ${effectiveChannel}; ${checkParts.join("; ")})${autoUpdateEnvTag}`,
     );
-    if (effectiveRepoUrl !== DEFAULT_REPO_URL) {
-      console.log(`      Repo   : ${effectiveRepoUrl}`);
+    if (effectiveRepoUrl !== DEFAULT_REPO_URL || envOverrides.repoUrl) {
+      console.log(
+        `      Repo   : ${effectiveRepoUrl}${envOverrides.repoUrl ? ` [env: ${envOverrides.repoUrl}]` : ""}`,
+      );
+    }
+    if (invalidEnvOverrides.repoUrl) {
+      const compactBadRepo = invalidEnvOverrides.repoUrl.value.replace(/\s+/g, " ").slice(0, 80);
+      console.log(
+        `      Warning: AGY_FAST_REPO="${compactBadRepo}" is invalid (updater checks will fail until unset or fixed).`,
+      );
     }
     if (
       (hasUnskippedSemverUpdate || hasMainUpdate) &&
@@ -3225,6 +3279,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
           const safeTrigger = /^[A-Za-z0-9_-]{1,24}$/.test(f.trigger)
             ? f.trigger
             : "non-always_on";
+          if (f.hasInvalidTrigger) return `, invalid trigger: ${safeTrigger}`;
           return `, trigger: ${safeTrigger}`;
         };
         const skippedList =
@@ -3271,6 +3326,20 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
             .join(", ");
           console.log(
             `      Warning: missing YAML frontmatter (\`trigger: always_on\`) in ${names}; Antigravity requires frontmatter to load and validate custom rules.`,
+          );
+        }
+        if (localRules.invalidTrigger.length > 0) {
+          const names = localRules.invalidTrigger
+            .slice(0, 4)
+            .map((f) => {
+              const safeTrigger = /^[A-Za-z0-9_-]{1,24}$/.test(f.trigger)
+                ? f.trigger
+                : "invalid";
+              return `rules/${f.name} (${safeTrigger})`;
+            })
+            .join(", ");
+          console.log(
+            `      Warning: invalid YAML frontmatter trigger in ${names} (expected: always_on | model_decision | glob | manual); Antigravity rejects invalid triggers.`,
           );
         }
         if (localRules.oversized.length > 0) {
@@ -3533,7 +3602,7 @@ async function runConfig(opts) {
     }
   }
 
-  const { effective, envOverrides } = resolveEffectiveConfig(cfg, process.env);
+  const { effective, envOverrides, invalidEnvOverrides } = resolveEffectiveConfig(cfg, process.env);
   const resolvedDst = path.resolve(opts.targetDir);
 
   let appliedToolLoadingNote = "";
@@ -3585,6 +3654,7 @@ async function runConfig(opts) {
       saved: cfg,
       effective,
       envOverrides,
+      ...(Object.keys(invalidEnvOverrides).length > 0 ? { invalidEnvOverrides } : {}),
       ...(appliedToolLoadingNote ? { appliedToolLoadingNote } : {}),
       ...(tagPinNote ? { tagPinNote } : {}),
     };
@@ -3601,6 +3671,12 @@ async function runConfig(opts) {
     console.log(`  - repoUrl           : ${effective.repoUrl}${envNote("repoUrl")}`);
     console.log(`  - editsFormat       : ${effective.editsFormat}${envNote("editsFormat")}`);
     console.log(`  - toolLoading       : ${effective.toolLoading}${envNote("toolLoading")}`);
+    if (invalidEnvOverrides.repoUrl) {
+      const compactBadRepo = invalidEnvOverrides.repoUrl.value.replace(/\s+/g, " ").slice(0, 80);
+      console.log(
+        `  Warning: AGY_FAST_REPO="${compactBadRepo}" is invalid (updater checks will fail until unset or fixed).`,
+      );
+    }
     if (opts.reset) {
       console.log("  Reset persisted preferences in config.json.");
     }

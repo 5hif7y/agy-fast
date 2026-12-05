@@ -3635,6 +3635,9 @@ export function formatUsageSplitMarkdown(split: UsageSplitMetrics): string {
       ? `${m.multimodalHighCtxTurns} (tool:${m.multimodalHighCtxToolTurns}, user:${m.multimodalHighCtxUserOnlyTurns}; u${m.userMediaCount}/t${m.toolMediaCount})`
       : `${m.multimodalHighCtxTurns} (${m.mediaLoadedCount})`;
 
+  const topDelta = (before: number, after: number): string =>
+    wo.sessions > 0 && wf.sessions > 0 ? formatDelta(before, after) : "-";
+
   const lines: string[] = [
     "# agy-fast Usage Split Benchmark",
     "",
@@ -3650,21 +3653,21 @@ export function formatUsageSplitMarkdown(split: UsageSplitMetrics): string {
     `| LLM turns | ${overall.llmTurns} | ${wo.llmTurns} | ${wf.llmTurns} | - |`,
     `| Tool calls | ${overall.totalToolCalls} | ${wo.totalToolCalls} | ${wf.totalToolCalls} | - |`,
     `| Logical ops (agy-fast avg packing) | ${formatLogicalOpsCell(overall)} | ${wo.totalLogicalOps} | ${formatLogicalOpsCell(wf)} | - |`,
-    `| LLM turns / 10 logical ops | ${overall.turnsPer10LogicalOps.toFixed(2)} | ${wo.turnsPer10LogicalOps.toFixed(2)} | ${wf.turnsPer10LogicalOps.toFixed(2)} | ${formatDelta(wo.turnsPer10LogicalOps, wf.turnsPer10LogicalOps)} |`,
+    `| LLM turns / 10 logical ops | ${overall.turnsPer10LogicalOps.toFixed(2)} | ${wo.turnsPer10LogicalOps.toFixed(2)} | ${wf.turnsPer10LogicalOps.toFixed(2)} | ${topDelta(wo.turnsPer10LogicalOps, wf.turnsPer10LogicalOps)} |`,
     `| Active time (s) | ${overall.activeTimeSec.toFixed(1)} | ${wo.activeTimeSec.toFixed(1)} | ${wf.activeTimeSec.toFixed(1)} | - |`,
     `| Multi-tool stream wait (s) | ${overall.streamWaitSec.toFixed(1)} | ${wo.streamWaitSec.toFixed(1)} | ${wf.streamWaitSec.toFixed(1)} | - |`,
-    `| Effective throughput (tok/s) | ${overall.effectiveTps.toFixed(1)} | ${wo.effectiveTps.toFixed(1)} | ${wf.effectiveTps.toFixed(1)} | ${formatDelta(wo.effectiveTps, wf.effectiveTps)} |`,
-    `| Single-tool turn ratio | ${pct(overall.singleToolTurnRatio)} | ${pct(wo.singleToolTurnRatio)} | ${pct(wf.singleToolTurnRatio)} | ${formatDelta(wo.singleToolTurnRatio, wf.singleToolTurnRatio)} |`,
-    `| Redundant same-turn edit_file ratio | ${pct(editRed(overall))} | ${pct(editRed(wo))} | ${pct(editRed(wf))} | ${formatDelta(editRed(wo), editRed(wf))} |`,
-    `| Read-only search shell ratio | ${pct(roShell(overall))} | ${pct(roShell(wo))} | ${pct(roShell(wf))} | ${formatDelta(roShell(wo), roShell(wf))} |`,
-    `| Average context (tokens) | ${overall.avgContextTokens.toLocaleString("en-US")} | ${wo.avgContextTokens.toLocaleString("en-US")} | ${wf.avgContextTokens.toLocaleString("en-US")} | ${formatDelta(wo.avgContextTokens, wf.avgContextTokens)} |`,
+    `| Effective throughput (tok/s) | ${overall.effectiveTps.toFixed(1)} | ${wo.effectiveTps.toFixed(1)} | ${wf.effectiveTps.toFixed(1)} | ${topDelta(wo.effectiveTps, wf.effectiveTps)} |`,
+    `| Single-tool turn ratio | ${pct(overall.singleToolTurnRatio)} | ${pct(wo.singleToolTurnRatio)} | ${pct(wf.singleToolTurnRatio)} | ${topDelta(wo.singleToolTurnRatio, wf.singleToolTurnRatio)} |`,
+    `| Redundant same-turn edit_file ratio | ${pct(editRed(overall))} | ${pct(editRed(wo))} | ${pct(editRed(wf))} | ${topDelta(editRed(wo), editRed(wf))} |`,
+    `| Read-only search shell ratio | ${pct(roShell(overall))} | ${pct(roShell(wo))} | ${pct(roShell(wf))} | ${topDelta(roShell(wo), roShell(wf))} |`,
+    `| Average context (tokens) | ${overall.avgContextTokens.toLocaleString("en-US")} | ${wo.avgContextTokens.toLocaleString("en-US")} | ${wf.avgContextTokens.toLocaleString("en-US")} | ${topDelta(wo.avgContextTokens, wf.avgContextTokens)} |`,
     ...(overall.over300kContextRatio > 0
       ? [
-          `| Turns >= 300k context | ${pct(overall.over300kContextRatio)} | ${pct(wo.over300kContextRatio)} | ${pct(wf.over300kContextRatio)} | ${formatDelta(wo.over300kContextRatio, wf.over300kContextRatio)} |`,
+          `| Turns >= 300k context | ${pct(overall.over300kContextRatio)} | ${pct(wo.over300kContextRatio)} | ${pct(wf.over300kContextRatio)} | ${topDelta(wo.over300kContextRatio, wf.over300kContextRatio)} |`,
         ]
       : []),
-    `| Prompt Cache hit rate | ${pct(overall.avgCacheHitRate)} | ${pct(wo.avgCacheHitRate)} | ${pct(wf.avgCacheHitRate)} | ${formatDelta(wo.avgCacheHitRate, wf.avgCacheHitRate)} |`,
-    `| Turn gaps > 60s | ${pct(overall.over60sGapRatio)} | ${pct(wo.over60sGapRatio)} | ${pct(wf.over60sGapRatio)} | ${formatDelta(wo.over60sGapRatio, wf.over60sGapRatio)} |`,
+    `| Prompt Cache hit rate | ${pct(overall.avgCacheHitRate)} | ${pct(wo.avgCacheHitRate)} | ${pct(wf.avgCacheHitRate)} | ${topDelta(wo.avgCacheHitRate, wf.avgCacheHitRate)} |`,
+    `| Turn gaps > 60s | ${pct(overall.over60sGapRatio)} | ${pct(wo.over60sGapRatio)} | ${pct(wf.over60sGapRatio)} | ${topDelta(wo.over60sGapRatio, wf.over60sGapRatio)} |`,
     ...(overall.longSse60sTurns > 0
       ? [
           `| Long SSE turns (>=60s / >=120s) | ${overall.longSse60sTurns} / ${overall.longSse120sTurns} | ${wo.longSse60sTurns} / ${wo.longSse120sTurns} | ${wf.longSse60sTurns} / ${wf.longSse120sTurns} | - |`,
@@ -3677,7 +3680,7 @@ export function formatUsageSplitMarkdown(split: UsageSplitMetrics): string {
       : []),
     ...(overall.cacheMissAttribution.total > 0
       ? [
-          `| Prompt Cache misses (non-compact) | ${overall.cacheMissAttribution.total} | ${wo.cacheMissAttribution.total} | ${wf.cacheMissAttribution.total} | ${formatDelta(wo.cacheMissAttribution.total, wf.cacheMissAttribution.total)} |`,
+          `| Prompt Cache misses (non-compact) | ${overall.cacheMissAttribution.total} | ${wo.cacheMissAttribution.total} | ${wf.cacheMissAttribution.total} | ${topDelta(wo.cacheMissAttribution.total, wf.cacheMissAttribution.total)} |`,
         ]
       : []),
     ...(overall.cacheMissAttribution.sustainedCollapseRuns > 0

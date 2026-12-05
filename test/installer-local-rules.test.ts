@@ -273,4 +273,47 @@ describe("installer doctor local rules diagnostics", () => {
       await fs.rm(homeDir, { recursive: true, force: true });
     }
   });
+
+  it("warns on invalid frontmatter trigger values in doctor text and --json even when agy CLI is absent", async () => {
+    const { homeDir, pluginDir } = await setupInstalledHome("agy-fast-local-invalid-trigger-");
+    try {
+      const noAgyEnv = makeIsolatedEnv(homeDir, {
+        PATH: path.dirname(process.execPath),
+      });
+      await fs.writeFile(
+        path.join(pluginDir, "rules", "bad-trigger.local.md"),
+        "---\ntrigger: bogus_mode\n---\n# Invalid trigger\n",
+        "utf8",
+      );
+
+      const textRes = spawnSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env: noAgyEnv,
+        encoding: "utf8",
+      });
+      assert.equal(textRes.status, 0, textRes.stderr || textRes.stdout);
+      assert.match(textRes.stdout, /rules\/bad-trigger\.local\.md:[^)]+, invalid trigger: bogus_mode\)/);
+      assert.match(
+        textRes.stdout,
+        /Warning: invalid YAML frontmatter trigger in rules\/bad-trigger\.local\.md \(bogus_mode\)/,
+      );
+
+      const jsonRes = spawnSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
+        env: noAgyEnv,
+        encoding: "utf8",
+      });
+      assert.equal(jsonRes.status, 0, jsonRes.stderr || jsonRes.stdout);
+      const report = JSON.parse(jsonRes.stdout) as {
+        localRules: {
+          invalidTrigger: Array<{ name: string; trigger: string; hasInvalidTrigger: boolean }>;
+          nonAlwaysOn: unknown[];
+        };
+      };
+      assert.equal(report.localRules.invalidTrigger.length, 1);
+      assert.equal(report.localRules.invalidTrigger[0]?.name, "bad-trigger.local.md");
+      assert.equal(report.localRules.invalidTrigger[0]?.hasInvalidTrigger, true);
+      assert.equal(report.localRules.nonAlwaysOn.length, 0);
+    } finally {
+      await fs.rm(homeDir, { recursive: true, force: true });
+    }
+  });
 });

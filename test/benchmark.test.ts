@@ -1936,8 +1936,19 @@ describe("benchmark analyzer & CLI", () => {
       withoutAgyFast: m,
       withAgyFast: clean,
     });
-    assert.match(splitMd, /Prompt Cache misses \(non-compact\) \| 7 \| 7 \| 0 \| -100\.0% \|/);
+    // When one split bucket has 0 sessions, deltas stay "-" (matching per-kind subtables).
+    assert.match(splitMd, /Prompt Cache misses \(non-compact\) \| 7 \| 7 \| 0 \| - \|/);
+    assert.match(splitMd, /LLM turns \/ 10 logical ops \| 12\.00 \| 12\.00 \| 0\.00 \| - \|/);
     assert.match(splitMd, /Sustained cache collapse \(>=3 misses\) \| 1 runs \(4t\) \| 1 runs \(4t\) \| 0 runs \(0t\) \|/);
+
+    // When both buckets have >=1 session, delta computes normally.
+    const cleanWithSession = { ...clean, sessions: 1 };
+    const splitWithBoth = formatUsageSplitMarkdown({
+      overall: m,
+      withoutAgyFast: m,
+      withAgyFast: cleanWithSession,
+    });
+    assert.match(splitWithBoth, /Prompt Cache misses \(non-compact\) \| 7 \| 7 \| 0 \| -100\.0% \|/);
   });
 
   it("streams transcript JSONL line-by-line with full parity to parseTranscriptJsonl", async () => {

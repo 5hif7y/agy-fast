@@ -1949,4 +1949,60 @@ describe("run_checks", () => {
       else process.env.AGY_FAST_SPILL = prevSpill;
     }
   });
+
+  it("preserves full $ command echo on concise compact failures and sanitizes/caps failFast CANCELLED/SKIPPED commands", async () => {
+    const nodeBin = JSON.stringify(process.execPath);
+
+    // 1. Concise compact failures with abundant budget must keep full $ command line (no premature chopping)
+    const cmd1 = `${nodeBin} -e "process.exit(1)"`;
+    const cmd2 = `${nodeBin} -e "console.error('src/index.ts(5,1): error TS2322: Type number not assignable'); process.exit(2)"`;
+    const conciseRes = await runChecks({
+      outputMode: "compact",
+      maxChars: 8_000,
+      commands: [
+        { name: "exit-only", command: cmd1 },
+        { name: "short-err", command: cmd2 },
+      ],
+    });
+    assert.equal(conciseRes.isError, false);
+    assert.ok(
+      conciseRes.text.includes(`$ ${cmd1}`),
+      `Expected full cmd1 echo in compact mode, got:\n${conciseRes.text}`,
+    );
+    assert.ok(
+      conciseRes.text.includes(`$ ${cmd2}`),
+      `Expected full cmd2 echo in compact mode, got:\n${conciseRes.text}`,
+    );
+
+    // 2. failFast [CANCELLED]/[SKIPPED] must flatten newlines, neutralize backticks, and cap to <= 120 chars
+    const longMultilineCancel =
+      process.platform === "win32"
+        ? `${nodeBin} -e "/* ${"a".repeat(260)} \`backtick\` */ setTimeout(() => {}, 5000)"`
+        : `${nodeBin} -e '/* ${"a".repeat(260)}\n\`backtick\` */\nsetTimeout(() => {}, 5000)'`;
+    const longMultilineSkip =
+      process.platform === "win32"
+        ? `${nodeBin} -e "/* ${"b".repeat(260)} \`backtick\` */ console.log('skip')"`
+        : `${nodeBin} -e '/* ${"b".repeat(260)}\n\`backtick\` */\nconsole.log("skip")'`;
+    for (const mode of ["compact", "full"] as const) {
+      const ffRes = await runChecks({
+        outputMode: mode,
+        failFast: true,
+        concurrency: 2,
+        commands: [
+          { name: "boom", command: `${nodeBin} -e "setTimeout(() => { console.error('BOOM'); process.exit(1); }, 40)"` },
+          { name: "slow-cancel", command: longMultilineCancel },
+          { name: "queued-skip", command: longMultilineSkip },
+        ],
+      });
+      assert.equal(ffRes.isError, false);
+      const cancelLine = ffRes.text.split("\n").find((l) => l.startsWith("- [CANCELLED ")) ?? "";
+      const skipLine = ffRes.text.split("\n").find((l) => l.startsWith("- [SKIPPED] ")) ?? "";
+      assert.ok(cancelLine.length > 0 && cancelLine.length < 220, `Bad CANCELLED line (${mode}): ${cancelLine}`);
+      assert.ok(skipLine.length > 0 && skipLine.length < 220, `Bad SKIPPED line (${mode}): ${skipLine}`);
+      assert.equal((cancelLine.match(/`/g) ?? []).length, 2, `Unescaped backticks in CANCELLED (${mode}): ${cancelLine}`);
+      assert.equal((skipLine.match(/`/g) ?? []).length, 2, `Unescaped backticks in SKIPPED (${mode}): ${skipLine}`);
+      assert.match(cancelLine, /\.\.\.`\): cancelled \(failFast\)$/);
+      assert.match(skipLine, /\.\.\.`\): skipped \(failFast\)$/);
+    }
+  });
 });

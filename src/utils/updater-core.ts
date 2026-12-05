@@ -1051,9 +1051,20 @@ function sanitizeGithubHtmlUrl(raw: unknown, fallback?: string): string | undefi
   return fallback;
 }
 
+export function isValidRepoUrlFormat(trimmed: string): boolean {
+  if (!trimmed || trimmed.startsWith("-") || /[\0\r\n]/.test(trimmed)) {
+    return false;
+  }
+  if (/^(?:https?|ssh|git):\/\/\S+$/i.test(trimmed)) return true;
+  if (/^file:\/\/.+$/i.test(trimmed)) return true;
+  if (/^[^@\s/:]+@[^:\s/]+:\S+$/.test(trimmed)) return true;
+  if (/^(?:\/|\.\.?[\\/]|~[\\/]|[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) return true;
+  return false;
+}
+
 export function validateRepoUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.startsWith("-") || /[\0\r\n]/.test(trimmed)) {
+  if (!isValidRepoUrlFormat(trimmed)) {
     throw new Error(`Invalid update repository URL: ${rawUrl}`);
   }
   return trimmed;

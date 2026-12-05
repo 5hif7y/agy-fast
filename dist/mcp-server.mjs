@@ -242,6 +242,39 @@ function decodeProcessOutput(buf, truncated = false, fallbackEncoding) {
   }
 }
 var MCP_CALL_BUDGET_SEC = 150;
+var activeChildTrees = /* @__PURE__ */ new Map();
+function terminateActiveChildren() {
+  for (const [pid, detached] of [...activeChildTrees.entries()]) {
+    activeChildTrees.delete(pid);
+    if (process.platform === "win32") {
+      try {
+        const { bin: taskkillBin, cwd } = getWindowsSystem32Binary("taskkill.exe");
+        const killer = spawn(taskkillBin, ["/PID", String(pid), "/T", "/F"], {
+          cwd,
+          stdio: "ignore",
+          windowsHide: true
+        });
+        killer.on("error", () => {
+          try {
+            process.kill(pid, "SIGTERM");
+          } catch {
+          }
+        });
+        killer.unref();
+      } catch {
+        try {
+          process.kill(pid, "SIGTERM");
+        } catch {
+        }
+      }
+      continue;
+    }
+    try {
+      process.kill(detached ? -pid : pid, "SIGTERM");
+    } catch {
+    }
+  }
+}
 function killChildTree(pid, detached) {
   if (!pid) return null;
   if (process.platform === "win32") {
@@ -885,6 +918,9 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       });
       return;
     }
+    if (child.pid) {
+      activeChildTrees.set(child.pid, detached);
+    }
     let settleFallbackTimer = null;
     let onAbort = null;
     const timer = setTimeout(() => {
@@ -902,6 +938,9 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     const finish = (exitCode, signal, error) => {
       if (settled) return;
       settled = true;
+      if (child.pid) {
+        activeChildTrees.delete(child.pid);
+      }
       clearTimeout(timer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
       if (onAbort) {
@@ -11348,8 +11387,9 @@ $ ${displayCmd}
   const fullPreparedEntries = outputMode === "full" ? outcomes.map(({ spec, result, passed, skippedByFailFast, cancelledByFailFast }) => {
     if (skippedByFailFast) {
       const headerLine2 = `- [SKIPPED] ${spec.name}`;
+      const safeCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
       const rawBody2 = "skipped (failFast)";
-      const fullBlock2 = `${headerLine2} (\`${spec.command}\`): ${rawBody2}`;
+      const fullBlock2 = `${headerLine2} (\`${safeCmd}\`): ${rawBody2}`;
       return {
         notRun: false,
         isFailFastStop: true,
@@ -11364,8 +11404,9 @@ $ ${displayCmd}
     }
     if (cancelledByFailFast && result) {
       const headerLine2 = `- [CANCELLED ${result.durationMs}ms] ${spec.name}`;
+      const safeCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
       const rawBody2 = "cancelled (failFast)";
-      const fullBlock2 = `${headerLine2} (\`${spec.command}\`): ${rawBody2}`;
+      const fullBlock2 = `${headerLine2} (\`${safeCmd}\`): ${rawBody2}`;
       return {
         notRun: false,
         isFailFastStop: true,
@@ -11422,24 +11463,26 @@ $ ${echoCmd}
       const { spec, result, passed, skippedByFailFast, cancelledByFailFast } = outcomes[i];
       if (skippedByFailFast) {
         const compactHeader = `- [SKIPPED] ${spec.name}`;
+        const safeCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
         const body = "skipped (failFast)";
         compactPassPrepared.push({
           index: i,
           compactHeader,
           body,
-          fullBlock: `${compactHeader} (\`${spec.command}\`): ${body}`,
+          fullBlock: `${compactHeader} (\`${safeCmd}\`): ${body}`,
           truncated: false
         });
         continue;
       }
       if (cancelledByFailFast && result) {
         const compactHeader = `- [CANCELLED ${result.durationMs}ms] ${spec.name}`;
+        const safeCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
         const body = "cancelled (failFast)";
         compactPassPrepared.push({
           index: i,
           compactHeader,
           body,
-          fullBlock: `${compactHeader} (\`${spec.command}\`): ${body}`,
+          fullBlock: `${compactHeader} (\`${safeCmd}\`): ${body}`,
           truncated: false
         });
         continue;
@@ -11689,6 +11732,10 @@ $ ${echoCmd}
           if (entry.pass1Truncated) truncated = true;
           const blockCharBudget = charBlockBudgets[j] ?? 0;
           const blockByteBudget = byteBlockBudgets[j] ?? 0;
+          if (entry.pass1Block.length <= blockCharBudget && Buffer.byteLength(entry.pass1Block, "utf8") <= blockByteBudget) {
+            blocks[entry.index] = entry.pass1Block;
+            continue;
+          }
           const pass1BodyBytes = Buffer.byteLength(entry.pass1Body, "utf8");
           const effectiveHeader = formatCmdHeaderPrefix(
             entry.badgeLine,
@@ -14483,20 +14530,24 @@ function main() {
   });
   let flushing = false;
   const exitImmediately = () => {
+    terminateActiveChildren();
     process.exit(0);
   };
   const flushAndExit = () => {
     if (flushing) return;
     flushing = true;
     const failsafe = setTimeout(() => {
+      terminateActiveChildren();
       process.exit(0);
     }, 150);
     failsafe.unref();
     try {
       process.stdout.end(() => {
+        terminateActiveChildren();
         process.exit(0);
       });
     } catch {
+      terminateActiveChildren();
       process.exit(0);
     }
   };

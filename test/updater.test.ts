@@ -1596,6 +1596,17 @@ rl.on("line", (line) => {
     delete env.ANTIGRAVITY_APP_DATA_DIR;
     delete env.AGY_FAST_REPO;
 
+    // 0. --help / -h prints updater usage and exits 0
+    for (const helpFlag of ["--help", "-h"]) {
+      const helpOut = execFileSync(process.execPath, [UPDATER_DIST, helpFlag], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(helpOut, /Usage: node dist\/updater\.mjs/);
+      assert.match(helpOut, /--check/);
+      assert.match(helpOut, /--repo <url>/);
+    }
+
     // 1. Valid --flag=value across --plugin-dir, --channel, --repo, and --skip-version
     const checkOut = execFileSync(
       process.execPath,
@@ -1628,6 +1639,7 @@ rl.on("line", (line) => {
       ["--channel=bogus", "--json"],
       ["--repo=", "--json"],
       ["--repo=--upload-pack=evil", "--json"],
+      ["--repo=custom/fork", "--json"],
       ["--repo=https://example.com/a\nfoo", "--json"],
       ["--skip-version=", "--json"],
       ["--skip-version=-0.3.0", "--json"],

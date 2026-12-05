@@ -200,6 +200,7 @@ function decodeProcessOutput(buf, truncated = false, fallbackEncoding) {
   }
 }
 var MCP_CALL_BUDGET_SEC = 150;
+var activeChildTrees = /* @__PURE__ */ new Map();
 function killChildTree(pid, detached) {
   if (!pid) return null;
   if (process.platform === "win32") {
@@ -317,6 +318,9 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       });
       return;
     }
+    if (child.pid) {
+      activeChildTrees.set(child.pid, detached);
+    }
     let settleFallbackTimer = null;
     let onAbort = null;
     const timer = setTimeout(() => {
@@ -334,6 +338,9 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     const finish = (exitCode, signal, error) => {
       if (settled) return;
       settled = true;
+      if (child.pid) {
+        activeChildTrees.delete(child.pid);
+      }
       clearTimeout(timer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
       if (onAbort) {

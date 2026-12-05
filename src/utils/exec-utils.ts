@@ -174,6 +174,44 @@ export function decodeProcessOutput(
  */
 export const MCP_CALL_BUDGET_SEC = 150;
 
+const activeChildTrees = new Map<number, boolean>();
+
+export function terminateActiveChildren(): void {
+  for (const [pid, detached] of [...activeChildTrees.entries()]) {
+    activeChildTrees.delete(pid);
+    if (process.platform === "win32") {
+      try {
+        const { bin: taskkillBin, cwd } = getWindowsSystem32Binary("taskkill.exe");
+        const killer = spawn(taskkillBin, ["/PID", String(pid), "/T", "/F"], {
+          cwd,
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        killer.on("error", () => {
+          try {
+            process.kill(pid, "SIGTERM");
+          } catch {
+            // Already exited
+          }
+        });
+        killer.unref();
+      } catch {
+        try {
+          process.kill(pid, "SIGTERM");
+        } catch {
+          // Already exited
+        }
+      }
+      continue;
+    }
+    try {
+      process.kill(detached ? -pid : pid, "SIGTERM");
+    } catch {
+      // Process group may already have exited
+    }
+  }
+}
+
 function killChildTree(pid: number | undefined, detached: boolean): NodeJS.Timeout | null {
   if (!pid) return null;
   if (process.platform === "win32") {
@@ -985,6 +1023,10 @@ function spawnAndCollect(
       return;
     }
 
+    if (child.pid) {
+      activeChildTrees.set(child.pid, detached);
+    }
+
     let settleFallbackTimer: NodeJS.Timeout | null = null;
     let onAbort: (() => void) | null = null;
     const timer = setTimeout(() => {
@@ -1007,6 +1049,9 @@ function spawnAndCollect(
     ) => {
       if (settled) return;
       settled = true;
+      if (child.pid) {
+        activeChildTrees.delete(child.pid);
+      }
       clearTimeout(timer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
       if (onAbort) {
