@@ -193,6 +193,47 @@ function shrinkPassBlocks(
   return { passChars, passBytes, truncated };
 }
 
+type DecodedStringCommand =
+  | { kind: "shell" }
+  | { kind: "spec"; spec: CheckCommandSpec }
+  | { kind: "corrupted"; detail: string };
+
+// A JSON object key right after `{` (e.g. `{"name": ...`). Shell group commands
+// (`{ echo a; }`, `{ "cmd" arg; }`) never put a quoted word directly before `:`.
+const JSON_OBJECT_KEY_PREFIX = /^\{\s*"[^"\r\n]*"\s*:/;
+
+/**
+ * Some hosts double-encode nested command objects into JSON strings, e.g.
+ * `commands: ["{\"name\":\"x\",\"command\":\"npm test\"}"]`. Running that text
+ * through the shell fails with exit 127 and is reported as an ordinary check
+ * failure. Recover a valid `{ command }` object; reject other JSON-object text
+ * as serialization corruption; leave every other string as a shell command.
+ */
+export function decodeStringifiedCommandSpec(raw: string): DecodedStringCommand {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+    if (JSON_OBJECT_KEY_PREFIX.test(trimmed)) {
+      return { kind: "corrupted", detail: "received truncated JSON object text" };
+    }
+    return { kind: "shell" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return JSON_OBJECT_KEY_PREFIX.test(trimmed)
+      ? { kind: "corrupted", detail: "received malformed JSON object text" }
+      : { kind: "shell" };
+  }
+  if (!isPlainObject(parsed)) {
+    return { kind: "shell" };
+  }
+  if (typeof parsed.command === "string" && parsed.command.trim()) {
+    return { kind: "spec", spec: parsed as unknown as CheckCommandSpec };
+  }
+  return { kind: "corrupted", detail: "received JSON object text without a 'command' string" };
+}
+
 export async function runChecks(
   input: RunChecksInput,
   budgetMs = MCP_CALL_BUDGET_SEC * 1000,
@@ -247,6 +288,7 @@ export async function runChecks(
   }
 
   const corruptedCommands: CorruptedItem[] = [];
+  const decodedSpecs: Array<CheckCommandSpec | undefined> = [];
   for (let i = 0; i < rawCommands.length; i++) {
     const raw = rawCommands[i];
     if (typeof raw !== "string" && !isPlainObject(raw)) {
@@ -255,6 +297,19 @@ export async function runChecks(
         value: raw,
         expected: "a command string or object ({ name?, command, cwd?, timeoutSec? })",
       });
+      continue;
+    }
+    if (typeof raw === "string") {
+      const decoded = decodeStringifiedCommandSpec(raw);
+      if (decoded.kind === "corrupted") {
+        corruptedCommands.push({
+          label: `commands[${i}]`,
+          value: raw,
+          expected: `a command object (${decoded.detail}; refusing to run JSON text as a shell command)`,
+        });
+      } else if (decoded.kind === "spec") {
+        decodedSpecs[i] = decoded.spec;
+      }
     }
   }
   if (corruptedCommands.length > 0) {
@@ -289,7 +344,8 @@ export async function runChecks(
   for (let i = 0; i < rawCommands.length; i++) {
     const raw = rawCommands[i];
     const spec: CheckCommandSpec =
-      typeof raw === "string" ? { command: raw } : (raw as unknown as CheckCommandSpec);
+      decodedSpecs[i] ??
+      (typeof raw === "string" ? { command: raw } : (raw as unknown as CheckCommandSpec));
     if (!spec || typeof spec.command !== "string" || !spec.command.trim()) {
       return {
         text: withValidationExample(
@@ -331,7 +387,7 @@ export async function runChecks(
     );
     normalized.push({
       index: i,
-      name: spec.name?.trim() || `check-${i + 1}`,
+      name: (typeof spec.name === "string" ? spec.name.trim() : "") || `check-${i + 1}`,
       command: spec.command.trim(),
       cwd: cmdCwd,
       timeoutMs: cmdTimeoutSec * 1000,
