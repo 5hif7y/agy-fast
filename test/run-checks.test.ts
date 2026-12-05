@@ -15,6 +15,7 @@ import {
   resetWindowsShellCache,
   resolveExplicitWindowsPowerShellExecPath,
   resolveWindowsPowerShell,
+  runShellCommandAsync,
   unwrapTrivialWindowsPowerShellCommand,
   withNonInteractiveGitEnv,
 } from "../src/utils/exec-utils.js";
@@ -1369,6 +1370,509 @@ describe("run_checks", () => {
       else process.env.AGY_FAST_SPILL = prevSpill;
       if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
       else process.env.GEMINI_HOME = prevGeminiHome;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports failFast in-flight cancellation, queued skip, all-pass, default compatibility, and AbortSignal", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fail-fast-"));
+    const waitPidDead = async (pid: number, maxWaitMs = 1500): Promise<boolean> => {
+      const deadline = Date.now() + maxWaitMs;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === "ESRCH") return true;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return false;
+    };
+
+    try {
+      // Reusable Windows-safe .mjs fixtures
+      const slowScript = path.join(tmpDir, "slow.mjs");
+      await fs.writeFile(
+        slowScript,
+        [
+          'import fs from "node:fs";',
+          "const [pidFile, doneFile] = process.argv.slice(2);",
+          'if (pidFile) fs.writeFileSync(pidFile, String(process.pid), "utf8");',
+          'console.error("NOISY_CANCELLED_STDERR_SHOULD_BE_SUPPRESSED");',
+          "setTimeout(() => {",
+          '  if (doneFile) fs.writeFileSync(doneFile, "RAN", "utf8");',
+          "}, 15_000);",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const waitThenFailScript = path.join(tmpDir, "wait-then-fail.mjs");
+      await fs.writeFile(
+        waitThenFailScript,
+        [
+          'import fs from "node:fs";',
+          "const [pidFile, marker] = process.argv.slice(2);",
+          "const deadline = Date.now() + 4_000;",
+          "while (pidFile && !fs.existsSync(pidFile) && Date.now() < deadline) {",
+          "  await new Promise((r) => setTimeout(r, 15));",
+          "}",
+          "console.error(marker || 'ROOT_CAUSE_FAIL_MARKER');",
+          "process.exit(1);",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const quickFailScript = path.join(tmpDir, "quick-fail.mjs");
+      await fs.writeFile(
+        quickFailScript,
+        [
+          "setTimeout(() => {",
+          '  console.error("QUICK_FAIL_MARKER");',
+          "  process.exit(1);",
+          "}, 50);",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const markerScript = path.join(tmpDir, "write-marker.mjs");
+      await fs.writeFile(
+        markerScript,
+        [
+          'import fs from "node:fs";',
+          "const [markerFile] = process.argv.slice(2);",
+          'fs.writeFileSync(markerFile, "EXECUTED", "utf8");',
+          'console.log("MARKER_OK");',
+        ].join("\n"),
+        "utf8",
+      );
+
+      // 1. Concurrent in-flight abort (concurrency: 4)
+      const slowPidFile = path.join(tmpDir, "slow-1.pid");
+      const slowDoneFile = path.join(tmpDir, "slow-1.done");
+      const start1 = Date.now();
+      const abortRes = await runChecks({
+        cwd: tmpDir,
+        failFast: true,
+        concurrency: 4,
+        commands: [
+          {
+            name: "fast-fail",
+            command: `${nodeBin} ${JSON.stringify(waitThenFailScript)} ${JSON.stringify(slowPidFile)} ROOT_CAUSE_FAIL_MARKER`,
+          },
+          {
+            name: "slow-hang",
+            command: `${nodeBin} ${JSON.stringify(slowScript)} ${JSON.stringify(slowPidFile)} ${JSON.stringify(slowDoneFile)}`,
+          },
+        ],
+      });
+      const elapsed1 = Date.now() - start1;
+
+      assert.equal(abortRes.isError, false);
+      assert.ok(elapsed1 < 3_000, `Expected failFast abort in <3000ms, got ${elapsed1}ms`);
+      assert.match(
+        abortRes.text,
+        /^Checks: 0\/2 passed, 1 failed, 1 cancelled \(failFast\) \(wall: \d+ms\)/,
+      );
+      assert.match(abortRes.text, /## \[FAIL \(exit 1\) \d+ms\] fast-fail/);
+      assert.match(abortRes.text, /ROOT_CAUSE_FAIL_MARKER/);
+      assert.match(abortRes.text, /- \[CANCELLED \d+ms\] slow-hang .*: cancelled \(failFast\)/);
+      assert.doesNotMatch(abortRes.text, /NOISY_CANCELLED_STDERR_SHOULD_BE_SUPPRESSED/);
+      assert.equal(await fs.access(slowDoneFile).then(() => true, () => false), false);
+      const slowPid = Number.parseInt((await fs.readFile(slowPidFile, "utf8")).trim(), 10);
+      assert.ok(Number.isInteger(slowPid) && slowPid > 0, `Invalid pid: ${slowPid}`);
+      assert.equal(await waitPidDead(slowPid), true, `Orphan child pid ${slowPid} still alive`);
+
+      // 2. Queued command skip (concurrency: 1)
+      const skipMarker1 = path.join(tmpDir, "skip-1.marker");
+      const skipMarker2 = path.join(tmpDir, "skip-2.marker");
+      const skipRes = await runChecks({
+        cwd: tmpDir,
+        failFast: true,
+        concurrency: 1,
+        commands: [
+          { name: "first-fail", command: `${nodeBin} ${JSON.stringify(quickFailScript)}` },
+          {
+            name: "queued-1",
+            command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(skipMarker1)}`,
+          },
+          {
+            name: "queued-2",
+            command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(skipMarker2)}`,
+          },
+        ],
+      });
+      assert.equal(skipRes.isError, false);
+      assert.match(
+        skipRes.text,
+        /^Checks: 0\/3 passed, 1 failed, 2 skipped \(failFast\) \(wall: \d+ms\)/,
+      );
+      assert.match(skipRes.text, /QUICK_FAIL_MARKER/);
+      assert.match(skipRes.text, /- \[SKIPPED\] queued-1 .*: skipped \(failFast\)/);
+      assert.match(skipRes.text, /- \[SKIPPED\] queued-2 .*: skipped \(failFast\)/);
+      assert.equal(await fs.access(skipMarker1).then(() => true, () => false), false);
+      assert.equal(await fs.access(skipMarker2).then(() => true, () => false), false);
+
+      // 2b. Mixed in-flight cancel + queued skip (concurrency: 2)
+      const mixPidFile = path.join(tmpDir, "mix-slow.pid");
+      const mixDoneFile = path.join(tmpDir, "mix-slow.done");
+      const mixSkipMarker = path.join(tmpDir, "mix-skip.marker");
+      const mixRes = await runChecks({
+        cwd: tmpDir,
+        failFast: true,
+        concurrency: 2,
+        commands: [
+          {
+            name: "mix-fail",
+            command: `${nodeBin} ${JSON.stringify(waitThenFailScript)} ${JSON.stringify(mixPidFile)} MIX_FAIL_MARKER`,
+          },
+          {
+            name: "mix-inflight",
+            command: `${nodeBin} ${JSON.stringify(slowScript)} ${JSON.stringify(mixPidFile)} ${JSON.stringify(mixDoneFile)}`,
+          },
+          {
+            name: "mix-queued",
+            command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(mixSkipMarker)}`,
+          },
+        ],
+      });
+      assert.equal(mixRes.isError, false);
+      assert.match(
+        mixRes.text,
+        /^Checks: 0\/3 passed, 1 failed, 1 cancelled, 1 skipped \(failFast\) \(wall: \d+ms\)/,
+      );
+      assert.match(mixRes.text, /- \[CANCELLED \d+ms\] mix-inflight .*: cancelled \(failFast\)/);
+      assert.match(mixRes.text, /- \[SKIPPED\] mix-queued .*: skipped \(failFast\)/);
+      assert.equal(await fs.access(mixDoneFile).then(() => true, () => false), false);
+      assert.equal(await fs.access(mixSkipMarker).then(() => true, () => false), false);
+      const mixPid = Number.parseInt((await fs.readFile(mixPidFile, "utf8")).trim(), 10);
+      assert.equal(await waitPidDead(mixPid), true, `Orphan mix pid ${mixPid} still alive`);
+
+      // 3. All-PASS with failFast: true
+      const passMarker1 = path.join(tmpDir, "pass-1.marker");
+      const passMarker2 = path.join(tmpDir, "pass-2.marker");
+      const allPassRes = await runChecks({
+        cwd: tmpDir,
+        failFast: true,
+        commands: [
+          {
+            name: "ok-1",
+            command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(passMarker1)}`,
+          },
+          {
+            name: "ok-2",
+            command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(passMarker2)}`,
+          },
+        ],
+      });
+      assert.equal(allPassRes.isError, false);
+      assert.match(allPassRes.text, /^Checks: 2\/2 passed \(wall: \d+ms\)/);
+      assert.doesNotMatch(allPassRes.text, /SKIPPED|CANCELLED|failFast/);
+      assert.equal(await fs.access(passMarker1).then(() => true, () => false), true);
+      assert.equal(await fs.access(passMarker2).then(() => true, () => false), true);
+
+      // 4. Default failFast: false backwards compatibility
+      const compatMarker = path.join(tmpDir, "compat.marker");
+      const compatRes = await runChecks({
+        cwd: tmpDir,
+        concurrency: 1,
+        commands: [
+          { name: "fail-first", command: `${nodeBin} ${JSON.stringify(quickFailScript)}` },
+          {
+            name: "must-run",
+            command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(compatMarker)}`,
+          },
+        ],
+      });
+      assert.equal(compatRes.isError, false);
+      assert.match(compatRes.text, /^Checks: 1\/2 passed, 1 failed \(wall: \d+ms\)/);
+      assert.match(compatRes.text, /- \[PASS \d+ms\] must-run/);
+      assert.equal(await fs.access(compatMarker).then(() => true, () => false), true);
+
+      // 4b. outputMode: "full" + failFast & invalid failFast validation
+      const fullFailFastRes = await runChecks({
+        cwd: tmpDir,
+        outputMode: "full",
+        failFast: true,
+        concurrency: 1,
+        commands: [
+          { name: "full-fail", command: `${nodeBin} ${JSON.stringify(quickFailScript)}` },
+          {
+            name: "full-skip",
+            command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(skipMarker1)}`,
+          },
+        ],
+      });
+      assert.equal(fullFailFastRes.isError, false);
+      assert.match(fullFailFastRes.text, /## \[FAIL \(exit 1\)\] full-fail/);
+      assert.match(fullFailFastRes.text, /- \[SKIPPED\] full-skip .*: skipped \(failFast\)/);
+      assert.doesNotMatch(fullFailFastRes.text, /Tip: omit outputMode/);
+
+      const badFailFast = await runChecks({
+        cwd: tmpDir,
+        failFast: "true" as unknown as boolean,
+        commands: [{ name: "x", command: `${nodeBin} -e "0"` }],
+      });
+      assert.equal(badFailFast.isError, true);
+      assert.match(badFailFast.text, /'failFast' must be a boolean/);
+
+      // 4c. Tight maxChars + spill compatibility under failFast: skipped commands shrink without starving FAIL
+      const verboseFailScript = path.join(tmpDir, "verbose-fail.mjs");
+      await fs.writeFile(
+        verboseFailScript,
+        [
+          "for (let i = 0; i < 60; i++) console.log('build log line ' + i + ' ' + 'x'.repeat(25));",
+          'console.error("CRITICAL_FAILFAST_ERR_LINE");',
+          "process.exit(1);",
+        ].join("\n"),
+        "utf8",
+      );
+      const spillCacheDir = path.join(tmpDir, "ff-spill-cache");
+      const prevCacheDir = process.env.AGY_FAST_CACHE_DIR;
+      const prevSpill = process.env.AGY_FAST_SPILL;
+      const prevGeminiHome = process.env.GEMINI_HOME;
+      process.env.AGY_FAST_CACHE_DIR = spillCacheDir;
+      delete process.env.AGY_FAST_SPILL;
+      delete process.env.GEMINI_HOME;
+      try {
+        const longPad = "pad_".repeat(120);
+        const tightRes = await runChecks({
+          cwd: tmpDir,
+          failFast: true,
+          concurrency: 1,
+          maxChars: 900,
+          commands: [
+            { name: "v-fail", command: `${nodeBin} ${JSON.stringify(verboseFailScript)}` },
+            {
+              name: "v-skip-1",
+              command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(skipMarker1)} ${longPad}`,
+            },
+            {
+              name: "v-skip-2",
+              command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(skipMarker2)} ${longPad}`,
+            },
+          ],
+        });
+        assert.equal(tightRes.isError, false);
+        assert.ok(tightRes.text.length <= 900, `Exceeded 900 chars: ${tightRes.text.length}`);
+        assert.ok(Buffer.byteLength(tightRes.text, "utf8") <= 8_800);
+        assert.match(tightRes.text, /CRITICAL_FAILFAST_ERR_LINE/);
+        assert.match(tightRes.text, /- \[SKIPPED\] v-skip-1: skipped \(failFast\)/);
+        const spillMatch =
+          /\n\.\.\. \[Full output saved: (.+?) \([^)]+\); inspect with read_file\(StartLine, EndLine\) or batch_search\]$/.exec(
+            tightRes.text,
+          );
+        assert.ok(spillMatch, `Expected spill footer:\n${tightRes.text}`);
+        const spillBody = await fs.readFile(spillMatch[1]!, "utf8");
+        assert.match(spillBody, /CRITICAL_FAILFAST_ERR_LINE/);
+        assert.match(spillBody, /- \[SKIPPED\] v-skip-1 .*skipped \(failFast\)/);
+      } finally {
+        if (prevCacheDir === undefined) delete process.env.AGY_FAST_CACHE_DIR;
+        else process.env.AGY_FAST_CACHE_DIR = prevCacheDir;
+        if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
+        else process.env.AGY_FAST_SPILL = prevSpill;
+        if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
+        else process.env.GEMINI_HOME = prevGeminiHome;
+      }
+
+      // 5. outputMode: "full" + failFast must collapse long [SKIPPED]/[CANCELLED] commands
+      //    BEFORE water-fill budgeting so verbose [FAIL] diagnostics are not starved.
+      const bigFailScript = path.join(tmpDir, "big-fail.mjs");
+      await fs.writeFile(
+        bigFailScript,
+        'for (let i = 0; i < 160; i++) console.error(`BIG_FAIL_LINE_${String(i).padStart(3, "0")}: ${"z".repeat(45)}`); process.exit(1);\n',
+        "utf8",
+      );
+      const longArg = "x".repeat(900);
+      const fullStarveRes = await runChecks({
+        cwd: tmpDir,
+        failFast: true,
+        outputMode: "full",
+        concurrency: 1,
+        maxChars: 8_000,
+        commands: [
+          { name: "big-fail", command: `${nodeBin} ${JSON.stringify(bigFailScript)}` },
+          ...Array.from({ length: 8 }, (_, i) => ({
+            name: `skip-${i + 1}`,
+            command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(path.join(tmpDir, `s-${i}.m`))} ${longArg}`,
+          })),
+        ],
+      });
+      assert.equal(fullStarveRes.isError, false);
+      assert.ok(fullStarveRes.text.length <= 8_000);
+      assert.match(fullStarveRes.text, /- \[SKIPPED\] skip-1: skipped \(failFast\)/);
+      // Without pre-water-fill collapsing, [FAIL] was starved to ~880 chars (only ~14 lines).
+      // With collapsing, [FAIL] receives >6,000 chars of the 8,000-char budget.
+      assert.ok(
+        fullStarveRes.text.length >= 6_000,
+        `Expected [FAIL] to use freed budget (>=6000 chars), got ${fullStarveRes.text.length}`,
+      );
+      assert.match(fullStarveRes.text, /BIG_FAIL_LINE_000/);
+      assert.match(fullStarveRes.text, /BIG_FAIL_LINE_159/);
+
+      // 6. Timeout-triggered failFast cancels slow peer and skips queued command
+      const timeoutSleepScript = path.join(tmpDir, "timeout-sleep.mjs");
+      const timeoutQueuedMarker = path.join(tmpDir, "timeout-queued.marker");
+      await fs.writeFile(timeoutSleepScript, "setTimeout(() => {}, 15000);\n", "utf8");
+      const tTimeoutStart = Date.now();
+      const timeoutFailFastRes = await runChecks({
+        cwd: tmpDir,
+        failFast: true,
+        concurrency: 2,
+        commands: [
+          {
+            name: "cmd-timeout",
+            command: `${nodeBin} ${JSON.stringify(timeoutSleepScript)}`,
+            timeoutSec: 1,
+          },
+          {
+            name: "peer-sleep",
+            command: `${nodeBin} ${JSON.stringify(timeoutSleepScript)}`,
+          },
+          {
+            name: "queued-after-timeout",
+            command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(timeoutQueuedMarker)}`,
+          },
+        ],
+      });
+      const timeoutWallMs = Date.now() - tTimeoutStart;
+      assert.equal(timeoutFailFastRes.isError, false);
+      assert.ok(timeoutWallMs < 6_000, `Expected timeout failFast <6000ms, got ${timeoutWallMs}ms`);
+      assert.match(timeoutFailFastRes.text, /\[TIMEOUT/);
+      assert.match(timeoutFailFastRes.text, /- \[CANCELLED \d+ms\] peer-sleep/);
+      assert.match(timeoutFailFastRes.text, /- \[SKIPPED\] queued-after-timeout/);
+      assert.equal(
+        await fs.access(timeoutQueuedMarker).then(() => true, () => false),
+        false,
+        "Queued command after timeout failFast must not execute",
+      );
+
+      // 7. Simultaneous 4-way failure race under failFast: true stays clean with valid counts
+      const simFailScript = path.join(tmpDir, "sim-fail.mjs");
+      await fs.writeFile(
+        simFailScript,
+        'setTimeout(() => { console.error("SIM_BOOM"); process.exit(1); }, 60);\n',
+        "utf8",
+      );
+      const simRes = await runChecks({
+        cwd: tmpDir,
+        failFast: true,
+        concurrency: 4,
+        commands: [
+          { name: "f1", command: `${nodeBin} ${JSON.stringify(simFailScript)}` },
+          { name: "f2", command: `${nodeBin} ${JSON.stringify(simFailScript)}` },
+          { name: "f3", command: `${nodeBin} ${JSON.stringify(simFailScript)}` },
+          { name: "f4", command: `${nodeBin} ${JSON.stringify(simFailScript)}` },
+        ],
+      });
+      assert.equal(simRes.isError, false);
+      assert.match(simRes.text, /^Checks: 0\/4 passed, [1-4] failed/);
+
+      // 8. POSIX SIGTERM-ignoring grandchild with redirected stdio must still be SIGKILL'd
+      //    after parent shell exits on SIGTERM (regression for finish() clearing sigkillTimer)
+      if (process.platform !== "win32") {
+        const gcPidFile = path.join(tmpDir, "grandchild.pid");
+        const gcSpawnerScript = path.join(tmpDir, "gc-spawner.mjs");
+        const gcChildScript = path.join(tmpDir, "gc-ignore-sigterm.mjs");
+        await fs.writeFile(
+          gcChildScript,
+          "process.on('SIGTERM', () => {}); setTimeout(() => {}, 20000);\n",
+          "utf8",
+        );
+        await fs.writeFile(
+          gcSpawnerScript,
+          [
+            'import { spawn } from "node:child_process";',
+            'import fs from "node:fs";',
+            `const gc = spawn(process.execPath, [${JSON.stringify(gcChildScript)}], { stdio: "ignore" });`,
+            `fs.writeFileSync(${JSON.stringify(gcPidFile)}, String(gc.pid), "utf8");`,
+            'process.on("SIGTERM", () => process.exit(143));',
+            "setTimeout(() => {}, 20000);",
+          ].join("\n") + "\n",
+          "utf8",
+        );
+        const failAfterGcScript = path.join(tmpDir, "fail-after-gc.mjs");
+        await fs.writeFile(
+          failAfterGcScript,
+          [
+            'import fs from "node:fs";',
+            "const waitUntil = Date.now() + 3000;",
+            `while (!fs.existsSync(${JSON.stringify(gcPidFile)}) && Date.now() < waitUntil) {`,
+            "  await new Promise((r) => setTimeout(r, 20));",
+            "}",
+            "await new Promise((r) => setTimeout(r, 80));",
+            'console.error("GC_TRIGGER_FAIL");',
+            "process.exit(1);",
+          ].join("\n") + "\n",
+          "utf8",
+        );
+
+        const gcRes = await runChecks({
+          cwd: tmpDir,
+          failFast: true,
+          concurrency: 2,
+          commands: [
+            { name: "trigger-fail", command: `${nodeBin} ${JSON.stringify(failAfterGcScript)}` },
+            { name: "spawn-sigterm-immune-gc", command: `${nodeBin} ${JSON.stringify(gcSpawnerScript)}` },
+          ],
+        });
+        assert.equal(gcRes.isError, false);
+        assert.match(gcRes.text, /GC_TRIGGER_FAIL/);
+        assert.match(gcRes.text, /- \[CANCELLED \d+ms\] spawn-sigterm-immune-gc/);
+        const gcPid = Number((await fs.readFile(gcPidFile, "utf8")).trim());
+        assert.ok(Number.isInteger(gcPid) && gcPid > 0, `Invalid grandchild PID: ${gcPid}`);
+        // Wait past the 400ms POSIX SIGKILL timer for PGID -pid teardown
+        let gcAlive = true;
+        const killDeadline = Date.now() + 2_500;
+        while (Date.now() < killDeadline) {
+          try {
+            process.kill(gcPid, 0);
+            await new Promise((r) => setTimeout(r, 80));
+          } catch {
+            gcAlive = false;
+            break;
+          }
+        }
+        if (gcAlive) {
+          try {
+            process.kill(gcPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        assert.equal(
+          gcAlive,
+          false,
+          `SIGTERM-ignoring grandchild PID ${gcPid} survived failFast abort`,
+        );
+      }
+
+      // 9. Already-aborted AbortSignal unit test on runShellCommandAsync & execBinaryAsync (zero spawn)
+      const noSpawnMarker = path.join(tmpDir, "no-spawn.marker");
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const preShellRes = await runShellCommandAsync(
+        `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(noSpawnMarker)}`,
+        { cwd: tmpDir, timeoutMs: 5_000, signal: preAborted.signal },
+      );
+      assert.equal(preShellRes.aborted, true);
+      assert.equal(preShellRes.exitCode, null);
+      assert.equal(preShellRes.signal, null);
+      assert.equal(preShellRes.timedOut, false);
+      assert.equal(preShellRes.durationMs, 0);
+      assert.equal(preShellRes.stdout, "");
+      assert.equal(preShellRes.stderr, "");
+      assert.equal(await fs.access(noSpawnMarker).then(() => true, () => false), false);
+
+      const preBinRes = await execBinaryAsync(process.execPath, [markerScript, noSpawnMarker], {
+        cwd: tmpDir,
+        timeoutMs: 5_000,
+        signal: preAborted.signal,
+      });
+      assert.equal(preBinRes.aborted, true);
+      assert.equal(preBinRes.durationMs, 0);
+      assert.equal(await fs.access(noSpawnMarker).then(() => true, () => false), false);
+    } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });

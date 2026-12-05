@@ -401,7 +401,14 @@ describe("MCP Stdio Server end-to-end", () => {
       }
       const runChecksTool = tools.find((t) => t.name === "run_checks")!;
       assert.match(runChecksTool.description, /1-line pass summary/i);
+      assert.match(runChecksTool.description, /failFast/i);
       assert.doesNotMatch(runChecksTool.description, /hides pass logs/i);
+      assert.deepEqual(
+        (runChecksTool.inputSchema as { properties?: Record<string, unknown> }).properties
+          ?.failFast,
+        { type: "boolean" },
+        `run_checks (${mode} mode) must expose optional boolean 'failFast' within <= 1280B budget`,
+      );
     }
   });
 

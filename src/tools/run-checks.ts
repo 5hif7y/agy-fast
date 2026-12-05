@@ -43,6 +43,7 @@ export interface RunChecksInput {
   timeoutSec?: number;
   outputMode?: "compact" | "full";
   maxChars?: number;
+  failFast?: boolean;
 }
 
 interface NormalizedCommand {
@@ -55,9 +56,11 @@ interface NormalizedCommand {
 
 interface CheckRunOutcome {
   spec: NormalizedCommand;
-  /** null when the call budget ran out before the command could start. */
+  /** null when the call budget ran out or failFast skipped the command before it could start. */
   result: ExecResult | null;
   passed: boolean;
+  skippedByFailFast?: boolean;
+  cancelledByFailFast?: boolean;
 }
 
 async function mapWithConcurrency<T, R>(
@@ -334,6 +337,14 @@ export async function runChecks(
     return { text: `Error: cwd does not exist: ${baseCwd}`, isError: true };
   }
 
+  if (input.failFast !== undefined && typeof input.failFast !== "boolean") {
+    return {
+      text: "Error: 'failFast' must be a boolean.",
+      isError: true,
+    };
+  }
+  const failFast = input.failFast === true;
+
   const concurrency = clampInt(input.concurrency, 1, 8, 4);
   const defaultTimeoutSec = clampInt(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
   const outputMode = input.outputMode === "full" ? "full" : "compact";
@@ -400,29 +411,50 @@ export async function runChecks(
       : MCP_CALL_BUDGET_SEC * 1000;
   const wallStart = performance.now();
   const deadline = wallStart + safeBudgetMs;
+  const abortController = failFast ? new AbortController() : null;
   const outcomes = await mapWithConcurrency<NormalizedCommand, CheckRunOutcome>(
     normalized,
     concurrency,
     async (spec) => {
+      if (abortController?.signal.aborted) {
+        return { spec, result: null, passed: false, skippedByFailFast: true };
+      }
       const remainingMs = deadline - performance.now();
       // exec-utils clamps timeouts to >=100ms plus kill grace; avoid starting doomed commands
       if (remainingMs < 100) return { spec, result: null, passed: false };
       const result = await runShellCommandAsync(spec.command, {
         cwd: spec.cwd,
         timeoutMs: Math.min(spec.timeoutMs, remainingMs),
+        ...(abortController ? { signal: abortController.signal } : {}),
       });
+      if (result.aborted) {
+        return { spec, result, passed: false, cancelledByFailFast: true };
+      }
       const passed = !result.error && !result.timedOut && result.exitCode === 0;
+      if (!passed && abortController && !abortController.signal.aborted) {
+        abortController.abort();
+      }
       return { spec, result, passed };
     },
   );
   const wallMs = Math.round(performance.now() - wallStart);
 
   const passedCount = outcomes.filter((o) => o.passed).length;
-  const notRunCount = outcomes.filter((o) => !o.result).length;
-  const failedCount = outcomes.length - passedCount - notRunCount;
+  const skippedCount = outcomes.filter((o) => o.skippedByFailFast).length;
+  const cancelledCount = outcomes.filter((o) => o.cancelledByFailFast).length;
+  const notRunCount = outcomes.filter((o) => !o.result && !o.skippedByFailFast).length;
+  const failedCount =
+    outcomes.length - passedCount - skippedCount - cancelledCount - notRunCount;
 
   const counts = [`${passedCount}/${outcomes.length} passed`];
   if (failedCount > 0) counts.push(`${failedCount} failed`);
+  if (cancelledCount > 0 && skippedCount > 0) {
+    counts.push(`${cancelledCount} cancelled, ${skippedCount} skipped (failFast)`);
+  } else if (cancelledCount > 0) {
+    counts.push(`${cancelledCount} cancelled (failFast)`);
+  } else if (skippedCount > 0) {
+    counts.push(`${skippedCount} skipped (failFast)`);
+  }
   if (notRunCount > 0) {
     counts.push(
       `${notRunCount} not run (call time budget of ${Math.round(safeBudgetMs / 1000)}s used up; run them in another call)`,
@@ -498,7 +530,39 @@ export async function runChecks(
   // Precompute normalized/prepared entries once so optional spill re-budgeting avoids redundant ANSI/folding passes.
   const fullPreparedEntries =
     outputMode === "full"
-      ? outcomes.map(({ spec, result, passed }) => {
+      ? outcomes.map(({ spec, result, passed, skippedByFailFast, cancelledByFailFast }) => {
+          if (skippedByFailFast) {
+            const headerLine = `- [SKIPPED] ${spec.name}`;
+            const rawBody = "skipped (failFast)";
+            const fullBlock = `${headerLine} (\`${spec.command}\`): ${rawBody}`;
+            return {
+              notRun: false as const,
+              isFailFastStop: true as const,
+              spec,
+              headerLine,
+              fullPrefix: "",
+              rawBody,
+              fullBlock,
+              charSize: fullBlock.length,
+              byteSize: Buffer.byteLength(fullBlock, "utf8"),
+            };
+          }
+          if (cancelledByFailFast && result) {
+            const headerLine = `- [CANCELLED ${result.durationMs}ms] ${spec.name}`;
+            const rawBody = "cancelled (failFast)";
+            const fullBlock = `${headerLine} (\`${spec.command}\`): ${rawBody}`;
+            return {
+              notRun: false as const,
+              isFailFastStop: true as const,
+              spec,
+              headerLine,
+              fullPrefix: "",
+              rawBody,
+              fullBlock,
+              charSize: fullBlock.length,
+              byteSize: Buffer.byteLength(fullBlock, "utf8"),
+            };
+          }
           if (!result) {
             return { notRun: true as const, spec };
           }
@@ -523,6 +587,7 @@ export async function runChecks(
           const fullBlock = `${fullPrefix}${rawBody}`;
           return {
             notRun: false as const,
+            isFailFastStop: false as const,
             spec,
             headerLine,
             fullPrefix,
@@ -561,7 +626,31 @@ export async function runChecks(
     compactPassPrepared = [];
     compactFailPrepared = [];
     for (let i = 0; i < outcomes.length; i++) {
-      const { spec, result, passed } = outcomes[i]!;
+      const { spec, result, passed, skippedByFailFast, cancelledByFailFast } = outcomes[i]!;
+      if (skippedByFailFast) {
+        const compactHeader = `- [SKIPPED] ${spec.name}`;
+        const body = "skipped (failFast)";
+        compactPassPrepared.push({
+          index: i,
+          compactHeader,
+          body,
+          fullBlock: `${compactHeader} (\`${spec.command}\`): ${body}`,
+          truncated: false,
+        });
+        continue;
+      }
+      if (cancelledByFailFast && result) {
+        const compactHeader = `- [CANCELLED ${result.durationMs}ms] ${spec.name}`;
+        const body = "cancelled (failFast)";
+        compactPassPrepared.push({
+          index: i,
+          compactHeader,
+          body,
+          fullBlock: `${compactHeader} (\`${spec.command}\`): ${body}`,
+          truncated: false,
+        });
+        continue;
+      }
       if (!result) continue;
       if (passed) {
         const meta = formatCompactCommandOutputWithMeta({
@@ -640,7 +729,7 @@ export async function runChecks(
     if (outputMode === "full" && fullPreparedEntries) {
       // True water-filling in full mode (short/empty commands donate 100% of unused budget
       // to rich commands) combined with single-pass Head-Tail folding + header capping.
-      const rawEntries = fullPreparedEntries.map((entry) => {
+      const initialRawEntries = fullPreparedEntries.map((entry) => {
         if (entry.notRun) {
           const block = formatNotRunBlock(entry.spec, availChars);
           return {
@@ -652,6 +741,31 @@ export async function runChecks(
         }
         return entry;
       });
+
+      const initialRawChars = initialRawEntries.reduce((sum, e) => sum + e.charSize, 0);
+      const initialRawBytes = initialRawEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      const needsFailFastCollapse =
+        initialRawChars > availChars || initialRawBytes > availBytes;
+
+      // Collapse verbose [SKIPPED]/[CANCELLED] command echoes BEFORE water-fill
+      // budgeting when the batch overflows so they never starve [FAIL] diagnostics.
+      const rawEntries = needsFailFastCollapse
+        ? initialRawEntries.map((entry) => {
+            if (!entry.notRun && entry.isFailFastStop) {
+              const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
+              if (compactLine !== entry.fullBlock) {
+                truncated = true;
+              }
+              return {
+                ...entry,
+                fullBlock: compactLine,
+                charSize: compactLine.length,
+                byteSize: Buffer.byteLength(compactLine, "utf8"),
+              };
+            }
+            return entry;
+          })
+        : initialRawEntries;
 
       const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
@@ -683,6 +797,16 @@ export async function runChecks(
         }
         truncated = true;
         fullModeTruncated = true;
+        if (entry.isFailFastStop) {
+          const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
+          if (
+            compactLine.length <= charShare &&
+            Buffer.byteLength(compactLine, "utf8") <= byteShare
+          ) {
+            return compactLine;
+          }
+          return sliceUtf8Bytes(sliceSafeChars(compactLine, charShare), byteShare);
+        }
         const prefix = formatCmdHeaderPrefix(
           entry.headerLine,
           entry.spec.command,
@@ -716,8 +840,8 @@ export async function runChecks(
       let passBytes = 0;
 
       for (let i = 0; i < outcomes.length; i++) {
-        const { spec, result } = outcomes[i]!;
-        if (!result) {
+        const { spec, result, skippedByFailFast } = outcomes[i]!;
+        if (!result && !skippedByFailFast) {
           const block = formatNotRunBlock(spec, availChars);
           blocks[i] = block;
           notRunChars += block.length;
@@ -985,7 +1109,17 @@ function buildRunChecksSpillContent(
   outcomes: CheckRunOutcome[],
 ): string {
   const sections: string[] = [summaryHeader];
-  for (const { spec, result, passed } of outcomes) {
+  for (const { spec, result, passed, skippedByFailFast, cancelledByFailFast } of outcomes) {
+    if (skippedByFailFast) {
+      sections.push(`- [SKIPPED] ${spec.name} (\`${spec.command}\`): skipped (failFast)`);
+      continue;
+    }
+    if (cancelledByFailFast && result) {
+      sections.push(
+        `- [CANCELLED ${result.durationMs}ms] ${spec.name} (\`${spec.command}\`): cancelled (failFast)`,
+      );
+      continue;
+    }
     if (!result) {
       sections.push(`## [NOT RUN] ${spec.name}\n$ ${spec.command}`);
       continue;

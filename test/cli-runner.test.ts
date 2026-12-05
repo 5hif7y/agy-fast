@@ -931,4 +931,140 @@ describe("agy-fast --cli direct runner", () => {
       );
     }
   });
+
+  it("supports --fail-fast on check subcommand (in-flight abort, queued skip, all-pass, and --fail-fast=false override)", async () => {
+    const ffDir = path.join(tmpDir, "fail-fast-cli");
+    await fs.mkdir(ffDir, { recursive: true });
+    const nodeBin = JSON.stringify(process.execPath);
+
+    const slowScript = path.join(ffDir, "slow.mjs");
+    await fs.writeFile(
+      slowScript,
+      [
+        'import fs from "node:fs";',
+        "const [pidFile, doneFile] = process.argv.slice(2);",
+        'if (pidFile) fs.writeFileSync(pidFile, String(process.pid), "utf8");',
+        "setTimeout(() => {",
+        '  if (doneFile) fs.writeFileSync(doneFile, "DONE", "utf8");',
+        "}, 15_000);",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const waitFailScript = path.join(ffDir, "wait-fail.mjs");
+    await fs.writeFile(
+      waitFailScript,
+      [
+        'import fs from "node:fs";',
+        "const [pidFile] = process.argv.slice(2);",
+        "const deadline = Date.now() + 4_000;",
+        "while (pidFile && !fs.existsSync(pidFile) && Date.now() < deadline) {",
+        "  await new Promise((r) => setTimeout(r, 15));",
+        "}",
+        'console.error("CLI_FAIL_FAST_BOOM");',
+        "process.exit(2);",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const markerScript = path.join(ffDir, "marker.mjs");
+    await fs.writeFile(
+      markerScript,
+      [
+        'import fs from "node:fs";',
+        "const [markerFile] = process.argv.slice(2);",
+        'if (markerFile) fs.writeFileSync(markerFile, "RAN", "utf8");',
+        'console.log("CLI_MARKER_OK");',
+      ].join("\n"),
+      "utf8",
+    );
+
+    // 1. Concurrent --fail-fast aborts sleeping peer and exits 1 quickly
+    const pidFile = path.join(ffDir, "cli-slow.pid");
+    const doneFile = path.join(ffDir, "cli-slow.done");
+    const t0 = Date.now();
+    const failRes = await runCliSubprocess(
+      [
+        "check",
+        "--fail-fast",
+        `${nodeBin} ${JSON.stringify(waitFailScript)} ${JSON.stringify(pidFile)}`,
+        `${nodeBin} ${JSON.stringify(slowScript)} ${JSON.stringify(pidFile)} ${JSON.stringify(doneFile)}`,
+      ],
+      { cwd: ffDir },
+    );
+    const elapsed = Date.now() - t0;
+    assert.equal(failRes.code, 1, failRes.stderr);
+    assert.ok(elapsed < 3_500, `Expected CLI --fail-fast abort <3500ms, got ${elapsed}ms`);
+    assert.match(failRes.stdout, /^Checks: 0\/2 passed, 1 failed, 1 cancelled \(failFast\)/);
+    assert.match(failRes.stdout, /CLI_FAIL_FAST_BOOM/);
+    assert.match(failRes.stdout, /- \[CANCELLED \d+ms\] check-2 .*: cancelled \(failFast\)/);
+    assert.equal(await fs.access(doneFile).then(() => true, () => false), false);
+
+    // 2. Queued skip with --fail-fast --concurrency 1 exits 1 without spawning 2nd cmd
+    const skipMarker = path.join(ffDir, "cli-skip.marker");
+    const skipRes = await runCliSubprocess(
+      [
+        "check",
+        "--fail-fast",
+        "--concurrency",
+        "1",
+        `${nodeBin} -e "console.error('CLI_FIRST_FAIL'); process.exit(1)"`,
+        `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(skipMarker)}`,
+      ],
+      { cwd: ffDir },
+    );
+    assert.equal(skipRes.code, 1);
+    assert.match(skipRes.stdout, /^Checks: 0\/2 passed, 1 failed, 1 skipped \(failFast\)/);
+    assert.match(skipRes.stdout, /- \[SKIPPED\] check-2 .*: skipped \(failFast\)/);
+    assert.equal(await fs.access(skipMarker).then(() => true, () => false), false);
+
+    // 3. All-pass with --fail-fast exits 0
+    const passMarker = path.join(ffDir, "cli-pass.marker");
+    const passRes = await runCliSubprocess(
+      [
+        "check",
+        "--fail-fast",
+        `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(passMarker)}`,
+        `${nodeBin} -e "console.log('CLI_SECOND_OK')"`,
+      ],
+      { cwd: ffDir },
+    );
+    assert.equal(passRes.code, 0, passRes.stderr);
+    assert.match(passRes.stdout, /^Checks: 2\/2 passed/);
+    assert.equal(await fs.access(passMarker).then(() => true, () => false), true);
+
+    // 4. --fail-fast=false overrides failFast: true in --json input
+    const overrideMarker = path.join(ffDir, "cli-override.marker");
+    const overrideRes = await runCliSubprocess(
+      [
+        "check",
+        "--fail-fast=false",
+        "--json",
+        JSON.stringify({
+          failFast: true,
+          concurrency: 1,
+          commands: [
+            { name: "f1", command: `${nodeBin} -e "process.exit(1)"` },
+            {
+              name: "s2",
+              command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(overrideMarker)}`,
+            },
+          ],
+        }),
+      ],
+      { cwd: ffDir },
+    );
+    assert.equal(overrideRes.code, 1);
+    assert.match(overrideRes.stdout, /^Checks: 1\/2 passed, 1 failed \(wall: \d+ms\)/);
+    assert.equal(await fs.access(overrideMarker).then(() => true, () => false), true);
+
+    // 5. shouldCliExitNonZero flags failFast summary lines
+    assert.equal(
+      shouldCliExitNonZero("run_checks", {
+        text: "Checks: 0/3 passed, 1 failed, 1 cancelled, 1 skipped (failFast) (wall: 55ms)",
+        isError: false,
+      }),
+      true,
+    );
+  });
 });
