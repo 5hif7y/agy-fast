@@ -35,6 +35,13 @@ const BIN_SHIM_SPECS = [
   { name: "agy-fast", relTarget: path.join("scripts", "install.mjs") },
   { name: "agy-fast-mcp", relTarget: path.join("dist", "mcp-server.mjs") },
 ];
+const SPILL_FILENAME_RE = /^spill-\d+-[a-z0-9_-]+-[0-9a-f]+\.txt$/;
+const SPILL_TTL_MS = 24 * 60 * 60 * 1000;
+const SPILL_SCAN_MAX_ENTRIES = 200;
+const SPILL_CONFIG_MAX_BYTES = 64 * 1024;
+const SPILL_DISABLED_VALUES = new Set(["0", "off", "false", "no"]);
+const SPILL_ENABLED_VALUES = new Set(["1", "on", "true", "yes"]);
+const STAGING_DIR_RE = /^staging-\d+-\d+$/;
 const DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 const DEFAULT_CHECK_INTERVAL_HOURS = 4;
 const CONTROL_CHAR_RE = /[\0\r\n]/;
@@ -53,6 +60,7 @@ const CONFIG_PREFERENCE_KEYS = [
   "editsFormat",
   "toolLoading",
   "toolProfile",
+  "spill",
 ];
 const KNOWN_COMMANDS = new Set([
   "install",
@@ -226,6 +234,195 @@ function parseEditsFormat(raw) {
   return norm === "auto" || norm === "array" || norm === "string" ? norm : "";
 }
 
+function parseSpillFlagValue(raw) {
+  const norm = String(raw ?? "").trim().toLowerCase();
+  if (norm === "on" || norm === "true" || norm === "1") return true;
+  if (norm === "off" || norm === "false" || norm === "0") return false;
+  return null;
+}
+
+function parseSpillConfigValue(val) {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const norm = val.trim().toLowerCase();
+    if (!norm) return null;
+    if (SPILL_DISABLED_VALUES.has(norm)) return false;
+    if (SPILL_ENABLED_VALUES.has(norm)) return true;
+  }
+  return null;
+}
+
+function isOwnedByCurrentUser(st) {
+  return process.platform === "win32" || st.uid === process.getuid();
+}
+
+function isSafeOwnedEntry(st, kind) {
+  if (!st || st.isSymbolicLink()) return false;
+  const rightType = kind === "dir" ? st.isDirectory() : st.isFile();
+  return rightType && isOwnedByCurrentUser(st);
+}
+
+function assertSafeConfigEntry(st, targetPath, kind) {
+  if (!st) return;
+  if (st.isSymbolicLink()) {
+    throw new Error(
+      kind === "dir"
+        ? `Refusing to write config inside symlinked cache directory: ${targetPath}`
+        : `Refusing to overwrite symlinked config file: ${targetPath}`,
+    );
+  }
+  const rightType = kind === "dir" ? st.isDirectory() : st.isFile();
+  if (!rightType) {
+    throw new Error(
+      kind === "dir"
+        ? `Refusing to write config: cache path is not a directory: ${targetPath}`
+        : `Refusing to overwrite non-file config path: ${targetPath}`,
+    );
+  }
+  if (!isOwnedByCurrentUser(st)) {
+    throw new Error(
+      `Refusing to write agy-fast config: ${targetPath} is not owned by the current user.`,
+    );
+  }
+}
+
+function resolveSpillCachePaths() {
+  const customCache = process.env.AGY_FAST_CACHE_DIR?.trim();
+  if (customCache) {
+    if (CONTROL_CHAR_RE.test(customCache)) return null;
+    const cacheDir = path.resolve(customCache);
+    const spillDir = path.join(cacheDir, "spills");
+    return { cacheDir, spillDir, strictDirs: [cacheDir, spillDir] };
+  }
+
+  const geminiHome = process.env.GEMINI_HOME?.trim();
+  if (geminiHome) {
+    if (CONTROL_CHAR_RE.test(geminiHome)) return null;
+    const base = path.resolve(geminiHome);
+    const cacheParent = path.join(base, "cache");
+    const cacheDir = path.join(cacheParent, PLUGIN_NAME);
+    const spillDir = path.join(cacheDir, "spills");
+    return { cacheDir, spillDir, strictDirs: [base, cacheParent, cacheDir, spillDir] };
+  }
+
+  const home = getHomeDir()?.trim();
+  if (!home || CONTROL_CHAR_RE.test(home)) return null;
+  const base = path.join(path.resolve(home), ".gemini");
+  const cacheParent = path.join(base, "cache");
+  const cacheDir = path.join(cacheParent, PLUGIN_NAME);
+  const spillDir = path.join(cacheDir, "spills");
+  return { cacheDir, spillDir, strictDirs: [cacheParent, cacheDir, spillDir] };
+}
+
+function formatDisplayPath(rawPath) {
+  const home = getHomeDir()?.trim();
+  if (!home) return rawPath;
+  const resolvedHome = path.resolve(home);
+  const resolvedPath = path.resolve(rawPath);
+  if (toComparePath(resolvedPath) === toComparePath(resolvedHome)) {
+    return "~";
+  }
+  const homePrefix = resolvedHome.endsWith(path.sep)
+    ? resolvedHome
+    : `${resolvedHome}${path.sep}`;
+  if (toComparePath(resolvedPath).startsWith(toComparePath(homePrefix))) {
+    return `~${path.sep}${resolvedPath.slice(homePrefix.length)}`;
+  }
+  return resolvedPath;
+}
+
+async function tryLstat(p) {
+  try {
+    return await fs.lstat(p);
+  } catch {
+    return null;
+  }
+}
+
+async function verifySafeCacheDir(cacheDir, ownedDirs) {
+  if (!cacheDir || CONTROL_CHAR_RE.test(cacheDir)) {
+    return { safeDir: null, unsafe: false };
+  }
+  for (const dir of ownedDirs) {
+    const st = await tryLstat(dir);
+    if (!st) return { safeDir: null, unsafe: false };
+    if (!isSafeOwnedEntry(st, "dir")) return { safeDir: null, unsafe: true };
+  }
+  try {
+    const realCache = await fs.realpath(cacheDir);
+    const realSt = await tryLstat(realCache);
+    if (!realSt) return { safeDir: null, unsafe: false };
+    return isSafeOwnedEntry(realSt, "dir")
+      ? { safeDir: realCache, unsafe: false }
+      : { safeDir: null, unsafe: true };
+  } catch {
+    return { safeDir: null, unsafe: false };
+  }
+}
+
+async function readSafeCacheConfigJson(safeCacheDir, { strict = false } = {}) {
+  const configPath = path.join(safeCacheDir, "config.json");
+  let st;
+  try {
+    st = await lstatSafe(configPath);
+  } catch (err) {
+    if (strict) throw err;
+    return null;
+  }
+  if (!st) return null;
+  if (!isSafeOwnedEntry(st, "file")) {
+    if (strict) assertSafeConfigEntry(st, configPath, "file");
+    return null;
+  }
+  if (st.size > SPILL_CONFIG_MAX_BYTES) return null;
+
+  const noFollow =
+    process.platform !== "win32" && typeof fsConstants.O_NOFOLLOW === "number"
+      ? fsConstants.O_NOFOLLOW
+      : 0;
+  let fh;
+  try {
+    fh = await fs.open(configPath, fsConstants.O_RDONLY | noFollow);
+  } catch (err) {
+    if (strict && err?.code === "ELOOP") {
+      throw new Error(`Refusing to overwrite symlinked config file: ${configPath}`);
+    }
+    if (err?.code === "ENOENT") return null;
+    if (strict) throw err;
+    return null;
+  }
+  try {
+    const fdStat = await fh.stat();
+    if (!isSafeOwnedEntry(fdStat, "file")) {
+      if (strict) assertSafeConfigEntry(fdStat, configPath, "file");
+      return null;
+    }
+    if (fdStat.size > SPILL_CONFIG_MAX_BYTES) return null;
+    const chunks = [];
+    const scratch = Buffer.allocUnsafe(4096);
+    let total = 0;
+    while (true) {
+      const { bytesRead } = await fh.read(scratch, 0, scratch.length, null);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (total > SPILL_CONFIG_MAX_BYTES) return null;
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+    }
+    const raw = Buffer.concat(chunks, total).toString("utf8").replace(/^\uFEFF/, "");
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  } catch (err) {
+    if (strict) throw err;
+    return null;
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
 function resolveEffectiveConfig(cfg = {}, env = process.env) {
   const savedAutoUpdate = parseAutoUpdateMode(cfg.autoUpdate) || null;
   const savedInterval = parseIntervalHours(cfg.checkIntervalHours, { allowString: false });
@@ -234,6 +431,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   const savedEditsFormat = parseEditsFormat(cfg.editsFormat) || null;
   const savedToolLoading = parseToolLoadingValue(cfg.toolLoading) || null;
   const savedToolProfile = parseToolProfileValue(cfg.toolProfile) || null;
+  const savedSpill = parseSpillConfigValue(cfg.spill);
 
   const envAutoUpdate = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
   const envInterval = parseIntervalHours(env.AGY_FAST_UPDATE_INTERVAL_HOURS, {
@@ -244,6 +442,8 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   const envEditsFormat = parseEditsFormat(env.AGY_FAST_EDITS_FORMAT);
   const envToolLoading = parseToolLoadingValue(env.AGY_FAST_TOOL_LOADING);
   const envToolProfile = parseToolProfileValue(env.AGY_FAST_PROFILE);
+  const rawEnvSpill = typeof env.AGY_FAST_SPILL === "string" ? env.AGY_FAST_SPILL.trim() : "";
+  const envSpill = rawEnvSpill ? !SPILL_DISABLED_VALUES.has(rawEnvSpill.toLowerCase()) : null;
 
   const saved = {
     autoUpdate: savedAutoUpdate,
@@ -253,6 +453,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     editsFormat: savedEditsFormat,
     toolLoading: savedToolLoading,
     toolProfile: savedToolProfile,
+    spill: savedSpill,
   };
 
   const effective = {
@@ -263,6 +464,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     editsFormat: envEditsFormat || savedEditsFormat || "auto",
     toolLoading: envToolLoading || savedToolLoading || "eager",
     toolProfile: envToolProfile || savedToolProfile || "full",
+    spill: envSpill !== null ? envSpill : savedSpill !== null ? savedSpill : true,
   };
 
   const envOverrides = {};
@@ -273,6 +475,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   if (envEditsFormat) envOverrides.editsFormat = "AGY_FAST_EDITS_FORMAT";
   if (envToolLoading) envOverrides.toolLoading = "AGY_FAST_TOOL_LOADING";
   if (envToolProfile) envOverrides.toolProfile = "AGY_FAST_PROFILE";
+  if (envSpill !== null) envOverrides.spill = "AGY_FAST_SPILL";
 
   const invalidEnvOverrides = {};
   if (typeof env.AGY_FAST_REPO === "string" && env.AGY_FAST_REPO.trim() && !envRepoUrl) {
@@ -287,37 +490,27 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
 
 async function writeUpdaterConfigFile(patch, { deleteKeys = [] } = {}) {
   const cacheDir = getUpdaterCacheDir();
-  const cfgPath = path.join(cacheDir, "config.json");
+  if (!process.env.AGY_FAST_CACHE_DIR?.trim()) {
+    const cacheParent = path.dirname(cacheDir);
+    assertSafeConfigEntry(await lstatSafe(cacheParent), cacheParent, "dir");
+  }
   const cacheStat = await lstatSafe(cacheDir);
   if (cacheStat) {
-    if (cacheStat.isSymbolicLink()) {
-      throw new Error(`Refusing to write config inside symlinked cache directory: ${cacheDir}`);
-    }
-    if (!cacheStat.isDirectory()) {
-      throw new Error(`Refusing to write config: cache path is not a directory: ${cacheDir}`);
-    }
+    assertSafeConfigEntry(cacheStat, cacheDir, "dir");
   } else {
     await fs.mkdir(
       cacheDir,
       process.platform === "win32" ? { recursive: true } : { recursive: true, mode: 0o700 },
     );
     const createdStat = await lstatSafe(cacheDir);
-    if (!createdStat || createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
+    if (!createdStat) {
       throw new Error(`Refusing to write config inside unsafe cache directory: ${cacheDir}`);
     }
+    assertSafeConfigEntry(createdStat, cacheDir, "dir");
   }
 
-  const cfgStat = await lstatSafe(cfgPath);
-  if (cfgStat) {
-    if (cfgStat.isSymbolicLink()) {
-      throw new Error(`Refusing to overwrite symlinked config file: ${cfgPath}`);
-    }
-    if (!cfgStat.isFile()) {
-      throw new Error(`Refusing to overwrite non-file config path: ${cfgPath}`);
-    }
-  }
-
-  const existing = (await readJsonSafe(cfgPath)) || {};
+  const cfgPath = path.join(cacheDir, "config.json");
+  const existing = (await readSafeCacheConfigJson(cacheDir, { strict: true })) || {};
   const merged = { ...existing, ...patch };
   for (const key of deleteKeys) {
     delete merged[key];
@@ -327,21 +520,28 @@ async function writeUpdaterConfigFile(patch, { deleteKeys = [] } = {}) {
     await fs.writeFile(
       tmpPath,
       `${JSON.stringify(merged, null, 2)}\n`,
-      process.platform === "win32" ? { encoding: "utf8" } : { encoding: "utf8", mode: 0o600 },
+      process.platform === "win32"
+        ? { encoding: "utf8", flag: "wx" }
+        : { encoding: "utf8", mode: 0o600, flag: "wx" },
     );
     try {
       await fs.rename(tmpPath, cfgPath);
-    } catch {
+    } catch (renameErr) {
       const retryStat = await lstatSafe(cfgPath);
-      if (retryStat && retryStat.isSymbolicLink()) {
-        throw new Error(`Refusing to overwrite symlinked config file: ${cfgPath}`);
+      if (retryStat) {
+        assertSafeConfigEntry(retryStat, cfgPath, "file");
+      }
+      const isWinLockedRegularFile =
+        process.platform === "win32" &&
+        retryStat?.isFile() &&
+        (isLockedTargetError(renameErr) || renameErr?.code === "EACCES");
+      if (!isWinLockedRegularFile) {
+        throw renameErr;
       }
       await fs.copyFile(tmpPath, cfgPath);
-      await fs.rm(tmpPath, { force: true }).catch(() => {});
     }
-  } catch (err) {
+  } finally {
     await fs.rm(tmpPath, { force: true }).catch(() => {});
-    throw err;
   }
   return { cfgPath, config: merged };
 }
@@ -395,6 +595,7 @@ function parseArgs(argv) {
   let editsFormat = "";
   let toolLoading = "";
   let toolProfile = "";
+  let spill = null;
   let mcpHost = "";
   let mcpToolsRaw = null;
   let schemaCompat = "";
@@ -553,6 +754,22 @@ function parseArgs(argv) {
         );
       }
       toolProfile = norm;
+    } else if (matchFlag(a, "--spill")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--spill",
+        false,
+        "Missing value after --spill (expected: on | off | true | false | 1 | 0)",
+      );
+      i = nextIdx;
+      const parsedSpill = parseSpillFlagValue(value);
+      if (parsedSpill === null) {
+        throw new Error(
+          `Invalid value after --spill '${value}' (expected: on | off | true | false | 1 | 0)`,
+        );
+      }
+      spill = parsedSpill;
     } else if (matchFlag(a, "--host")) {
       const { value, nextIdx } = consumeFlagValue(
         args,
@@ -689,6 +906,7 @@ function parseArgs(argv) {
     editsFormat,
     toolLoading,
     toolProfile,
+    spill,
     mcpHost,
     mcpToolsRaw,
     schemaCompat,
@@ -743,6 +961,7 @@ function validateCommandOptions(opts) {
   if (opts.channel) configMutationFlags.push("--channel");
   if (opts.repoUrl || opts.clearRepoUrl) configMutationFlags.push("--repo");
   if (opts.editsFormat) configMutationFlags.push("--edits-format");
+  if (opts.spill !== null) configMutationFlags.push("--spill");
 
   if (
     configMutationFlags.length > 0 &&
@@ -773,7 +992,7 @@ function validateCommandOptions(opts) {
   }
   if (opts.reset && (configMutationFlags.length > 0 || opts.toolLoading || opts.toolProfile)) {
     throw new Error(
-      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile).",
+      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --spill).",
     );
   }
 
@@ -843,6 +1062,7 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default eager)
   --profile full|readonly|minimal
                                 Configure enabled MCP tool preset (default full)
+  --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
   --reset                       (config) Clear persisted preferences in config.json
   --json                        (doctor, status, config) Emit structured JSON output
   --host <target>               (mcp-config) Target JSON format: mcp-only | json | generic | antigravity
@@ -3050,6 +3270,146 @@ async function findBundledRipgrep() {
   return null;
 }
 
+async function inspectSpillCache() {
+  const paths = resolveSpillCachePaths();
+  const rawEnv = process.env.AGY_FAST_SPILL?.trim() || "";
+  const customCache = process.env.AGY_FAST_CACHE_DIR?.trim() || "";
+  const geminiHome = process.env.GEMINI_HOME?.trim() || "";
+  const result = {
+    enabled: true,
+    source: "default",
+    envValue: null,
+    ...(rawEnv ? { envOverride: "AGY_FAST_SPILL" } : {}),
+    cacheDir: paths?.cacheDir ?? null,
+    spillDir: paths?.spillDir ?? null,
+    fileCount: 0,
+    totalBytes: 0,
+    expiredCount: 0,
+    orphanedStagingCount: 0,
+    truncatedScan: false,
+    unsafePath: false,
+  };
+
+  const primaryCheck = paths
+    ? await verifySafeCacheDir(paths.cacheDir, paths.strictDirs.slice(0, -1))
+    : { safeDir: null, unsafe: false };
+  if (primaryCheck.unsafe) {
+    result.unsafePath = true;
+  }
+
+  const updaterCacheDir = getUpdaterCacheDir();
+  const sameAsPrimary =
+    Boolean(paths?.cacheDir) &&
+    toComparePath(updaterCacheDir) === toComparePath(paths.cacheDir);
+  let updaterCheck = primaryCheck;
+  if (!sameAsPrimary) {
+    const updaterOwnedDirs = customCache
+      ? [updaterCacheDir]
+      : [path.dirname(updaterCacheDir), updaterCacheDir];
+    updaterCheck = await verifySafeCacheDir(updaterCacheDir, updaterOwnedDirs);
+    if (updaterCheck.unsafe) {
+      result.unsafePath = true;
+    }
+  }
+
+  if (rawEnv) {
+    result.enabled = !SPILL_DISABLED_VALUES.has(rawEnv.toLowerCase());
+    result.source = "env";
+    result.envValue = rawEnv;
+  } else {
+    const primaryCfg = primaryCheck.safeDir
+      ? await readSafeCacheConfigJson(primaryCheck.safeDir)
+      : null;
+    const primaryVal = primaryCfg ? parseSpillConfigValue(primaryCfg.spill) : null;
+    if (primaryVal !== null) {
+      result.enabled = primaryVal;
+      result.source = "config";
+    } else if (!customCache && geminiHome && updaterCheck.safeDir) {
+      const sameRealDir =
+        Boolean(primaryCheck.safeDir) &&
+        toComparePath(updaterCheck.safeDir) === toComparePath(primaryCheck.safeDir);
+      if (!sameRealDir) {
+        const fallbackCfg = await readSafeCacheConfigJson(updaterCheck.safeDir);
+        const fallbackVal = fallbackCfg ? parseSpillConfigValue(fallbackCfg.spill) : null;
+        if (fallbackVal !== null) {
+          result.enabled = fallbackVal;
+          result.source = "config";
+        }
+      }
+    }
+  }
+
+  const stagingScanDirs = [];
+  const seenStagingKeys = new Set();
+  for (const dir of [updaterCheck.safeDir, primaryCheck.safeDir]) {
+    if (!dir) continue;
+    const key = toComparePath(dir);
+    if (seenStagingKeys.has(key)) continue;
+    seenStagingKeys.add(key);
+    stagingScanDirs.push(dir);
+  }
+  for (const dir of stagingScanDirs) {
+    try {
+      const cacheEntries = await fs.readdir(dir);
+      const boundedCacheEntries = cacheEntries.slice(0, SPILL_SCAN_MAX_ENTRIES);
+      for (const name of boundedCacheEntries) {
+        if (!STAGING_DIR_RE.test(name)) continue;
+        const st = await tryLstat(path.join(dir, name));
+        if (isSafeOwnedEntry(st, "dir")) {
+          result.orphanedStagingCount++;
+        }
+      }
+    } catch {
+      // Strictly read-only fail-open
+    }
+  }
+
+  if (!primaryCheck.safeDir) {
+    return result;
+  }
+
+  const spillDirPath = path.join(primaryCheck.safeDir, "spills");
+  const spillDirStat = await tryLstat(spillDirPath);
+  if (!spillDirStat) {
+    return result;
+  }
+  if (!isSafeOwnedEntry(spillDirStat, "dir")) {
+    result.unsafePath = true;
+    return result;
+  }
+
+  try {
+    const realSpill = await fs.realpath(spillDirPath);
+    if (
+      toComparePath(path.dirname(realSpill)) !== toComparePath(primaryCheck.safeDir) ||
+      path.basename(realSpill) !== "spills"
+    ) {
+      result.unsafePath = true;
+      return result;
+    }
+    const entries = await fs.readdir(realSpill);
+    if (entries.length > SPILL_SCAN_MAX_ENTRIES) {
+      result.truncatedScan = true;
+    }
+    const boundedEntries = entries.slice(0, SPILL_SCAN_MAX_ENTRIES);
+    const cutoffMs = Date.now() - SPILL_TTL_MS;
+    for (const name of boundedEntries) {
+      if (!SPILL_FILENAME_RE.test(name)) continue;
+      const st = await tryLstat(path.join(realSpill, name));
+      if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+      result.fileCount++;
+      result.totalBytes += st.size;
+      if (st.mtimeMs < cutoffMs) {
+        result.expiredCount++;
+      }
+    }
+  } catch {
+    // Strictly read-only fail-open
+  }
+
+  return result;
+}
+
 async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const emitJson = Boolean(doctorOpts.json);
   const printText = !quiet && !emitJson;
@@ -3103,6 +3463,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     agyValidated: null,
     isolatedProfiles: [],
     binShims: [],
+    spillCache: null,
     localStorage: null,
     hostHygiene: null,
     localRules: null,
@@ -3347,6 +3708,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     lastError: updaterState.lastError || null,
   };
   report.isolatedProfiles = isolatedProfiles;
+  report.spillCache = await inspectSpillCache();
   report.localStorage = doctorOpts.checkStorage
     ? await inspectLocalAntigravityStorage()
     : null;
@@ -3499,6 +3861,36 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
           : `${hookCheck.bytes > 0 ? "OK" : "EMPTY (FAILED)"} (${hookCheck.durationMs}ms, ${hookCheck.bytes} bytes)`
       }`,
     );
+    const sc = report.spillCache;
+    if (sc) {
+      const spillParts = [];
+      if (sc.source === "config" && !sc.enabled) {
+        spillParts.push("config.json");
+      }
+      const countLabel = sc.truncatedScan ? `${sc.fileCount}+` : `${sc.fileCount}`;
+      const fileWord = sc.fileCount === 1 ? "file" : "files";
+      if (sc.fileCount > 0) {
+        spillParts.push(`${countLabel} ${fileWord}, ${formatByteSize(sc.totalBytes)}`);
+      } else {
+        spillParts.push("0 files");
+      }
+      if (sc.expiredCount > 0) {
+        spillParts.push(`${sc.expiredCount} expired >24h`);
+      }
+      if (sc.orphanedStagingCount > 0) {
+        spillParts.push(`${sc.orphanedStagingCount} orphaned staging dir(s)`);
+      }
+      if (sc.unsafePath) {
+        spillParts.push("unsafe/symlink cache path skipped");
+      }
+      if (sc.spillDir && (sc.enabled || sc.fileCount > 0 || sc.orphanedStagingCount > 0)) {
+        spillParts.push(`dir: ${formatDisplayPath(sc.spillDir)}`);
+      }
+      const spillEnvTag = sc.source === "env" ? " [env: AGY_FAST_SPILL]" : "";
+      console.log(
+        `  - Spill cache : ${sc.enabled ? "on" : "off"} (${spillParts.join("; ")})${spillEnvTag}`,
+      );
+    }
 
     const checkParts = [];
     if (hasUnskippedSemverUpdate) {
@@ -3934,7 +4326,8 @@ async function runInstall(opts) {
     opts.clearRepoUrl ||
     opts.editsFormat ||
     opts.toolLoading ||
-    opts.toolProfile
+    opts.toolProfile ||
+    opts.spill !== null
   ) {
     const patch = {};
     const deleteKeys = [];
@@ -3946,6 +4339,7 @@ async function runInstall(opts) {
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
     if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.spill !== null) patch.spill = opts.spill;
     await writeUpdaterConfigFile(patch, { deleteKeys });
   }
 
@@ -3980,8 +4374,14 @@ async function runInstall(opts) {
 }
 
 async function runConfig(opts) {
-  let cfgPath = path.join(getUpdaterCacheDir(), "config.json");
-  const prevCfg = (await readJsonSafe(cfgPath)) || {};
+  const updaterCacheDir = getUpdaterCacheDir();
+  let cfgPath = path.join(updaterCacheDir, "config.json");
+  const ownedDirs = process.env.AGY_FAST_CACHE_DIR?.trim()
+    ? [updaterCacheDir]
+    : [path.dirname(updaterCacheDir), updaterCacheDir];
+  const safeCheck = await verifySafeCacheDir(updaterCacheDir, ownedDirs);
+  const prevCfg =
+    (safeCheck.safeDir ? await readSafeCacheConfigJson(safeCheck.safeDir) : null) || {};
   const prevRepoUrl = parseRepoUrlValue(prevCfg.repoUrl);
   const prevToolProfile = parseToolProfileValue(prevCfg.toolProfile);
   const clearedCustomRepo =
@@ -4005,6 +4405,7 @@ async function runConfig(opts) {
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
     if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.spill !== null) patch.spill = opts.spill;
 
     if (Object.keys(patch).length > 0 || deleteKeys.length > 0) {
       const res = await writeUpdaterConfigFile(patch, { deleteKeys });
@@ -4110,6 +4511,9 @@ async function runConfig(opts) {
     console.log(`  - editsFormat       : ${effective.editsFormat}${envNote("editsFormat")}`);
     console.log(`  - toolLoading       : ${effective.toolLoading}${envNote("toolLoading")}`);
     console.log(`  - toolProfile       : ${effective.toolProfile}${envNote("toolProfile")}`);
+    console.log(
+      `  - spill             : ${effective.spill ? "on (save >8.8 KB tool outputs to private cache)" : "off"}${envNote("spill")}`,
+    );
     if (invalidEnvOverrides.repoUrl) {
       const compactBadRepo = invalidEnvOverrides.repoUrl.value.replace(/\s+/g, " ").slice(0, 80);
       console.log(
@@ -4179,7 +4583,8 @@ async function runUpdate(opts) {
     opts.intervalHours !== null ||
     opts.editsFormat ||
     opts.toolLoading ||
-    opts.toolProfile
+    opts.toolProfile ||
+    opts.spill !== null
   ) {
     const patch = {};
     if (opts.autoUpdate) patch.autoUpdate = opts.autoUpdate;
@@ -4187,6 +4592,7 @@ async function runUpdate(opts) {
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
     if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.spill !== null) patch.spill = opts.spill;
     await writeUpdaterConfigFile(patch);
   }
 

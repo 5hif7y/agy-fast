@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { isSpillEnabled } from "../src/utils/spill.js";
 
 const INSTALL_SCRIPT = path.resolve(process.cwd(), "scripts", "install.mjs");
 const INSTALL_SH = path.resolve(process.cwd(), "install.sh");
@@ -1764,6 +1765,7 @@ describe("installer", () => {
         editsFormat: "array",
         toolLoading: "lazy",
         toolProfile: "full",
+        spill: true,
       });
       assert.deepEqual(setJson.envOverrides, {});
       assert.match(
@@ -1821,6 +1823,7 @@ describe("installer", () => {
         editsFormat: "auto",
         toolLoading: "eager",
         toolProfile: "full",
+        spill: true,
       });
       assert.deepEqual(JSON.parse(await fs.readFile(statePath, "utf8")), {
         lastCheckAt: "2026-06-03T10:00:00Z",
@@ -1893,6 +1896,7 @@ describe("installer", () => {
         [["config", "--reset", "--auto-update", "off"], /--reset cannot be combined/],
         [["config", "--reset", "--tool-loading=lazy"], /--reset cannot be combined/],
         [["config", "--reset", "--profile=readonly"], /--reset cannot be combined/],
+        [["config", "--reset", "--spill=off"], /--reset cannot be combined/],
       ];
       for (const [args, pattern] of badInvocations) {
         const res = spawnSync(process.execPath, [INSTALL_SCRIPT, ...args], {
@@ -1968,6 +1972,8 @@ describe("installer", () => {
       [["uninstall", "--channel", "main"], /only supported with 'install', 'update', or 'config'/],
       [["mcp-config", "--repo", "https://example.com/a.git"], /only supported with 'install', 'update', or 'config'/],
       [["doctor", "--edits-format", "array"], /only supported with 'install', 'update', or 'config'/],
+      [["doctor", "--spill", "off"], /only supported with 'install', 'update', or 'config'/],
+      [["uninstall", "--spill=off"], /only supported with 'install', 'update', or 'config'/],
       [["doctor", "--tool-loading", "lazy"], /--tool-loading is only supported/],
       [["uninstall", "--tool-loading", "lazy"], /--tool-loading is only supported/],
       [["doctor", "--profile", "readonly"], /--profile is only supported/],
@@ -2989,6 +2995,439 @@ describe("installer", () => {
       assert.ok(copiedMismatchText.includes(`--target "${customCopiedTarget}"`));
     } finally {
       await fs.rm(profHome, { recursive: true, force: true });
+    }
+  });
+
+  it("persists --spill on|off across install/config/update/reset, displays [env: AGY_FAST_SPILL], resolves GEMINI_HOME fallback, blocks symlink writes, and stays fail-open on unreadable spill cache in doctor", async () => {
+    const spillHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-spill-cfg-"));
+    try {
+      const cacheDir = path.join(spillHome, ".gemini", "cache", "agy-fast");
+      const spillsDir = path.join(cacheDir, "spills");
+      const cfgPath = path.join(cacheDir, "config.json");
+      const env = makeIsolatedEnv(spillHome, { AGY_FAST_AUTO_UPDATE: "off" });
+      delete env.AGY_FAST_CACHE_DIR;
+      delete env.AGY_FAST_SPILL;
+
+      // 1. Default config displays spill: on (text + --json)
+      const defaultCfgOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "config"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(defaultCfgOut, /spill\s+: on \(save >8\.8 KB tool outputs to private cache\)/);
+      const defaultCfgJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.strictEqual(defaultCfgJson.effective.spill, true);
+      assert.strictEqual(defaultCfgJson.envOverrides.spill, undefined);
+
+      // 2. Install with --spill=off persists boolean false and reflects in doctor & config
+      const instOffOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp", "--spill=off"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(instOffOut, /Spill cache\s+: off \(config\.json; 0 files\)/);
+      const savedOff = JSON.parse(await fs.readFile(cfgPath, "utf8")) as { spill?: unknown };
+      assert.strictEqual(savedOff.spill, false);
+
+      const cfgOffOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "config"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(cfgOffOut, /spill\s+: off$/m);
+
+      // config --reset removes persisted spill: false back to default true
+      const resetSpillJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--reset", "--no-acp", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.strictEqual(resetSpillJson.saved.spill, undefined);
+      assert.strictEqual(resetSpillJson.effective.spill, true);
+
+      // 3. Normalized boolean aliases (1/true/on/0/false/off) work in config and update
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--spill", "1"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.strictEqual(JSON.parse(await fs.readFile(cfgPath, "utf8")).spill, true);
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update", "--skip-version", "9.9.9", "--spill", "false"],
+        { env, encoding: "utf8" },
+      );
+      assert.strictEqual(JSON.parse(await fs.readFile(cfgPath, "utf8")).spill, false);
+
+      // UTF-8 BOM in config.json is tolerated by config & doctor
+      await fs.writeFile(cfgPath, `\uFEFF${JSON.stringify({ spill: false })}\n`, "utf8");
+      const bomCfgOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "config"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(bomCfgOut, /spill\s+: off$/m);
+
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--spill=true"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.strictEqual(JSON.parse(await fs.readFile(cfgPath, "utf8")).spill, true);
+
+      // 4. Seed real spill files (2 fresh + 1 expired >24h), unrelated file, symlinked spill, and staging dirs
+      await fs.mkdir(spillsDir, { recursive: true, mode: 0o700 });
+      const fresh1 = path.join(spillsDir, "spill-1750000000001-run_checks-aaaaaaaaaaaa.txt");
+      const fresh2 = path.join(spillsDir, "spill-1750000000002-batch_search-bbbbbbbbbbbb.txt");
+      const expired1 = path.join(spillsDir, "spill-1700000000003-apply_edits-cccccccccccc.txt");
+      const unrelated = path.join(spillsDir, "notes.txt");
+      await fs.writeFile(fresh1, "a".repeat(2048), "utf8");
+      await fs.writeFile(fresh2, "b".repeat(1024), "utf8");
+      await fs.writeFile(expired1, "c".repeat(1024), "utf8");
+      await fs.writeFile(unrelated, "unrelated user note", "utf8");
+      const expiredDate = new Date(Date.now() - 48 * 60 * 60 * 1000);
+      await fs.utimes(expired1, expiredDate, expiredDate);
+
+      const staging1 = path.join(cacheDir, "staging-12345-1700000000000");
+      const staging2 = path.join(cacheDir, "staging-67890-1700000000001");
+      await fs.mkdir(staging1, { recursive: true });
+      await fs.mkdir(staging2, { recursive: true });
+
+      const extTarget = path.join(spillHome, "ext-spill-target.txt");
+      await fs.writeFile(extTarget, "z".repeat(4096), "utf8");
+      await fs
+        .symlink(extTarget, path.join(spillsDir, "spill-1750000000004-run_checks-dddddddddddd.txt"))
+        .catch(() => {});
+      await fs
+        .symlink(
+          spillHome,
+          path.join(cacheDir, "staging-99999-1700000000002"),
+          process.platform === "win32" ? "junction" : "dir",
+        )
+        .catch(() => {});
+
+      const docOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(
+        docOut,
+        /Spill cache\s+: on \(3 files, 4\.0 KiB; 1 expired >24h; 2 orphaned staging dir\(s\); dir: ~[/\\]\.gemini[/\\]cache[/\\]agy-fast[/\\]spills\)/,
+      );
+
+      const docJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.strictEqual(docJson.ok, true);
+      assert.strictEqual(docJson.spillCache.enabled, true);
+      assert.strictEqual(docJson.spillCache.source, "config");
+      assert.strictEqual(docJson.spillCache.fileCount, 3);
+      assert.strictEqual(docJson.spillCache.totalBytes, 4096);
+      assert.strictEqual(docJson.spillCache.expiredCount, 1);
+      assert.strictEqual(docJson.spillCache.orphanedStagingCount, 2);
+      assert.strictEqual(docJson.spillCache.unsafePath, false);
+
+      // Strictly read-only: expired file, unrelated file, and staging dirs remain untouched
+      assert.equal((await fs.stat(expired1)).size, 1024);
+      assert.equal(await fs.readFile(unrelated, "utf8"), "unrelated user note");
+      assert.ok((await fs.stat(staging1)).isDirectory());
+
+      // 5. Env AGY_FAST_SPILL overrides config.json with [env: AGY_FAST_SPILL] display in doctor & config
+      const docEnvOff = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env: { ...env, AGY_FAST_SPILL: "0" },
+        encoding: "utf8",
+      });
+      assert.match(
+        docEnvOff,
+        /Spill cache\s+: off \(3 files, 4\.0 KiB; 1 expired >24h; 2 orphaned staging dir\(s\); dir: ~[/\\]\.gemini[/\\]cache[/\\]agy-fast[/\\]spills\) \[env: AGY_FAST_SPILL\]/,
+      );
+      const docEnvOffJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
+          env: { ...env, AGY_FAST_SPILL: "0" },
+          encoding: "utf8",
+        }),
+      );
+      assert.strictEqual(docEnvOffJson.spillCache.enabled, false);
+      assert.strictEqual(docEnvOffJson.spillCache.source, "env");
+      assert.strictEqual(docEnvOffJson.spillCache.envValue, "0");
+      assert.strictEqual(docEnvOffJson.spillCache.envOverride, "AGY_FAST_SPILL");
+
+      const cfgEnvOffText = execFileSync(process.execPath, [INSTALL_SCRIPT, "config"], {
+        env: { ...env, AGY_FAST_SPILL: "0" },
+        encoding: "utf8",
+      });
+      assert.match(cfgEnvOffText, /spill\s+: off \(overridden by AGY_FAST_SPILL env\)/);
+      const cfgEnvOffJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--json"], {
+          env: { ...env, AGY_FAST_SPILL: "0" },
+          encoding: "utf8",
+        }),
+      );
+      assert.strictEqual(cfgEnvOffJson.effective.spill, false);
+      assert.strictEqual(cfgEnvOffJson.envOverrides.spill, "AGY_FAST_SPILL");
+
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--spill", "off"], {
+        env,
+        encoding: "utf8",
+      });
+      const docEnvOn = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env: { ...env, AGY_FAST_SPILL: "1" },
+        encoding: "utf8",
+      });
+      assert.match(
+        docEnvOn,
+        /Spill cache\s+: on \(3 files, 4\.0 KiB;.*\) \[env: AGY_FAST_SPILL\]/,
+      );
+
+      // 6. GEMINI_HOME set (AGY_FAST_CACHE_DIR unset) honors canonical config --spill off & surfaces orphaned staging dirs
+      const isoHome = path.join(spillHome, "p12-home");
+      const isoGem = path.join(spillHome, "p12-iso-gem");
+      const isoTarget = path.join(spillHome, "p12-plugin");
+      const isoEnv = makeIsolatedEnv(isoHome, {
+        AGY_FAST_AUTO_UPDATE: "off",
+        GEMINI_HOME: isoGem,
+      });
+      delete isoEnv.AGY_FAST_CACHE_DIR;
+      delete isoEnv.AGY_FAST_SPILL;
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", isoTarget, "--no-enable", "--no-acp"],
+        { env: isoEnv, encoding: "utf8" },
+      );
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--spill", "off"], {
+        env: isoEnv,
+        encoding: "utf8",
+      });
+      const isoCanonicalCfg = path.join(isoHome, ".gemini", "cache", "agy-fast", "config.json");
+      assert.strictEqual(JSON.parse(await fs.readFile(isoCanonicalCfg, "utf8")).spill, false);
+      assert.strictEqual(
+        isSpillEnabled({ HOME: isoHome, USERPROFILE: isoHome, GEMINI_HOME: isoGem }),
+        false,
+        "runtime isSpillEnabled MUST respect canonical config --spill off when GEMINI_HOME is set",
+      );
+
+      const isoCanonicalStaging = path.join(
+        isoHome,
+        ".gemini",
+        "cache",
+        "agy-fast",
+        "staging-42424-1700000000000",
+      );
+      await fs.mkdir(isoCanonicalStaging, { recursive: true });
+
+      // Even before GEMINI_HOME/cache/agy-fast exists, doctor reports off + canonical orphaned staging dir
+      const docGemBefore = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--target", isoTarget, "--no-acp"],
+        { env: isoEnv, encoding: "utf8" },
+      );
+      assert.match(
+        docGemBefore,
+        /Spill cache\s+: off \(config\.json; 0 files; 1 orphaned staging dir\(s\); dir: .*p12-iso-gem[/\\]cache[/\\]agy-fast[/\\]spills\)/,
+      );
+
+      // Once GEMINI_HOME has a spill file (no explicit config.json there), doctor still reports off + 1 file + 1 orphaned staging dir
+      const isoGemSpills = path.join(isoGem, "cache", "agy-fast", "spills");
+      await fs.mkdir(isoGemSpills, { recursive: true });
+      await fs.writeFile(
+        path.join(isoGemSpills, "spill-1750000000010-run_checks-1234567890ab.txt"),
+        "g".repeat(512),
+        "utf8",
+      );
+      const docGemWithSpill = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--target", isoTarget, "--no-acp"],
+        { env: isoEnv, encoding: "utf8" },
+      );
+      assert.match(
+        docGemWithSpill,
+        /Spill cache\s+: off \(config\.json; 1 file, 512 B; 1 orphaned staging dir\(s\); dir: .*p12-iso-gem[/\\]cache[/\\]agy-fast[/\\]spills\)/,
+      );
+
+      // Explicit GEMINI_HOME/cache/agy-fast/config.json takes precedence over canonical config.json
+      await fs.writeFile(
+        path.join(isoGem, "cache", "agy-fast", "config.json"),
+        JSON.stringify({ spill: true }),
+        "utf8",
+      );
+      const docGemOverrideOn = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--target", isoTarget, "--no-acp"],
+        { env: isoEnv, encoding: "utf8" },
+      );
+      assert.match(
+        docGemOverrideOn,
+        /Spill cache\s+: on \(1 file, 512 B; 1 orphaned staging dir\(s\); dir: .*p12-iso-gem[/\\]cache[/\\]agy-fast[/\\]spills\)/,
+      );
+
+      // 7. Symlink refusal: symlinked config.json, cacheDir, or cacheParent MUST fail without replacing symlink or leaking JSON
+      const symHome = path.join(spillHome, "p11-sym-home");
+      const symCacheDir = path.join(symHome, ".gemini", "cache", "agy-fast");
+      const secretPath = path.join(spillHome, "secret.json");
+      await fs.mkdir(symCacheDir, { recursive: true, mode: 0o700 });
+      await fs.writeFile(secretPath, JSON.stringify({ secret: "leaked" }), "utf8");
+      const symCfgPath = path.join(symCacheDir, "config.json");
+      let fileSymlinkSupported = true;
+      try {
+        await fs.symlink(secretPath, symCfgPath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "EPERM" || code === "EACCES") {
+          fileSymlinkSupported = false;
+        } else {
+          throw err;
+        }
+      }
+      if (fileSymlinkSupported) {
+        const symEnv = makeIsolatedEnv(symHome, { AGY_FAST_AUTO_UPDATE: "off" });
+        delete symEnv.AGY_FAST_CACHE_DIR;
+        delete symEnv.AGY_FAST_SPILL;
+        assert.throws(() => {
+          execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--spill", "off"], {
+            env: symEnv,
+            stdio: "pipe",
+          });
+        }, /symlinked config file/i);
+        assert.strictEqual(
+          (await fs.lstat(symCfgPath)).isSymbolicLink(),
+          true,
+          "symlinked config.json MUST NOT be replaced",
+        );
+        assert.strictEqual(
+          await fs.readFile(secretPath, "utf8"),
+          JSON.stringify({ secret: "leaked" }),
+          "symlink target secret.json MUST remain untouched",
+        );
+        const cacheEntriesAfter = await fs.readdir(symCacheDir);
+        assert.deepEqual(
+          cacheEntriesAfter,
+          ["config.json"],
+          "no leaked temp files may remain after symlink refusal",
+        );
+      }
+
+      const symDirHome = path.join(spillHome, "p11-symdir-home");
+      const symDirParent = path.join(symDirHome, ".gemini", "cache");
+      const outsideTargetDir = path.join(spillHome, "outside-cache-victim");
+      await fs.mkdir(symDirParent, { recursive: true });
+      await fs.mkdir(outsideTargetDir, { recursive: true });
+      let dirSymlinkSupported = true;
+      try {
+        await fs.symlink(
+          outsideTargetDir,
+          path.join(symDirParent, "agy-fast"),
+          process.platform === "win32" ? "junction" : "dir",
+        );
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "EPERM" || code === "EACCES") {
+          dirSymlinkSupported = false;
+        } else {
+          throw err;
+        }
+      }
+      if (dirSymlinkSupported) {
+        const symDirEnv = makeIsolatedEnv(symDirHome, { AGY_FAST_AUTO_UPDATE: "off" });
+        delete symDirEnv.AGY_FAST_CACHE_DIR;
+        delete symDirEnv.AGY_FAST_SPILL;
+        assert.throws(() => {
+          execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--spill", "off"], {
+            env: symDirEnv,
+            stdio: "pipe",
+          });
+        }, /symlinked cache directory/i);
+        assert.deepEqual(await fs.readdir(outsideTargetDir), []);
+      }
+
+      // 8. Fail-open regression on non-root POSIX: EACCES on spill cache parent/dir/config MUST NOT crash doctor or read-only config
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        const eaccesHome = path.join(spillHome, "eacces-home");
+        const eaccesTarget = path.join(spillHome, "eacces-plugin");
+        const eaccesCacheParent = path.join(eaccesHome, ".gemini", "cache");
+        const eaccesCacheDir = path.join(eaccesCacheParent, "agy-fast");
+        const eaccesSpillsDir = path.join(eaccesCacheDir, "spills");
+        const eaccesCfgPath = path.join(eaccesCacheDir, "config.json");
+        const eaccesEnv = makeIsolatedEnv(eaccesHome, { AGY_FAST_AUTO_UPDATE: "off" });
+        delete eaccesEnv.AGY_FAST_CACHE_DIR;
+        delete eaccesEnv.AGY_FAST_SPILL;
+
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "install", "--target", eaccesTarget, "--no-enable", "--no-acp", "--spill=off"],
+          { env: eaccesEnv, encoding: "utf8" },
+        );
+        await fs.mkdir(eaccesSpillsDir, { recursive: true, mode: 0o700 });
+
+        try {
+          // Case A: unreadable config.json (EACCES on open)
+          await fs.chmod(eaccesCfgPath, 0o000);
+          const cfgUnreadableRes = spawnSync(
+            process.execPath,
+            [INSTALL_SCRIPT, "doctor", "--target", eaccesTarget, "--no-acp", "--json"],
+            { env: eaccesEnv, encoding: "utf8" },
+          );
+          assert.equal(cfgUnreadableRes.status, 0, cfgUnreadableRes.stderr);
+          assert.equal(JSON.parse(cfgUnreadableRes.stdout).ok, true);
+          await fs.chmod(eaccesCfgPath, 0o600);
+
+          // Case B: non-traversable cacheDir (EACCES on lstatSafe(config.json) and lstatSafe(spills))
+          await fs.chmod(eaccesCacheDir, 0o000);
+          const dirUnreadableDoc = spawnSync(
+            process.execPath,
+            [INSTALL_SCRIPT, "doctor", "--target", eaccesTarget, "--no-acp", "--json"],
+            { env: eaccesEnv, encoding: "utf8" },
+          );
+          assert.equal(dirUnreadableDoc.status, 0, dirUnreadableDoc.stderr);
+          const dirUnreadableJson = JSON.parse(dirUnreadableDoc.stdout);
+          assert.equal(dirUnreadableJson.ok, true);
+          assert.equal(dirUnreadableJson.spillCache.enabled, true);
+          assert.equal(dirUnreadableJson.spillCache.fileCount, 0);
+
+          const dirUnreadableCfg = spawnSync(
+            process.execPath,
+            [INSTALL_SCRIPT, "config", "--json"],
+            { env: eaccesEnv, encoding: "utf8" },
+          );
+          assert.equal(dirUnreadableCfg.status, 0, dirUnreadableCfg.stderr);
+          assert.equal(JSON.parse(dirUnreadableCfg.stdout).effective.spill, true);
+          await fs.chmod(eaccesCacheDir, 0o700);
+
+          // Case C: non-traversable cacheParent (EACCES on lstatSafe(cacheDir) inside verifySafeCacheDir)
+          await fs.chmod(eaccesCacheParent, 0o000);
+          const parentUnreadableDoc = spawnSync(
+            process.execPath,
+            [INSTALL_SCRIPT, "doctor", "--target", eaccesTarget, "--no-acp"],
+            { env: eaccesEnv, encoding: "utf8" },
+          );
+          assert.equal(parentUnreadableDoc.status, 0, parentUnreadableDoc.stderr);
+          assert.match(parentUnreadableDoc.stdout, /Spill cache\s+: on \(0 files/);
+        } finally {
+          await fs.chmod(eaccesCacheParent, 0o700).catch(() => {});
+          await fs.chmod(eaccesCacheDir, 0o700).catch(() => {});
+          await fs.chmod(eaccesCfgPath, 0o600).catch(() => {});
+        }
+      }
+
+      // 9. Invalid --spill values fail fast
+      for (const badArgs of [
+        ["config", "--spill"],
+        ["config", "--spill="],
+        ["config", "--spill", "--json"],
+        ["config", "--spill", "maybe"],
+        ["config", "--spill=invalid"],
+      ]) {
+        assert.throws(() => {
+          execFileSync(process.execPath, [INSTALL_SCRIPT, ...badArgs], { env, stdio: "pipe" });
+        }, /--spill/);
+      }
+    } finally {
+      await fs.rm(spillHome, { recursive: true, force: true });
     }
   });
 });
