@@ -244,8 +244,10 @@ export function hydrateErrorContext(
     }
 
     let realPath = realPathCache.get(candidateAbs);
+    let isNewRealPath = false;
     if (realPath === undefined) {
       if (unmatchedProbes >= MAX_PROBES) break;
+      isNewRealPath = true;
       try {
         const resolved = fs.realpathSync(candidateAbs);
         if (!isInsideDir(resolved, cwdReal) || isSensitiveFile(resolved)) {
@@ -266,7 +268,10 @@ export function hydrateErrorContext(
     if (seenKeys.has(dedupeKey)) continue;
 
     let fileLines = fileLinesCache.get(realPath);
+    let isNewlyLoadedFile = false;
     if (fileLines === undefined) {
+      if (unmatchedProbes >= MAX_PROBES) break;
+      isNewlyLoadedFile = true;
       try {
         const stat = fs.statSync(realPath);
         if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_SOURCE_FILE_BYTES) {
@@ -286,10 +291,12 @@ export function hydrateErrorContext(
         fileLines = null;
       }
       fileLinesCache.set(realPath, fileLines);
-      if (!fileLines) unmatchedProbes++;
     }
 
-    if (!fileLines || cand.line < 1 || cand.line > fileLines.length) continue;
+    if (!fileLines || cand.line < 1 || cand.line > fileLines.length) {
+      if (isNewRealPath || isNewlyLoadedFile) unmatchedProbes++;
+      continue;
+    }
 
     seenKeys.add(dedupeKey);
     resolvedSites.push({

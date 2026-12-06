@@ -1296,11 +1296,18 @@ describe("output-filter", () => {
     });
     assert.match(lintWarns, /Built in 0\.85s \[3 warnings \(e\.g\./);
 
-    // 5. Passing test case names containing "warning", "warning:", "skipped", or "0 tests" NEVER trigger false positives
+    // 5. Passing test case names & test/suite headers (TAP `# Subtest:`, Node spec `▶`, Go `=== RUN/PAUSE/CONT`)
+    //    containing "warning", "warning:", "skipped", or "0 tests" NEVER trigger false positives
     const benignTestNames = formatCompactCommandOutput({
       stdout: [
         "> app@1.0.0 test",
         "> node --test --test-name-pattern='warning:'",
+        "▶ handles warning: broken json gracefully and >3 skipped entries",
+        "# Subtest: handles >3 skipped entries and emits warning: noisy",
+        "api:test: # Subtest: handles 4 skipped items cleanly",
+        "=== RUN   TestSkipped3Warning",
+        "=== PAUSE TestSkipped3Warning",
+        "=== CONT  TestSkipped3Warning",
         "✔ emits warning for broken json (1.2ms)",
         "✔ emits warning: broken json payload (0.8ms)",
         "✔ handles 3 skipped tasks cleanly (0.9ms)",
@@ -1322,6 +1329,27 @@ describe("output-filter", () => {
       maxChars: 1000,
     });
     assert.equal(benignTestNames, "tests 6 | pass 6 | fail 0");
+
+    // 5b. Real TAP `# skipped 3` and compiler warning lines STILL surface even alongside `# Subtest:` / `▶` headers
+    const tapHeadersWithRealSignals = formatCompactCommandOutput({
+      stdout: [
+        "# Subtest: handles >9 skipped entries with warning: noisy",
+        "▶ suite mentioning 8 skipped tasks",
+        "src/a.ts:12:5 warning TS6133: unused var",
+        "ok 1 - passes",
+        "# tests 5",
+        "# pass 2",
+        "# fail 0",
+        "# skipped 3",
+        "Built in 0.4s",
+        "Done in 0.5s",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      maxChars: 1000,
+    });
+    assert.match(tapHeadersWithRealSignals, /\[3 skipped; 1 warning \(e\.g\. src\/a\.ts:12:5 warning TS6133: unused var\)\]$/);
 
     // 6. Signal tags are preserved when compact PASS summary overflows 300 chars (never chopped off)
     const longZeroMeta = formatCompactCommandOutputWithMeta({

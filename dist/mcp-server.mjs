@@ -1504,6 +1504,7 @@ var POSITIVE_TESTS_PASSED_PATTERN = /\b[1-9]\d*\s+(?:passed|passing|tests?\s+pas
 var NONZERO_SKIPPED_PATTERN = /\b([1-9]\d*)\s+(?:skipped|xfailed|todo)\b|^(?:ℹ|#)\s+(?:skipped|todo)\s+([1-9]\d*)$/i;
 var EXIT0_WARNING_LINE_PATTERN = /(?:^|\s)(?:warning(?:\s+TS\d+|\s*\[[^\]]+\]|\s*:)|WARN(?:\s*:|\s*\[)|DeprecationWarning\s*:|Circular\s+dependency\b)/i;
 var ZERO_WARNINGS_LINE_PATTERN = /\b0\s+warnings?\b|\bno\s+warnings?\b/i;
+var EXIT0_TEST_HEADER_LINE_PATTERN = /^(?:#\s+Subtest:\s|▶\s|===\s+(?:RUN|PAUSE|CONT)\s)/i;
 function extractExitZeroSignals(lines, summaryText) {
   let zeroTestsDetected = false;
   let positiveTestsPassed = false;
@@ -1512,6 +1513,7 @@ function extractExitZeroSignals(lines, summaryText) {
   for (const line of lines) {
     const { inner } = stripMonorepoPrefix(line);
     if (isInvocationBannerLine(inner)) continue;
+    if (EXIT0_TEST_HEADER_LINE_PATTERN.test(inner)) continue;
     if (isUnambiguousTestPassLine(inner) && !CHECKMARK_SUMMARY_ALLOW_PATTERN.test(inner)) {
       continue;
     }
@@ -1913,8 +1915,10 @@ function hydrateErrorContext(failureText, options) {
       continue;
     }
     let realPath = realPathCache.get(candidateAbs);
+    let isNewRealPath = false;
     if (realPath === void 0) {
       if (unmatchedProbes >= MAX_PROBES) break;
+      isNewRealPath = true;
       try {
         const resolved = fs2.realpathSync(candidateAbs);
         if (!isInsideDir(resolved, cwdReal) || isSensitiveFile(resolved)) {
@@ -1933,7 +1937,10 @@ function hydrateErrorContext(failureText, options) {
     const dedupeKey = `${realPath}:${cand.line}`;
     if (seenKeys.has(dedupeKey)) continue;
     let fileLines = fileLinesCache.get(realPath);
+    let isNewlyLoadedFile = false;
     if (fileLines === void 0) {
+      if (unmatchedProbes >= MAX_PROBES) break;
+      isNewlyLoadedFile = true;
       try {
         const stat = fs2.statSync(realPath);
         if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_SOURCE_FILE_BYTES) {
@@ -1951,9 +1958,11 @@ function hydrateErrorContext(failureText, options) {
         fileLines = null;
       }
       fileLinesCache.set(realPath, fileLines);
-      if (!fileLines) unmatchedProbes++;
     }
-    if (!fileLines || cand.line < 1 || cand.line > fileLines.length) continue;
+    if (!fileLines || cand.line < 1 || cand.line > fileLines.length) {
+      if (isNewRealPath || isNewlyLoadedFile) unmatchedProbes++;
+      continue;
+    }
     seenKeys.add(dedupeKey);
     resolvedSites.push({
       relPath: toPosixPath(path2.relative(cwdReal, realPath)),

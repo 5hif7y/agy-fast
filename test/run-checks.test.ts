@@ -2292,6 +2292,32 @@ describe("run_checks", () => {
       assert.ok(afterCachedMiss);
       assert.match(afterCachedMiss, /@ src\/calc\.ts:2-6/);
 
+      // 6b. Probe cap also bounds >30 distinct EXISTING files with out-of-range line numbers
+      const outOfRangeDir = path.join(projDir, "oor");
+      await fs.mkdir(outOfRangeDir, { recursive: true });
+      for (let i = 0; i < 35; i++) {
+        await fs.writeFile(path.join(outOfRangeDir, `f_${i}.ts`), `export const n = ${i};\n`, "utf8");
+      }
+      const existingOor35 = [
+        ...Array.from({ length: 35 }, (_, i) => `oor/f_${i}.ts(999,1): error TS2304: out of bounds`),
+        "src/calc.ts(4,9): error TS2322: trailing real error after 35 existing-file OOR probes",
+      ].join("\n");
+      assert.equal(
+        hydrateErrorContext(existingOor35, { cwd: projDir, maxExtraChars: 1000 }),
+        null,
+      );
+      // Repeated out-of-range references to a single cached existing file do not exhaust probe budget
+      const repeatedExistingOor = [
+        ...Array.from({ length: 50 }, (_, i) => `oor/f_0.ts(${100 + i},1): error TS2304: out of bounds`),
+        "src/calc.ts(4,9): error TS2322: real error after repeated OOR on one cached file",
+      ].join("\n");
+      const afterCachedExistingOor = hydrateErrorContext(repeatedExistingOor, {
+        cwd: projDir,
+        maxExtraChars: 1000,
+      });
+      assert.ok(afterCachedExistingOor);
+      assert.match(afterCachedExistingOor, /@ src\/calc\.ts:2-6/);
+
       // 7. Never exceed maxChars or 8800 UTF-8 bytes, zero eviction under tight budget,
       //    and spill re-render hydrates cleanly strictly inside leftover budget after spill footer
       assert.equal(

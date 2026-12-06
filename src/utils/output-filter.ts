@@ -1232,6 +1232,8 @@ const NONZERO_SKIPPED_PATTERN =
 const EXIT0_WARNING_LINE_PATTERN =
   /(?:^|\s)(?:warning(?:\s+TS\d+|\s*\[[^\]]+\]|\s*:)|WARN(?:\s*:|\s*\[)|DeprecationWarning\s*:|Circular\s+dependency\b)/i;
 const ZERO_WARNINGS_LINE_PATTERN = /\b0\s+warnings?\b|\bno\s+warnings?\b/i;
+const EXIT0_TEST_HEADER_LINE_PATTERN =
+  /^(?:#\s+Subtest:\s|▶\s|===\s+(?:RUN|PAUSE|CONT)\s)/i;
 
 function extractExitZeroSignals(lines: string[], summaryText: string): string | null {
   let zeroTestsDetected = false;
@@ -1242,8 +1244,10 @@ function extractExitZeroSignals(lines: string[], summaryText: string): string | 
   for (const line of lines) {
     const { inner } = stripMonorepoPrefix(line);
     if (isInvocationBannerLine(inner)) continue;
-    // Skip individual passing test case lines (e.g. `✔ emits warning: ...`, `✔ handles 3 skipped tasks`)
+    // Skip test/suite headers (TAP `# Subtest: ...`, Node spec `▶ ...`, Go `=== RUN/PAUSE/CONT ...`)
+    // and individual passing test case lines (e.g. `✔ emits warning: ...`, `✔ handles 3 skipped tasks`)
     // while keeping genuine checkmark summary lines (e.g. `✓ 12 tests passed, 3 skipped`).
+    if (EXIT0_TEST_HEADER_LINE_PATTERN.test(inner)) continue;
     if (isUnambiguousTestPassLine(inner) && !CHECKMARK_SUMMARY_ALLOW_PATTERN.test(inner)) {
       continue;
     }
