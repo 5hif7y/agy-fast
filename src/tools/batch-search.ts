@@ -209,6 +209,27 @@ const ALLOWED_REMOTE_SUBCOMMANDS = new Set(["show", "get-url"]);
 
 // Only -e and -f can legitimately take a dash-prefixed value in git grep.
 const GREP_SHORT_VALUE_CHARS = new Set(["e", "f"]);
+// Short numeric-value flags (`OPT_INTEGER`) in git grep; sticky tails must be decimal
+// (with optional k/m/g suffix) so hex literals like `-m0xf` cannot masquerade as `-f`.
+const GREP_SHORT_NUMERIC_VALUE_CHARS = new Set(["A", "B", "C", "m"]);
+const GREP_LONG_NUMERIC_VALUE_FLAGS = new Set([
+  "--context",
+  "--before-context",
+  "--after-context",
+  "--max-count",
+  "--max-depth",
+  "--threads",
+]);
+// Strict allowlist of non-value short flags (and `-NUM` context digits) in git grep.
+// Rejecting unknown short chars (e.g. `O`, `x`) also blocks separate negative-hex args
+// like `-m -0xf` or `--max-c -0xf` from ever triggering `expectValue` on trailing `e`/`f`.
+const ALLOWED_GREP_SHORT_BOOL_CHARS = new Set([
+  "v", "i", "w", "a", "I", "r", "E", "G", "F", "P",
+  "n", "h", "H", "l", "L", "z", "o", "c", "p", "W", "q",
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+]);
+const GREP_NUMERIC_VALUE_RE = /^\d+[kKmMgG]?$/;
+const GREP_SEPARATE_NUMERIC_VALUE_RE = /^[+-]?\d+[kKmMgG]?$/;
 
 // Strict exact allowlist for git cat-file (no prefix abbreviations, preventing --t -> --textconv).
 const ALLOWED_CAT_FILE_SHORT_FLAGS = new Set(["-t", "-s", "-p", "-e"]);
@@ -514,9 +535,17 @@ export function validateReadonlyGitArgs(pattern: string): string[] {
     }
   } else if (subcmd === "grep") {
     let expectValue = false;
+    let expectNumericValue = false;
     for (const arg of rest) {
       if (expectValue) {
         expectValue = false;
+        continue;
+      }
+      if (expectNumericValue) {
+        expectNumericValue = false;
+        if (!GREP_SEPARATE_NUMERIC_VALUE_RE.test(arg)) {
+          throw new Error(`Flag '${arg}' is not allowed in read-only git grep query`);
+        }
         continue;
       }
       if (arg === "--") {
@@ -528,18 +557,32 @@ export function validateReadonlyGitArgs(pattern: string): string[] {
         if (flagName.startsWith("--op") || flagName.startsWith("--no-ind")) {
           throw new Error(`Flag '${arg}' is not allowed in read-only git grep query`);
         }
+        if (eqIdx === -1 && GREP_LONG_NUMERIC_VALUE_FLAGS.has(flagName)) {
+          expectNumericValue = true;
+        }
       } else if (arg.startsWith("-") && arg.length > 1) {
         const chars = arg.slice(1);
         for (let i = 0; i < chars.length; i++) {
           const ch = chars[i]!;
-          if (ch === "O") {
-            throw new Error(`Flag '${arg}' is not allowed in read-only git grep query`);
+          if (GREP_SHORT_NUMERIC_VALUE_CHARS.has(ch)) {
+            const tail = chars.slice(i + 1);
+            if (tail.length > 0) {
+              if (!GREP_NUMERIC_VALUE_RE.test(tail)) {
+                throw new Error(`Flag '${arg}' is not allowed in read-only git grep query`);
+              }
+            } else {
+              expectNumericValue = true;
+            }
+            break;
           }
           if (GREP_SHORT_VALUE_CHARS.has(ch)) {
             if (i === chars.length - 1) {
               expectValue = true;
             }
             break;
+          }
+          if (!ALLOWED_GREP_SHORT_BOOL_CHARS.has(ch)) {
+            throw new Error(`Flag '${arg}' is not allowed in read-only git grep query`);
           }
         }
       }
@@ -2204,6 +2247,8 @@ function hardenGitExecArgs(validatedArgs: string[]): string[] {
 
   return [
     "--no-optional-locks",
+    "-c",
+    "core.alternateRefsCommand=",
     "-c",
     "core.fsmonitor=false",
     "-c",
