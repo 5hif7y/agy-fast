@@ -398,6 +398,25 @@ describe("run_checks", () => {
       needsPowerShellOnWindows("echo don't fail\npwsh --version\nGet-ChildItem"),
       true,
     );
+    // Apostrophes in contractions must not latch single-quote state in `;` chaining detection
+    assert.equal(needsPowerShellOnWindows("echo don't fail\ngit status; git diff"), true);
+    assert.equal(needsPowerShellOnWindows("echo don't; echo ok"), true);
+    assert.equal(needsPowerShellOnWindows("echo don't fail; echo it's ok"), true);
+    // Backtick template literal ending right before closing `"` on a non-PS line must NOT leak quote state onto line 2
+    assert.equal(
+      needsPowerShellOnWindows('node -e "const s = `a`"\npowershell -NoProfile -Command "Get-Date"'),
+      false,
+    );
+    assert.deepEqual(
+      planWindowsShellRoute('node -e "const s = `a`"\npowershell -NoProfile -Command "Get-Date"'),
+      {
+        kind: "cmd-multiline-batch",
+        command: 'node -e "const s = `a`"\npowershell -NoProfile -Command "Get-Date"',
+      },
+    );
+    assert.equal(needsPowerShellOnWindows('node -e "const s = `a`"\nGet-ChildItem'), true);
+    assert.equal(needsPowerShellOnWindows('node -e "const s = `a`"\ngit status; git diff'), true);
+    assert.equal(needsPowerShellOnWindows('node -e "const s = `a`" && echo "(Get-Item)"'), false);
     assert.equal(needsPowerShellOnWindows("powershell -NoProfile -Command Get-Date\necho DONE"), false);
     assert.equal(
       needsPowerShellOnWindows('powershell -NoProfile -Command "Get-Date"\necho DONE'),
@@ -539,6 +558,25 @@ describe("run_checks", () => {
         "@'\n\"@\n'@ | ForEach-Object { $_ }\n\"C:\\Program Files\\nodejs\\node.exe\" -v",
       ),
       "@'\n\"@\n'@ | ForEach-Object { $_ }\n& \"C:\\Program Files\\nodejs\\node.exe\" -v",
+    );
+
+    // Unquoted backtick escapes (e.g. `` a`'b ``) must NOT open an unclosed quote, while trailing EOL backtick stays a line continuation
+    const unquotedBacktickWrapped = wrapMultilinePowerShellFailFast(
+      'Write-Output a`\'b\nSet-Location "missing"\nWrite-Output "after"',
+    );
+    assert.match(unquotedBacktickWrapped, /Write-Output a`'b\n\$__agyOk = \$\?;/);
+    assert.match(unquotedBacktickWrapped, /Set-Location "missing"\n\$__agyOk = \$\?;/);
+    assert.match(unquotedBacktickWrapped, /Write-Output "after"\n\$__agyOk = \$\?;/);
+
+    const trailingBacktickWrapped = wrapMultilinePowerShellFailFast(
+      'Get-ChildItem `\n  -Name\nWrite-Output "after"',
+    );
+    assert.doesNotMatch(trailingBacktickWrapped, /Get-ChildItem `\n\$__agyOk = \$\?;/);
+    assert.match(trailingBacktickWrapped, /-Name\n\$__agyOk = \$\?;/);
+
+    assert.equal(
+      formatPowerShellCommand('Write-Output a`\'b\n"C:\\Program Files\\nodejs\\node.exe" -v'),
+      'Write-Output a`\'b\n& "C:\\Program Files\\nodejs\\node.exe" -v',
     );
 
     // Multiline `<# ... #>` block comments containing apostrophes must NOT latch single-quote state
@@ -983,6 +1021,31 @@ describe("run_checks", () => {
     assert.match(
       unclosedIfBatch,
       /exit \/b 1\r\nif %ERRORLEVEL% neq 0 exit \/b %ERRORLEVEL%\r\necho AFTER/,
+    );
+
+    // `for ... in (...)` value lists must NEVER get `call ` injected (including wildcards like `*.cmd`),
+    // while `do (...)` command blocks STILL prefix `call ` on batch shims
+    assert.equal(isWindowsBatchShimCommand("*.cmd"), false);
+    assert.equal(isWindowsBatchShimCommand("foo?.bat"), false);
+
+    const forInBatch = buildWindowsCmdBatchScript(
+      [
+        "for %%f in (*.cmd) do echo %%f",
+        "for %%f in (build.cmd test.cmd) do echo %%f",
+        "for %%t in (npm yarn) do echo %%t",
+        "for %%t in (a b) do (npm test)",
+        "for %%t in (a b) do (",
+        "  npm test",
+        ")",
+      ].join("\n"),
+    );
+    assert.match(forInBatch, /\r\nfor %%f in \(\*\.cmd\) do echo %%f\r\n/);
+    assert.match(forInBatch, /\r\nfor %%f in \(build\.cmd test\.cmd\) do echo %%f\r\n/);
+    assert.match(forInBatch, /\r\nfor %%t in \(npm yarn\) do echo %%t\r\n/);
+    assert.match(forInBatch, /\r\nfor %%t in \(a b\) do \(call npm test\)\r\n/);
+    assert.match(
+      forInBatch,
+      /\r\nfor %%t in \(a b\) do \(\r\n  call npm test\r\n\)\r\nif %ERRORLEVEL% neq 0 exit \/b %ERRORLEVEL%\r\n$/,
     );
   });
 

@@ -2499,11 +2499,22 @@ function unwrapTrivialWindowsPowerShellCommand(command) {
   }
   return inner;
 }
+function isPowerShellBacktickDoubleQuoteEscape(command, backtickIdx, sawTemplateBacktick) {
+  if (sawTemplateBacktick || command[backtickIdx + 1] !== '"') {
+    return false;
+  }
+  const nextNl = command.indexOf("\n", backtickIdx + 2);
+  const nextCr = command.indexOf("\r", backtickIdx + 2);
+  const lineEnd = nextNl === -1 ? nextCr === -1 ? command.length : nextCr : nextCr === -1 ? nextNl : Math.min(nextNl, nextCr);
+  const nextQuote = command.indexOf('"', backtickIdx + 2);
+  return nextQuote !== -1 && nextQuote < lineEnd;
+}
 function hasPowerShellSemicolonChaining(command, withoutSingle, unquoted) {
   if (WINDOWS_CMD_ENV_VAR_RE.test(withoutSingle) || WINDOWS_CMD_UNQUOTED_SYNTAX_RE.test(unquoted) || WINDOWS_PS51_CHAIN_OPERATOR_RE.test(unquoted)) {
     return false;
   }
   let quote = null;
+  let sawTemplateBacktick = false;
   let sawLeadingToken = false;
   let atStatementStart = true;
   let hasSemicolonChain = false;
@@ -2521,8 +2532,22 @@ function hasPowerShellSemicolonChaining(command, withoutSingle, unquoted) {
       continue;
     }
     if (quote === '"') {
-      if ((ch === "\\" || ch === "`") && (next === ch || next === '"')) {
+      if (ch === "\\" && (next === "\\" || next === '"')) {
         i++;
+        continue;
+      }
+      if (ch === "`") {
+        if (next === "`") {
+          i++;
+          continue;
+        }
+        if (isPowerShellBacktickDoubleQuoteEscape(command, i, sawTemplateBacktick)) {
+          i++;
+          continue;
+        }
+        if (next !== '"') {
+          sawTemplateBacktick = true;
+        }
         continue;
       }
       if (ch === '"') {
@@ -2530,18 +2555,23 @@ function hasPowerShellSemicolonChaining(command, withoutSingle, unquoted) {
           i++;
         } else {
           quote = null;
+          sawTemplateBacktick = false;
         }
       }
       continue;
     }
     if (ch === "'") {
-      quote = "'";
+      const prev = i > 0 ? command[i - 1] : "";
+      if ((i === 0 || /[\s=;|&({,]/.test(prev)) && command.indexOf("'", i + 1) !== -1) {
+        quote = "'";
+      }
       sawLeadingToken = true;
       atStatementStart = false;
       continue;
     }
     if (ch === '"') {
       quote = '"';
+      sawTemplateBacktick = false;
       sawLeadingToken = true;
       atStatementStart = false;
       continue;
@@ -2647,6 +2677,7 @@ function extractExplicitWindowsPowerShellInvocation(command) {
 function stripQuotedSpans(command, stripDoubleQuotes) {
   let out = "";
   let quote = null;
+  let sawTemplateBacktick = false;
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
     const next = command[i + 1];
@@ -2662,9 +2693,26 @@ function stripQuotedSpans(command, stripDoubleQuotes) {
       continue;
     }
     if (quote === '"') {
-      if ((ch === "\\" || ch === "`") && (next === ch || next === '"')) {
+      if (ch === "\\" && (next === "\\" || next === '"')) {
         i++;
         if (!stripDoubleQuotes) out += ch + next;
+        continue;
+      }
+      if (ch === "`") {
+        if (next === "`") {
+          i++;
+          if (!stripDoubleQuotes) out += "``";
+          continue;
+        }
+        if (isPowerShellBacktickDoubleQuoteEscape(command, i, sawTemplateBacktick)) {
+          i++;
+          if (!stripDoubleQuotes) out += '`"';
+          continue;
+        }
+        if (next !== '"') {
+          sawTemplateBacktick = true;
+        }
+        if (!stripDoubleQuotes) out += ch;
         continue;
       }
       if (ch === '"') {
@@ -2673,6 +2721,7 @@ function stripQuotedSpans(command, stripDoubleQuotes) {
           if (!stripDoubleQuotes) out += '""';
         } else {
           quote = null;
+          sawTemplateBacktick = false;
           out += stripDoubleQuotes ? " " : '"';
         }
         continue;
@@ -2692,6 +2741,7 @@ function stripQuotedSpans(command, stripDoubleQuotes) {
     }
     if (ch === '"') {
       quote = '"';
+      sawTemplateBacktick = false;
       out += stripDoubleQuotes ? " " : '"';
       continue;
     }
@@ -2702,7 +2752,7 @@ function stripQuotedSpans(command, stripDoubleQuotes) {
 function hasEmbeddedNewline(command) {
   return /[\r\n]/.test(command.trim());
 }
-function advanceCmdLineQuoteState(line, initialQuote, hasFollowingSingleQuote) {
+function advanceCmdLineQuoteState(line, initialQuote, hasFollowingSingleQuote, allowBacktickEscape = false) {
   let quote = initialQuote;
   if (quote === null) {
     const trimmed = line.trimStart();
@@ -2731,8 +2781,14 @@ function advanceCmdLineQuoteState(line, initialQuote, hasFollowingSingleQuote) {
         i += bs - 1;
         continue;
       }
-      if (ch === "`" && line[i + 1] !== void 0) {
-        i++;
+      if (allowBacktickEscape && ch === "`") {
+        let bt = 0;
+        while (i + bt < line.length && line[i + bt] === "`") bt++;
+        if (line[i + bt] === '"' && bt % 2 === 1) {
+          i += bt;
+          continue;
+        }
+        i += bt - 1;
         continue;
       }
       if (ch === '"') {
@@ -2773,14 +2829,14 @@ function stripExplicitPowerShellLines(command) {
     const line = lines[idx];
     const hasFollowingSingleQuote = idx < lastSingleQuoteLine;
     if (skippingExplicitBlock) {
-      quote = advanceCmdLineQuoteState(line, quote, hasFollowingSingleQuote);
+      quote = advanceCmdLineQuoteState(line, quote, hasFollowingSingleQuote, true);
       if (quote === null) {
         skippingExplicitBlock = false;
       }
       continue;
     }
     if (quote === null && EXPLICIT_POWERSHELL_INVOCATION_RE.test(line)) {
-      const endQuote = advanceCmdLineQuoteState(line, null, hasFollowingSingleQuote);
+      const endQuote = advanceCmdLineQuoteState(line, null, hasFollowingSingleQuote, true);
       if (endQuote !== null) {
         quote = endQuote;
         skippingExplicitBlock = true;
@@ -2788,7 +2844,7 @@ function stripExplicitPowerShellLines(command) {
       continue;
     }
     kept.push(line);
-    quote = advanceCmdLineQuoteState(line, quote, hasFollowingSingleQuote);
+    quote = advanceCmdLineQuoteState(line, quote, hasFollowingSingleQuote, false);
   }
   return kept.join("\n").trim();
 }
@@ -2905,6 +2961,11 @@ function scanPowerShellLine(line, state) {
       continue;
     }
     if (ch === "#") break;
+    if (ch === "`" && next !== void 0) {
+      codePart += ch + next;
+      j++;
+      continue;
+    }
     if (ch === "@" && (next === '"' || next === "'") && line.slice(j + 2).trim() === "") {
       state.hereQuote = next;
       break;
@@ -3376,7 +3437,7 @@ function resolveWindowsCommandPathSync(rawCommand, options) {
 }
 function isWindowsBatchShimCommand(rawCommand, options) {
   const unquoted = rawCommand.replace(/"/g, "").trim();
-  if (!unquoted) return false;
+  if (!unquoted || /[*?]/.test(unquoted)) return false;
   if (/\.(?:cmd|bat)$/i.test(unquoted)) return true;
   if (/\.(?:exe|com)$/i.test(unquoted)) return false;
   const hasSepOrDrive = unquoted.includes("\\") || unquoted.includes("/") || /^[A-Za-z]:/.test(unquoted);
@@ -3609,10 +3670,13 @@ function processWindowsCmdBatchLine(line, options) {
       continue;
     }
     if (!inQuotes && ch === "(" && isCmdBlockOpenParen(line, i, stmtStart)) {
+      const isForInList = isCmdForInOpenParen(line, i, stmtStart);
       flushSegment();
       out += "(";
       openBlockParens++;
-      atStmtStart = true;
+      if (!isForInList) {
+        atStmtStart = true;
+      }
       stmtStart = i + 1;
       callMode = "none";
       continue;
@@ -3632,6 +3696,10 @@ function processWindowsCmdBatchLine(line, options) {
 }
 function isCmdCommentOrEmptyLine(trimmed) {
   return !trimmed || trimmed.startsWith("::") || /^@?rem(?:\s|$)/i.test(trimmed);
+}
+function isCmdForInOpenParen(line, parenIdx, stmtStart) {
+  const stmtPrefix = line.slice(stmtStart, parenIdx).trim();
+  return /^@?for\b.*\bin$/i.test(stmtPrefix);
 }
 function isCmdBlockOpenParen(line, parenIdx, stmtStart) {
   const stmtPrefix = line.slice(stmtStart, parenIdx).trim();
