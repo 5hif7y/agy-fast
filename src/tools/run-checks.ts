@@ -8,13 +8,13 @@ import {
   withValidationExample,
   type CorruptedItem,
 } from "../utils/arg-validation.js";
+import { hydrateErrorContext } from "../utils/error-hydrate.js";
 import { MCP_CALL_BUDGET_SEC, runShellCommandAsync, type ExecResult } from "../utils/exec-utils.js";
 import { resolvePath } from "../utils/fs-utils.js";
 import {
   DEFAULT_INLINE_MAX_BYTES,
   computeWaterFillBudgets,
   fitSectionsToByteBudget,
-  formatCompactCommandOutputWithMeta,
   formatExitFailureLabel,
   normalizeTerminalOutput,
   prepareCompactCommandOutput,
@@ -88,6 +88,7 @@ interface CompactPassEntry {
   index: number;
   compactHeader: string;
   body: string;
+  signalTag?: string;
   fullBlock: string;
   truncated: boolean;
 }
@@ -168,14 +169,36 @@ function shrinkPassBlocks(
       const bodyCharsAvail = shareChars - p.compactHeader.length - 2;
       const bodyBytesAvail = shareBytes - hdrBytes - 2;
       if (bodyCharsAvail >= 8 && bodyBytesAvail >= 8) {
-        const trimmedBody = sliceUtf8Bytes(
-          sliceSafeChars(p.body, bodyCharsAvail - 3),
-          bodyBytesAvail - 3,
-        );
-        shrunk =
-          trimmedBody.length > 0
-            ? `${p.compactHeader}: ${trimmedBody}...`
-            : p.compactHeader;
+        const tag = p.signalTag;
+        const tagBytes = tag ? Buffer.byteLength(tag, "utf8") : 0;
+        const suffixWithSpace = tag ? ` ${tag}` : "";
+        if (
+          tag &&
+          p.body.endsWith(suffixWithSpace) &&
+          bodyCharsAvail >= tag.length + 12 &&
+          bodyBytesAvail >= tagBytes + 12
+        ) {
+          const baseBody = p.body.slice(0, p.body.length - suffixWithSpace.length);
+          const baseCharsAvail = bodyCharsAvail - suffixWithSpace.length;
+          const baseBytesAvail = bodyBytesAvail - tagBytes - 1;
+          const trimmedBase = sliceUtf8Bytes(
+            sliceSafeChars(baseBody, baseCharsAvail - 3),
+            baseBytesAvail - 3,
+          );
+          shrunk =
+            trimmedBase.length > 0
+              ? `${p.compactHeader}: ${trimmedBase}... ${tag}`
+              : `${p.compactHeader}: ${tag}`;
+        } else {
+          const trimmedBody = sliceUtf8Bytes(
+            sliceSafeChars(p.body, bodyCharsAvail - 3),
+            bodyBytesAvail - 3,
+          );
+          shrunk =
+            trimmedBody.length > 0
+              ? `${p.compactHeader}: ${trimmedBody}...`
+              : p.compactHeader;
+        }
       } else if (
         p.compactHeader.length <= shareChars &&
         hdrBytes <= shareBytes
@@ -674,21 +697,26 @@ export async function runChecks(
       }
       if (!result) continue;
       if (passed) {
-        const meta = formatCompactCommandOutputWithMeta({
+        const preparedPass = prepareCompactCommandOutput({
           stdout: result.stdout,
           stderr: result.stderr,
           exitCode: result.exitCode,
           timedOut: result.timedOut,
           error: result.error,
-          maxChars: 300,
         });
+        const meta = renderPreparedCompactCommandOutput(preparedPass, 300);
         const compactHeader = `- [PASS ${result.durationMs}ms] ${spec.name}`;
         const safePassCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
         const fullBlock = `${compactHeader} (\`${safePassCmd}\`): ${meta.text}`;
+        const signalTag =
+          preparedPass.passSignals && meta.text.endsWith(`[${preparedPass.passSignals}]`)
+            ? `[${preparedPass.passSignals}]`
+            : undefined;
         compactPassPrepared.push({
           index: i,
           compactHeader,
           body: meta.text,
+          ...(signalTag ? { signalTag } : {}),
           fullBlock,
           truncated: meta.truncated,
         });
@@ -733,10 +761,23 @@ export async function runChecks(
     }
   }
 
+  interface RenderedCheckOutput {
+    text: string;
+    truncated: boolean;
+    bodyBudget: number;
+    bodyByteBudget: number;
+    hydrateState: {
+      blocks: string[];
+      failRendered: Array<{ entry: CompactFailEntry; body: string }>;
+      targetMaxChars: number;
+      targetMaxBytes: number;
+    } | null;
+  }
+
   const renderOutput = (
     targetMaxChars: number,
     targetMaxBytes: number,
-  ): { text: string; truncated: boolean; bodyBudget: number; bodyByteBudget: number } => {
+  ): RenderedCheckOutput => {
     const bodyBudget = Math.max(0, targetMaxChars - summaryHeader.length - separator.length);
     const bodyByteBudget = Math.max(
       0,
@@ -753,6 +794,7 @@ export async function runChecks(
     let truncated = false;
     let fullModeTruncated = false;
     let blocks: string[];
+    const failRendered: Array<{ entry: CompactFailEntry; body: string }> = [];
 
     if (outputMode === "full" && fullPreparedEntries) {
       // True water-filling in full mode (short/empty commands donate 100% of unused budget
@@ -974,6 +1016,7 @@ export async function runChecks(
             Buffer.byteLength(entry.pass1Block, "utf8") <= blockByteBudget
           ) {
             blocks[entry.index] = entry.pass1Block;
+            failRendered.push({ entry, body: entry.pass1Body });
             continue;
           }
           const pass1BodyBytes = Buffer.byteLength(entry.pass1Body, "utf8");
@@ -994,6 +1037,7 @@ export async function runChecks(
             pass1BodyBytes <= allowedBodyBytes
           ) {
             blocks[entry.index] = `${effectiveHeader}${entry.pass1Body}`;
+            failRendered.push({ entry, body: entry.pass1Body });
             continue;
           }
 
@@ -1046,6 +1090,7 @@ export async function runChecks(
           }
 
           blocks[entry.index] = `${effectiveHeader}${compactedBody}`;
+          failRendered.push({ entry, body: compactedBody });
         }
       } else if (
         passEntries.length > 0 &&
@@ -1104,7 +1149,77 @@ export async function runChecks(
       if (hardByteClamped !== text) truncated = true;
       text = hardByteClamped;
     }
-    return { text, truncated, bodyBudget, bodyByteBudget };
+    return {
+      text,
+      truncated,
+      bodyBudget,
+      bodyByteBudget,
+      hydrateState:
+        outputMode !== "full" &&
+        failRendered.length > 0 &&
+        fittedBlocks === rawJoined &&
+        text === assembled
+          ? { blocks, failRendered, targetMaxChars, targetMaxBytes }
+          : null,
+    };
+  };
+
+  // Inline error-context hydration runs AT MOST ONCE on the final chosen render (never twice
+  // during spill re-render), strictly using leftover budget >= 140 chars & >= 140 UTF-8 bytes
+  // after all failure blocks and spill footers so diagnostics are never evicted.
+  const applyErrorHydration = (rendered: RenderedCheckOutput): string => {
+    const state = rendered.hydrateState;
+    if (!state) return rendered.text;
+    let remainingChars = state.targetMaxChars - rendered.text.length;
+    let remainingBytes =
+      state.targetMaxBytes - Buffer.byteLength(rendered.text, "utf8");
+    if (remainingChars < 140 || remainingBytes < 140) return rendered.text;
+
+    const blocksCopy = [...state.blocks];
+    let anyHydrated = false;
+    for (let k = 0; k < state.failRendered.length; k++) {
+      if (remainingChars < 140 || remainingBytes < 140) break;
+      const { entry, body } = state.failRendered[k]!;
+      const remainingFails = state.failRendered.length - k;
+      const charCap =
+        remainingFails > 1
+          ? Math.min(
+              remainingChars - 1,
+              Math.max(360, Math.floor((remainingChars - 1) / remainingFails)),
+            )
+          : remainingChars - 1;
+      const byteCap =
+        remainingFails > 1
+          ? Math.min(
+              remainingBytes - 1,
+              Math.max(360, Math.floor((remainingBytes - 1) / remainingFails)),
+            )
+          : remainingBytes - 1;
+      const hydrated = hydrateErrorContext(body, {
+        cwd: entry.spec.cwd || baseCwd,
+        maxExtraChars: charCap,
+        maxExtraBytes: byteCap,
+      });
+      if (!hydrated) continue;
+      const addChars = 1 + hydrated.length;
+      const addBytes = 1 + Buffer.byteLength(hydrated, "utf8");
+      if (addChars <= remainingChars && addBytes <= remainingBytes) {
+        blocksCopy[entry.index] = `${blocksCopy[entry.index]}\n${hydrated}`;
+        remainingChars -= addChars;
+        remainingBytes -= addBytes;
+        anyHydrated = true;
+      }
+    }
+
+    if (!anyHydrated) return rendered.text;
+    const candidate = `${summaryHeader}${separator}${blocksCopy.filter((b) => b.length > 0).join(separator)}`;
+    if (
+      candidate.length <= state.targetMaxChars &&
+      Buffer.byteLength(candidate, "utf8") <= state.targetMaxBytes
+    ) {
+      return candidate;
+    }
+    return rendered.text;
   };
 
   const initial = renderOutput(maxChars, maxBytes);
@@ -1125,7 +1240,8 @@ export async function runChecks(
           maxChars - reservation.footerChars,
           maxBytes - reservation.footerBytes,
         );
-        const withFooter = `${reduced.text}${footer}`;
+        const hydratedReduced = applyErrorHydration(reduced);
+        const withFooter = `${hydratedReduced}${footer}`;
         if (
           withFooter.length <= maxChars &&
           Buffer.byteLength(withFooter, "utf8") <= maxBytes
@@ -1136,7 +1252,7 @@ export async function runChecks(
     }
   }
 
-  return { text: initial.text, isError: false };
+  return { text: applyErrorHydration(initial), isError: false };
 }
 
 function buildRunChecksSpillContent(
