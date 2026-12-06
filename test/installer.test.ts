@@ -605,6 +605,18 @@ describe("installer", () => {
       assert.match(out, /Synced GEMINI_HOME/);
       assert.match(out, /T3 Code ACP \(ac0a3dfd\): OK/);
       assert.match(out, /GEMINI_HOME: OK/);
+      if (process.platform === "win32") {
+        assert.match(out, /Synced T3 Code ACP \(ac0a3dfd\) \(copied\)/);
+        const t3Stat = await fs.lstat(t3PluginDir);
+        const envStat = await fs.lstat(envPluginDir);
+        assert.equal(t3Stat.isSymbolicLink(), false);
+        assert.equal(t3Stat.isDirectory(), true);
+        assert.equal(envStat.isSymbolicLink(), false);
+        assert.equal(envStat.isDirectory(), true);
+      } else {
+        assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), true);
+        assert.equal((await fs.lstat(envPluginDir)).isSymbolicLink(), true);
+      }
       assert.ok((await fs.stat(path.join(t3PluginDir, "dist", "mcp-server.mjs"))).isFile());
       assert.ok((await fs.stat(path.join(envPluginDir, "plugin.json"))).isFile());
       // Existing T3 config.json must stay untouched
@@ -634,10 +646,13 @@ describe("installer", () => {
       await assert.rejects(fs.lstat(t3PluginDir));
 
       // 4. --link dev mode links isolated profiles directly to repo root (no chained symlinks)
-      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--link", "--no-enable"], {
+      const linkOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--link", "--no-enable"], {
         env,
         encoding: "utf8",
       });
+      if (process.platform === "win32") {
+        assert.match(linkOut, /NTFS junctions in config\/plugins\//);
+      }
       assert.equal(await fs.realpath(t3PluginDir), await fs.realpath(process.cwd()));
       assert.equal(await fs.realpath(primaryDir), await fs.realpath(process.cwd()));
 
@@ -667,6 +682,196 @@ describe("installer", () => {
     } finally {
       await fs.rm(acpHome, { recursive: true, force: true });
       await fs.rm(customGeminiHome, { recursive: true, force: true });
+    }
+  });
+
+  it("copies isolated ACP profiles on Windows, flags legacy Windows junctions in doctor, and surfaces copied version drift", async () => {
+    const winHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-win-iso-"));
+    try {
+      const t3ProfileRoot = path.join(
+        winHome,
+        ".t3",
+        "userdata",
+        "providers",
+        "antigravity",
+        "win12345abcdef00",
+      );
+      await fs.mkdir(path.join(t3ProfileRoot, "config"), { recursive: true });
+      await fs.mkdir(path.join(t3ProfileRoot, "antigravity-acp"), { recursive: true });
+
+      const env = makeIsolatedEnv(winHome, {
+        AGY_FAST_TOOL_LOADING: undefined,
+        AGY_FAST_PROFILE: undefined,
+      });
+      const primaryDir = path.join(winHome, ".gemini", "config", "plugins", "agy-fast");
+      const t3PluginDir = path.join(t3ProfileRoot, "config", "plugins", "agy-fast");
+
+      // 1. Initial install + user local rule in primary
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable"], {
+        env,
+        encoding: "utf8",
+      });
+      const primaryRule = "---\ntrigger: always_on\n---\n# Primary Local Rule\n";
+      await fs.writeFile(path.join(primaryDir, "rules", "AGENTS.local.md"), primaryRule, "utf8");
+
+      // 2. Cross-platform: copied isolated profile with stale version surfaces version-drift hint in doctor
+      await fs.rm(t3PluginDir, { recursive: true, force: true });
+      await fs.mkdir(path.join(t3PluginDir, "dist"), { recursive: true });
+      await fs.writeFile(
+        path.join(t3PluginDir, "plugin.json"),
+        JSON.stringify({ name: "agy-fast", version: "0.0.1" }) + "\n",
+        "utf8",
+      );
+      await fs.writeFile(path.join(t3PluginDir, "dist", "mcp-server.mjs"), "// stub\n", "utf8");
+
+      const driftDoc = spawnSync(process.execPath, [INSTALL_SCRIPT, "doctor"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.equal(driftDoc.status, 0, driftDoc.stderr);
+      assert.match(
+        driftDoc.stdout,
+        /T3 Code ACP \(win12345\): OK \(installed v0\.0\.1; primary is v\d+\.\d+\.\d+ — run 'update' or 'install' to sync\)/,
+      );
+
+      // 2b. Cross-platform: doctor must NOT print 'primary is vunknown' when primary plugin.json lacks a valid version
+      const primaryManifestPath = path.join(primaryDir, "plugin.json");
+      const origPrimaryManifest = await fs.readFile(primaryManifestPath, "utf8");
+      try {
+        await fs.writeFile(primaryManifestPath, JSON.stringify({ name: "agy-fast" }) + "\n", "utf8");
+        const unknownVerDoc = spawnSync(process.execPath, [INSTALL_SCRIPT, "doctor"], {
+          env,
+          encoding: "utf8",
+        });
+        assert.equal(unknownVerDoc.error, undefined);
+        assert.match(unknownVerDoc.stdout, /Version\s+: vunknown/);
+        assert.match(unknownVerDoc.stdout, /T3 Code ACP \(win12345\): OK \(installed v0\.0\.1\)/);
+        assert.doesNotMatch(unknownVerDoc.stdout, /primary is vunknown/);
+      } finally {
+        await fs.writeFile(primaryManifestPath, origPrimaryManifest, "utf8");
+      }
+
+      if (process.platform === "win32") {
+        // 3. Re-install on Windows syncs a real copied directory and seeds primary rules/*.local.md
+        const installOut = execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "install", "--no-enable"],
+          { env, encoding: "utf8" },
+        );
+        assert.match(installOut, /Synced T3 Code ACP \(win12345\) \(copied\)/);
+        assert.match(installOut, /Seeded local rule file\(s\) from primary into T3 Code ACP \(win12345\): rules\/AGENTS\.local\.md/);
+        const copiedStat = await fs.lstat(t3PluginDir);
+        assert.equal(copiedStat.isSymbolicLink(), false);
+        assert.equal(copiedStat.isDirectory(), true);
+        assert.equal(
+          await fs.readFile(path.join(t3PluginDir, "rules", "AGENTS.local.md"), "utf8"),
+          primaryRule,
+        );
+
+        const okJsonRes = spawnSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+          env,
+          encoding: "utf8",
+        });
+        assert.equal(okJsonRes.status, 0, okJsonRes.stderr);
+        const okJson = JSON.parse(okJsonRes.stdout);
+        assert.equal(okJson.ok, true);
+        const okIso = okJson.isolatedProfiles.find((p: { label: string }) =>
+          p.label.includes("win12345"),
+        );
+        assert.equal(okIso.status, "ok");
+        assert.equal(okIso.mode, "copied");
+
+        // 4. Legacy NTFS junction in isolated profile fails doctor (text + --json) instead of false green
+        await fs.rm(t3PluginDir, { recursive: true, force: true });
+        await fs.symlink(primaryDir, t3PluginDir, "junction");
+        assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), true);
+
+        const junctionTextRes = spawnSync(process.execPath, [INSTALL_SCRIPT, "doctor"], {
+          env,
+          encoding: "utf8",
+        });
+        assert.equal(junctionTextRes.status, 1);
+        assert.match(
+          junctionTextRes.stdout,
+          /T3 Code ACP \(win12345\): UNSUPPORTED LINK .*Windows NTFS junctions in config\/plugins\/ are skipped by agy\.exe/,
+        );
+
+        const junctionJsonRes = spawnSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "doctor", "--json"],
+          { env, encoding: "utf8" },
+        );
+        assert.equal(junctionJsonRes.status, 1);
+        const junctionJson = JSON.parse(junctionJsonRes.stdout);
+        assert.equal(junctionJson.ok, false);
+        const badIso = junctionJson.isolatedProfiles.find((p: { label: string }) =>
+          p.label.includes("win12345"),
+        );
+        assert.equal(badIso.status, "unsupported-link");
+        assert.equal(badIso.mode, "symlink");
+        assert.equal(badIso.reason, "windows-junction-skipped-by-agy");
+
+        // 5. Re-running install migrates the legacy junction to a real directory without touching primary
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable"], {
+          env,
+          encoding: "utf8",
+        });
+        assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+        assert.equal(
+          await fs.readFile(path.join(primaryDir, "rules", "AGENTS.local.md"), "utf8"),
+          primaryRule,
+        );
+        assert.equal(
+          await fs.readFile(path.join(t3PluginDir, "rules", "AGENTS.local.md"), "utf8"),
+          primaryRule,
+        );
+        const fixedJsonRes = spawnSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+          env,
+          encoding: "utf8",
+        });
+        assert.equal(fixedJsonRes.status, 0, fixedJsonRes.stderr);
+        assert.equal(JSON.parse(fixedJsonRes.stdout).ok, true);
+
+        // 6. Isolated-specific local rule overrides are never clobbered while new primary local rules are seeded
+        const isolatedOverride = "---\ntrigger: always_on\n---\n# Isolated Override\n";
+        const extraPrimaryRule = "---\ntrigger: always_on\n---\n# Extra Primary Rule\n";
+        await fs.writeFile(path.join(t3PluginDir, "rules", "AGENTS.local.md"), isolatedOverride, "utf8");
+        await fs.writeFile(path.join(primaryDir, "rules", "extra-primary.local.md"), extraPrimaryRule, "utf8");
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable"], {
+          env,
+          encoding: "utf8",
+        });
+        assert.equal(
+          await fs.readFile(path.join(t3PluginDir, "rules", "AGENTS.local.md"), "utf8"),
+          isolatedOverride,
+        );
+        assert.equal(
+          await fs.readFile(path.join(t3PluginDir, "rules", "extra-primary.local.md"), "utf8"),
+          extraPrimaryRule,
+        );
+
+        // 7. Windows isolated copy install --profile readonly propagates mcp_config.json tools to isolated profile
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "install", "--no-enable", "--profile", "readonly"],
+          { env, encoding: "utf8" },
+        );
+        assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+        const isoRoMcp = JSON.parse(
+          await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+        );
+        assert.deepEqual(isoRoMcp.mcpServers.fast.args.slice(-2), [
+          "--tools",
+          "batch_search,quick_outline,read_slices",
+        ]);
+        assert.deepEqual(Object.keys(isoRoMcp.mcpServers.fast.tools).sort(), [
+          "batch_search",
+          "quick_outline",
+          "read_slices",
+        ]);
+      }
+    } finally {
+      await fs.rm(winHome, { recursive: true, force: true });
     }
   });
 
@@ -717,7 +922,14 @@ describe("installer", () => {
         encoding: "utf8",
       });
       assert.match(sepOut, /Synced GEMINI_HOME/);
-      assert.equal(await fs.realpath(sepPluginDir), await fs.realpath(primaryViaReal));
+      if (process.platform === "win32") {
+        const sepStat = await fs.lstat(sepPluginDir);
+        assert.equal(sepStat.isSymbolicLink(), false);
+        assert.equal(sepStat.isDirectory(), true);
+        assert.ok((await fs.stat(path.join(sepPluginDir, "dist", "mcp-server.mjs"))).isFile());
+      } else {
+        assert.equal(await fs.realpath(sepPluginDir), await fs.realpath(primaryViaReal));
+      }
       execFileSync(process.execPath, [INSTALL_SCRIPT, "uninstall", "--no-enable"], {
         env: sepEnv,
         encoding: "utf8",
@@ -796,11 +1008,24 @@ describe("installer", () => {
         [INSTALL_SCRIPT, "install", "--no-enable"],
         { env: makeIsolatedEnv(localRulesHome, { GEMINI_HOME: isoGemini }), encoding: "utf8" },
       );
-      assert.match(isoSyncOut, /Migrated isolated local rule file\(s\) to primary plugin dir: rules\/iso-extra\.local\.md/);
-      assert.equal(
-        await fs.readFile(path.join(pluginDir, "rules", "iso-extra.local.md"), "utf8"),
-        "---\ntrigger: always_on\n---\n# Isolated rule\n",
-      );
+      if (process.platform === "win32") {
+        assert.equal((await fs.lstat(isoPluginDir)).isSymbolicLink(), false);
+        assert.equal(
+          await fs.readFile(path.join(isoPluginDir, "rules", "iso-extra.local.md"), "utf8"),
+          "---\ntrigger: always_on\n---\n# Isolated rule\n",
+        );
+        assert.equal(
+          await fs.readFile(path.join(isoPluginDir, "rules", "AGENTS.local.md"), "utf8"),
+          "---\ntrigger: always_on\n---\n# My Local Rules\nAlways run pytest.\n",
+        );
+        assert.match(isoSyncOut, /Seeded local rule file\(s\) from primary into GEMINI_HOME:/);
+      } else {
+        assert.match(isoSyncOut, /Migrated isolated local rule file\(s\) to primary plugin dir: rules\/iso-extra\.local\.md/);
+        assert.equal(
+          await fs.readFile(path.join(pluginDir, "rules", "iso-extra.local.md"), "utf8"),
+          "---\ntrigger: always_on\n---\n# Isolated rule\n",
+        );
+      }
 
       // When rules/*.local.md lacks YAML frontmatter, doctor surfaces agy validate output + actionable frontmatter hint
       let hasAgy = false;

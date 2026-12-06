@@ -2375,9 +2375,30 @@ async function inspectIsolatedPluginDir(isolated) {
     if (!valid) {
       return { ...isolated, status: "broken", mode: "symlink", linkTarget, version: null };
     }
+    if (disabledInConfig) {
+      return {
+        ...isolated,
+        status: "disabled",
+        mode: "symlink",
+        linkTarget,
+        version,
+      };
+    }
+    if (process.platform === "win32") {
+      // Go's os.ReadDir() in agy.exe skips NTFS junctions/symlinks inside config/plugins/
+      // (DirEntry.IsDir() === false), so linked isolated profiles silently fail to load.
+      return {
+        ...isolated,
+        status: "unsupported-link",
+        mode: "symlink",
+        linkTarget,
+        version,
+        reason: "windows-junction-skipped-by-agy",
+      };
+    }
     return {
       ...isolated,
-      status: disabledInConfig ? "disabled" : "ok",
+      status: "ok",
       mode: "symlink",
       linkTarget,
       version,
@@ -2430,9 +2451,21 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   await assertRemovableTarget(isolated.pluginDir, isoStat);
   const { preserved: preservedIsoLocalRules, skipped: skippedIsoLocalRules } =
     await snapshotLocalRuleFiles(isolated.pluginDir);
+  const shouldCopyIsolated = process.platform === "win32" && !opts.useLink;
+  // On Windows, copy isolated profiles as real directories because Go's os.ReadDir()
+  // in agy.exe skips NTFS junctions inside config/plugins/ (DirEntry.IsDir() === false).
+  // Seed primary rules/*.local.md missing from the isolated profile without overwriting
+  // isolated-specific overrides (important when migrating legacy Windows junctions).
+  const { preserved: primaryLocalRules } = shouldCopyIsolated
+    ? await snapshotLocalRuleFiles(primaryRealPath)
+    : { preserved: [] };
+  if (shouldCopyIsolated) {
+    await assertSourceFilesPresent(resolvedSrc);
+  }
   await fs.mkdir(path.dirname(isolated.pluginDir), { recursive: true });
-  let mode = "symlink";
+  let mode = shouldCopyIsolated ? "copied" : "symlink";
   let migratedToPrimary = { restored: [], keptExisting: [] };
+  let seededFromPrimary = { restored: [], keptExisting: [] };
   try {
     await removeTargetPath(isolated.pluginDir, isoStat, { quiet: opts.quiet });
   } catch (err) {
@@ -2453,6 +2486,9 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
         );
       }
       await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+      if (primaryLocalRules.length > 0) {
+        seededFromPrimary = await restoreLocalRuleFiles(isolated.pluginDir, primaryLocalRules);
+      }
       mode = "copied-in-place";
     } else if (isLockedTargetError(err)) {
       throw formatLockedTargetError(isolated.pluginDir, err);
@@ -2462,35 +2498,62 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   }
 
   // Link directly to resolvedSrc in --link dev mode (avoids chained NTFS junctions on Windows),
-  // otherwise link to primaryRealPath so auto-updates to ~/.gemini/config/plugins/agy-fast
-  // propagate immediately to every isolated ACP profile.
+  // otherwise on POSIX link to primaryRealPath so auto-updates to ~/.gemini/config/plugins/agy-fast
+  // propagate immediately to every isolated ACP profile. On Windows, non---link installs copy a
+  // real directory so agy.exe discovers the plugin via os.ReadDir().
   const linkSource = opts.useLink ? resolvedSrc : primaryRealPath;
   if (mode !== "copied-in-place") {
-    const linkType = process.platform === "win32" ? "junction" : "dir";
-    try {
-      await fs.symlink(linkSource, isolated.pluginDir, linkType);
-    } catch (err) {
-      const code = err?.code;
-      if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV") {
-        await copyRuntimeFiles(resolvedSrc, isolated.pluginDir);
-        if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
-          await applyToolLoadingToCopiedPluginDir(
-            isolated.pluginDir,
-            opts.effectiveToolLoading || "eager",
-            opts.effectiveToolProfile || "full",
-          );
-        }
-        await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
-        mode = "copied";
-      } else {
-        throw err;
+    if (shouldCopyIsolated) {
+      await copyRuntimeFiles(resolvedSrc, isolated.pluginDir);
+      if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
+        await applyToolLoadingToCopiedPluginDir(
+          isolated.pluginDir,
+          opts.effectiveToolLoading || "eager",
+          opts.effectiveToolProfile || "full",
+        );
       }
-    }
-    if (mode === "symlink" && !opts.useLink && preservedIsoLocalRules.length > 0) {
-      migratedToPrimary = await restoreLocalRuleFiles(
-        primaryRealPath,
-        preservedIsoLocalRules,
-      );
+      await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+      if (primaryLocalRules.length > 0) {
+        seededFromPrimary = await restoreLocalRuleFiles(isolated.pluginDir, primaryLocalRules);
+      }
+      mode = "copied";
+    } else {
+      const linkType = process.platform === "win32" ? "junction" : "dir";
+      try {
+        await fs.symlink(linkSource, isolated.pluginDir, linkType);
+      } catch (err) {
+        const code = err?.code;
+        if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV") {
+          await copyRuntimeFiles(resolvedSrc, isolated.pluginDir);
+          if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
+            await applyToolLoadingToCopiedPluginDir(
+              isolated.pluginDir,
+              opts.effectiveToolLoading || "eager",
+              opts.effectiveToolProfile || "full",
+            );
+          }
+          await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+          if (!opts.useLink) {
+            const { preserved: fallbackPrimaryRules } =
+              await snapshotLocalRuleFiles(primaryRealPath);
+            if (fallbackPrimaryRules.length > 0) {
+              seededFromPrimary = await restoreLocalRuleFiles(
+                isolated.pluginDir,
+                fallbackPrimaryRules,
+              );
+            }
+          }
+          mode = "copied";
+        } else {
+          throw err;
+        }
+      }
+      if (mode === "symlink" && !opts.useLink && preservedIsoLocalRules.length > 0) {
+        migratedToPrimary = await restoreLocalRuleFiles(
+          primaryRealPath,
+          preservedIsoLocalRules,
+        );
+      }
     }
   }
 
@@ -2516,8 +2579,18 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
       console.log(
         `Note: ${isolated.pluginDir} was locked by a running process; updated files atomically in-place. Reload your host window to load the new MCP server.`,
       );
+      if (seededFromPrimary.restored.length > 0) {
+        console.log(
+          `Seeded local rule file(s) from primary into ${isolated.label}: ${seededFromPrimary.restored.map((n) => `rules/${n}`).join(", ")}`,
+        );
+      }
     } else {
       console.log(`Synced ${isolated.label} (copied): ${isolated.pluginDir}`);
+      if (seededFromPrimary.restored.length > 0) {
+        console.log(
+          `Seeded local rule file(s) from primary into ${isolated.label}: ${seededFromPrimary.restored.map((n) => `rules/${n}`).join(", ")}`,
+        );
+      }
     }
     if (skippedIsoLocalRules.length > 0) {
       console.log(
@@ -3215,7 +3288,11 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const hasAllExpectedTools = missingTools.length === 0 && unexpectedTools.length === 0;
   const hasLocalRules =
     report.agyValidated === false ? await hasLocalRuleFiles(targetDir) : false;
-  const hasBrokenIsolated = isolatedProfiles.some((iso) => iso.status === "broken");
+  const hasBrokenIsolated = isolatedProfiles.some(
+    (iso) =>
+      iso.status === "broken" ||
+      (iso.status === "unsupported-link" && !doctorOpts.allowLinkedIsolated),
+  );
   const hasBrokenBinShims =
     Boolean(doctorOpts.checkBinShims) &&
     binShims.some((b) => b.status === "broken");
@@ -3390,16 +3467,29 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       }
     }
     for (const iso of isolatedProfiles) {
-      const desc =
-        iso.status === "ok"
-          ? iso.mode === "symlink"
-            ? `OK (linked -> ${iso.linkTarget})`
-            : `OK (installed v${iso.version || "unknown"})`
-          : iso.status === "disabled"
-            ? "DISABLED in profile config.json"
-            : iso.status === "broken"
-              ? `BROKEN (${iso.pluginDir})`
-              : `MISSING (${iso.pluginDir} — run 'install' to sync)`;
+      let desc;
+      if (iso.status === "ok") {
+        if (iso.mode === "symlink") {
+          desc = `OK (linked -> ${iso.linkTarget})`;
+        } else if (
+          iso.version &&
+          installedVersion &&
+          installedVersion !== "unknown" &&
+          iso.version !== installedVersion
+        ) {
+          desc = `OK (installed v${iso.version}; primary is v${installedVersion} — run 'update' or 'install' to sync)`;
+        } else {
+          desc = `OK (installed v${iso.version || "unknown"})`;
+        }
+      } else if (iso.status === "unsupported-link") {
+        desc = `UNSUPPORTED LINK (${iso.pluginDir} -> ${iso.linkTarget || "unknown"} — Windows NTFS junctions in config/plugins/ are skipped by agy.exe; run 'install' or 'update' to convert to a real directory)`;
+      } else if (iso.status === "disabled") {
+        desc = "DISABLED in profile config.json";
+      } else if (iso.status === "broken") {
+        desc = `BROKEN (${iso.pluginDir})`;
+      } else {
+        desc = `MISSING (${iso.pluginDir} — run 'install' to sync)`;
+      }
       console.log(`  - ${iso.label}: ${desc}`);
     }
     for (const shimDirReport of binShims) {
@@ -3639,6 +3729,11 @@ async function runInstall(opts) {
     await fs.symlink(resolvedSrc, resolvedDst, linkType);
     if (!opts.quiet) {
       console.log(`Linked ${resolvedDst} -> ${resolvedSrc}`);
+      if (process.platform === "win32") {
+        console.log(
+          "Note: on Windows, Antigravity (agy.exe) skips NTFS junctions in config/plugins/ (Go os.ReadDir). Use a standard copied install (without --link) for live Antigravity / T3 Code loading.",
+        );
+      }
       if (replacedLocalRules.length > 0) {
         console.log(
           `Note: --link replaced ${resolvedDst}; local rule file(s) were not copied into dev checkout: ${replacedLocalRules.map((f) => `rules/${f.name}`).join(", ")}`,
@@ -3767,6 +3862,7 @@ async function runInstall(opts) {
   const checkBinShims = Boolean(shimInstallRes?.attempted);
   const { ok } = await runDoctor(resolvedDst, opts.quiet, {
     checkIsolated: syncIsolated,
+    allowLinkedIsolated: Boolean(opts.useLink),
     binShimDir: opts.binShimDir,
     checkBinShims,
     skipBinShims: Boolean(opts.isProject && !opts.binShimDir),
@@ -4170,18 +4266,41 @@ async function runUpdate(opts) {
         throw err;
       }
       const linkTargetCompare = toComparePath(linkTarget);
+      const effectiveToolLoading = await resolveEffectiveToolLoading(opts.toolLoading);
+      const effectiveToolProfile = await resolveEffectiveToolProfile(opts.toolProfile);
       for (const isolated of isolatedTargets) {
         const info = await inspectIsolatedPluginDir(isolated);
         const resolvedLinkTarget =
-          (info.status === "ok" || info.status === "disabled") && info.mode === "symlink"
+          process.platform !== "win32" &&
+          (info.status === "ok" || info.status === "disabled") &&
+          info.mode === "symlink"
             ? await canonicalizeExistingPath(isolated.pluginDir)
             : null;
         const alreadyLinkedToGlobal =
           resolvedLinkTarget !== null &&
           toComparePath(resolvedLinkTarget) === linkTargetCompare;
-        if (!alreadyLinkedToGlobal) {
-          const effectiveToolLoading = await resolveEffectiveToolLoading(opts.toolLoading);
-          const effectiveToolProfile = await resolveEffectiveToolProfile(opts.toolProfile);
+        let alreadySyncedCopy =
+          process.platform === "win32" &&
+          parsed.status === "up-to-date" &&
+          !opts.force &&
+          !opts.toolLoading &&
+          !opts.toolProfile &&
+          (info.status === "ok" || info.status === "disabled") &&
+          info.mode === "copied" &&
+          Boolean(parsed.currentVersion) &&
+          info.version === parsed.currentVersion;
+        if (alreadySyncedCopy) {
+          try {
+            const [primaryMcpBuf, isoMcpBuf] = await Promise.all([
+              fs.readFile(path.join(linkTarget, "mcp_config.json")),
+              fs.readFile(path.join(isolated.pluginDir, "mcp_config.json")),
+            ]);
+            alreadySyncedCopy = primaryMcpBuf.equals(isoMcpBuf);
+          } catch {
+            alreadySyncedCopy = false;
+          }
+        }
+        if (!alreadyLinkedToGlobal && !alreadySyncedCopy) {
           await syncIsolatedPluginDir(linkTarget, linkTarget, isolated, {
             ...opts,
             useLink: false,
