@@ -55,16 +55,120 @@ export function isLikelyBinary(buf: Buffer): boolean {
   return false;
 }
 
+export type TextFileEncoding = "utf-8" | "utf-16le" | "utf-16be" | "gb18030";
+
 export interface TextFileContent {
   content: string;
   /** UTF-8 BOM-stripped text (same coordinate space as `content`) retaining original line endings. */
   rawContent: string;
+  encoding: TextFileEncoding;
   eol: "\r\n" | "\n";
   mixedEol: boolean;
   hasBom: boolean;
   size: number;
   mode: number;
   rawBuffer: Buffer;
+}
+
+export interface ReadTextFileOptions {
+  decodeUtf16?: boolean;
+  /**
+   * Allow read-only fallback to legacy encodings (currently strict `gb18030`)
+   * when strict UTF-8 decoding fails. Never enable this on write paths.
+   */
+  allowLegacyEncoding?: boolean;
+}
+
+export interface DecodeTextBufferOptions extends ReadTextFileOptions {
+  filePath?: string;
+}
+
+export interface DecodedTextBuffer {
+  content: string;
+  encoding: TextFileEncoding;
+  hasBom: boolean;
+}
+
+export class NonUtf8FileError extends Error {
+  readonly detectedEncoding: "gb18030" | null;
+  readonly filePath?: string;
+
+  constructor(
+    message: string,
+    detectedEncoding: "gb18030" | null,
+    filePath?: string,
+  ) {
+    super(message);
+    this.name = "NonUtf8FileError";
+    this.detectedEncoding = detectedEncoding;
+    this.filePath = filePath;
+  }
+}
+
+let cachedStrictUtf8Decoder: TextDecoder | undefined;
+let cachedStrictGb18030Decoder: TextDecoder | null | undefined;
+let cachedLossyGb18030Decoder: TextDecoder | null | undefined;
+
+function getStrictUtf8Decoder(): TextDecoder {
+  if (cachedStrictUtf8Decoder === undefined) {
+    cachedStrictUtf8Decoder = new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: true,
+    });
+  }
+  return cachedStrictUtf8Decoder;
+}
+
+function getStrictGb18030Decoder(): TextDecoder | null {
+  if (cachedStrictGb18030Decoder !== undefined) {
+    return cachedStrictGb18030Decoder;
+  }
+  try {
+    cachedStrictGb18030Decoder = new TextDecoder("gb18030", { fatal: true });
+  } catch {
+    cachedStrictGb18030Decoder = null;
+  }
+  return cachedStrictGb18030Decoder;
+}
+
+function getLossyGb18030Decoder(): TextDecoder | null {
+  if (cachedLossyGb18030Decoder !== undefined) {
+    return cachedLossyGb18030Decoder;
+  }
+  try {
+    cachedLossyGb18030Decoder = new TextDecoder("gb18030");
+  } catch {
+    cachedLossyGb18030Decoder = null;
+  }
+  return cachedLossyGb18030Decoder;
+}
+
+/**
+ * Strictly decodes `buf` as GB18030 when supported by Node ICU and free of
+ * embedded NUL characters; returns `null` if invalid or unsupported.
+ */
+export function tryDecodeGb18030Buffer(buf: Buffer): string | null {
+  const decoder = getStrictGb18030Decoder();
+  if (!decoder) return null;
+  try {
+    const decoded = decoder.decode(buf);
+    if (decoded.includes("\0")) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns the UTF-16 character length of the first `byteLength` bytes of a
+ * GB18030-encoded buffer (used to convert byte offsets from ripgrep JSON output).
+ */
+export function decodeGb18030PrefixLength(buf: Buffer, byteLength: number): number {
+  const clamped = Math.max(0, Math.min(byteLength, buf.length));
+  if (clamped === 0) return 0;
+  const slice = buf.subarray(0, clamped);
+  const decoder = getLossyGb18030Decoder();
+  return decoder ? decoder.decode(slice).length : slice.toString("utf8").length;
 }
 
 export function hasUtf8Bom(buf: Buffer): boolean {
@@ -107,10 +211,86 @@ function decodeUtf16Payload(
   return text;
 }
 
+export function decodeTextBuffer(
+  buf: Buffer,
+  options: DecodeTextBufferOptions = {},
+): DecodedTextBuffer {
+  const label = options.filePath ?? "<buffer>";
+  const utf16Bom = detectUtf16Bom(buf);
+  if (utf16Bom && !options.decodeUtf16) {
+    throw new Error(
+      `UTF-16 encoded file is not supported (convert to UTF-8 first): ${label} [${utf16Bom}]`,
+    );
+  }
+  if (!utf16Bom && isLikelyBinary(buf)) {
+    throw new Error(`Binary file cannot be read as text: ${label}`);
+  }
+  if (utf16Bom) {
+    // Read-only callers may decode BOM-marked UTF-16 (e.g. Windows PowerShell 5.1 `>` output).
+    return {
+      content: decodeUtf16Payload(buf.subarray(2), utf16Bom, label),
+      encoding: utf16Bom === "UTF-16 LE" ? "utf-16le" : "utf-16be",
+      hasBom: false,
+    };
+  }
+
+  const hasBom = hasUtf8Bom(buf);
+  const payload = hasBom ? buf.subarray(3) : buf;
+  try {
+    const content = getStrictUtf8Decoder().decode(payload);
+    return { content, encoding: "utf-8", hasBom };
+  } catch {
+    // Strict UTF-8 failed; handle legacy encoding or reject cleanly.
+  }
+
+  const gbDecoder = getStrictGb18030Decoder();
+  if (!options.allowLegacyEncoding) {
+    const detected = tryDecodeGb18030Buffer(buf) !== null ? "gb18030" : null;
+    if (detected === "gb18030") {
+      throw new NonUtf8FileError(
+        `File is not valid UTF-8 (detected gb18030 / legacy encoding; convert to UTF-8 first): ${label}`,
+        "gb18030",
+        options.filePath,
+      );
+    }
+    throw new NonUtf8FileError(
+      `File is not valid UTF-8 (convert to UTF-8 first): ${label}`,
+      null,
+      options.filePath,
+    );
+  }
+
+  if (!gbDecoder) {
+    // Node built without full ICU — degrade gracefully to lossy UTF-8.
+    return {
+      content: payload.toString("utf8"),
+      encoding: "utf-8",
+      hasBom,
+    };
+  }
+
+  let decoded: string;
+  try {
+    decoded = gbDecoder.decode(buf);
+  } catch {
+    throw new Error(
+      `File is not valid UTF-8 or gb18030 (cannot decode legacy/corrupt bytes): ${label}`,
+    );
+  }
+  if (decoded.includes("\0")) {
+    throw new Error(`Binary file cannot be read as text: ${label}`);
+  }
+  return {
+    content: decoded,
+    encoding: "gb18030",
+    hasBom: false,
+  };
+}
+
 export async function readTextFile(
   filePath: string,
   maxBytes = 10 * 1024 * 1024,
-  options: { decodeUtf16?: boolean } = {},
+  options: ReadTextFileOptions = {},
 ): Promise<TextFileContent> {
   const stat = await fs.stat(filePath);
   if (!stat.isFile()) {
@@ -122,20 +302,11 @@ export async function readTextFile(
     );
   }
   const buf = await fs.readFile(filePath);
-  const utf16Bom = detectUtf16Bom(buf);
-  if (utf16Bom && !options.decodeUtf16) {
-    throw new Error(
-      `UTF-16 encoded file is not supported (convert to UTF-8 first): ${filePath} [${utf16Bom}]`,
-    );
-  }
-  if (!utf16Bom && isLikelyBinary(buf)) {
-    throw new Error(`Binary file cannot be read as text: ${filePath}`);
-  }
-  const hasBom = !utf16Bom && hasUtf8Bom(buf);
-  // Read-only callers may decode BOM-marked UTF-16 (e.g. Windows PowerShell 5.1 `>` output).
-  const rawContent = utf16Bom
-    ? decodeUtf16Payload(buf.subarray(2), utf16Bom, filePath)
-    : (hasBom ? buf.subarray(3) : buf).toString("utf8");
+  const { content: rawContent, encoding, hasBom } = decodeTextBuffer(buf, {
+    filePath,
+    decodeUtf16: options.decodeUtf16,
+    allowLegacyEncoding: options.allowLegacyEncoding,
+  });
   let crlfCount = 0;
   let lfOnlyCount = 0;
   for (let i = 0; i < rawContent.length; i++) {
@@ -149,6 +320,7 @@ export async function readTextFile(
   return {
     content: rawContent,
     rawContent,
+    encoding,
     eol,
     mixedEol,
     hasBom,

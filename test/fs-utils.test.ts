@@ -3,7 +3,13 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { walkFiles, type WalkDirEntry } from "../src/utils/fs-utils.js";
+import {
+  NonUtf8FileError,
+  decodeTextBuffer,
+  readTextFile,
+  walkFiles,
+  type WalkDirEntry,
+} from "../src/utils/fs-utils.js";
 
 type ReaddirFn = (...args: unknown[]) => Promise<unknown>;
 
@@ -713,6 +719,115 @@ describe("walkFiles budget & concurrency invariants", () => {
       } finally {
         (fs as unknown as { readdir: ReaddirFn }).readdir = origReaddir;
       }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("readTextFile & decodeTextBuffer encoding fallback", () => {
+  it("keeps strict UTF-8 fast path, supports opt-in GB18030 read-only fallback, and preserves UTF-16 & binary checks", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fsutils-enc-"));
+    try {
+      // Exact GB18030 bytes: "测试" = B2 E2 CA D4, "计算" = BC C6 CB E3
+      const gbkBytes = Buffer.concat([
+        Buffer.from("# ", "ascii"),
+        Buffer.from([0xb2, 0xe2, 0xca, 0xd4]),
+        Buffer.from("\r\ndef calc():\r\n    # ", "ascii"),
+        Buffer.from([0xbc, 0xc6, 0xcb, 0xe3]),
+        Buffer.from("\r\n    return 1\r\n", "ascii"),
+      ]);
+      const gbkPath = path.join(root, "legacy.py");
+      await fs.writeFile(gbkPath, gbkBytes);
+
+      // 1. Valid UTF-8 (plain and BOM) keeps fast path with encoding: "utf-8"
+      const utf8Path = path.join(root, "utf8.ts");
+      await fs.writeFile(utf8Path, "export const msg = '测试';\n", "utf8");
+      const utf8Data = await readTextFile(utf8Path);
+      assert.equal(utf8Data.encoding, "utf-8");
+      assert.equal(utf8Data.hasBom, false);
+      assert.equal(utf8Data.content, "export const msg = '测试';\n");
+
+      const utf8BomPath = path.join(root, "utf8-bom.ts");
+      await fs.writeFile(
+        utf8BomPath,
+        Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("const ok = 1;\n", "utf8")]),
+      );
+      const utf8BomData = await readTextFile(utf8BomPath);
+      assert.equal(utf8BomData.encoding, "utf-8");
+      assert.equal(utf8BomData.hasBom, true);
+      assert.equal(utf8BomData.content, "const ok = 1;\n");
+
+      // 2. Default readTextFile (allowLegacyEncoding: false) rejects GB18030 with NonUtf8FileError
+      await assert.rejects(
+        () => readTextFile(gbkPath),
+        (err: unknown) => {
+          assert.ok(err instanceof NonUtf8FileError);
+          assert.equal(err.detectedEncoding, "gb18030");
+          assert.match(err.message, /not valid UTF-8/i);
+          assert.match(err.message, /gb18030/i);
+          return true;
+        },
+      );
+
+      // 3. Opt-in read-only fallback decodes GB18030 cleanly with encoding: "gb18030" and exact CRLF EOL
+      const gbkRead = await readTextFile(gbkPath, undefined, { allowLegacyEncoding: true });
+      assert.equal(gbkRead.encoding, "gb18030");
+      assert.equal(gbkRead.hasBom, false);
+      assert.equal(gbkRead.eol, "\r\n");
+      assert.equal(gbkRead.content, "# 测试\r\ndef calc():\r\n    # 计算\r\n    return 1\r\n");
+
+      // 4. GB18030 payload starting with EF BB BF C4 must NOT strip EF BB BF as a UTF-8 BOM
+      const bomPrefixGbk = Buffer.from([0xef, 0xbb, 0xbf, 0xc4]);
+      const decodedBomPrefix = decodeTextBuffer(bomPrefixGbk, { allowLegacyEncoding: true });
+      assert.equal(decodedBomPrefix.encoding, "gb18030");
+      assert.equal(decodedBomPrefix.hasBom, false);
+      assert.equal(
+        decodedBomPrefix.content,
+        new TextDecoder("gb18030", { fatal: true }).decode(bomPrefixGbk),
+      );
+
+      // 5. Invalid non-UTF-8, non-GB18030 bytes without NUL throw cleanly instead of garbling silently
+      const corruptPath = path.join(root, "corrupt-no-nul.dat");
+      await fs.writeFile(corruptPath, Buffer.from([0x80, 0xff, 0x80, 0xff]));
+      await assert.rejects(
+        () => readTextFile(corruptPath, undefined, { allowLegacyEncoding: true }),
+        /not valid UTF-8 or gb18030/i,
+      );
+
+      // 6. Binary NUL files (in first 8 KiB and past 8 KiB) remain rejected
+      const binPath = path.join(root, "binary.bin");
+      await fs.writeFile(binPath, Buffer.from([0x41, 0x00, 0x42]));
+      await assert.rejects(
+        () => readTextFile(binPath, undefined, { allowLegacyEncoding: true }),
+        /Binary file cannot be read as text/,
+      );
+
+      const lateNulGbk = Buffer.concat([
+        Buffer.alloc(9000, 0x41),
+        Buffer.from([0xb2, 0xe2, 0x00, 0xca, 0xd4]),
+      ]);
+      assert.throws(
+        () => decodeTextBuffer(lateNulGbk, { allowLegacyEncoding: true }),
+        /Binary file cannot be read as text/,
+      );
+
+      // 7. UTF-16 LE BOM still requires decodeUtf16: true
+      const utf16Path = path.join(root, "utf16.txt");
+      await fs.writeFile(
+        utf16Path,
+        Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("hello\r\n", "utf16le")]),
+      );
+      await assert.rejects(
+        () => readTextFile(utf16Path, undefined, { allowLegacyEncoding: true }),
+        /UTF-16 encoded file is not supported/,
+      );
+      const utf16Data = await readTextFile(utf16Path, undefined, {
+        decodeUtf16: true,
+        allowLegacyEncoding: true,
+      });
+      assert.equal(utf16Data.encoding, "utf-16le");
+      assert.equal(utf16Data.content, "hello\r\n");
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

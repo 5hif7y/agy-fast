@@ -24,8 +24,10 @@ import {
   discoverLocalBrainDirs,
   expandHomePath,
   formatAnalyzeZeroSessionHint,
+  formatSkippedFilesWarning,
   formatSurfacesZeroSessionHint,
   getHomeDir,
+  isPermissionDeniedSkipped,
   parsePositiveInt,
   parseTimeFilter,
   resolveSurfaceBrainDirs,
@@ -3541,6 +3543,139 @@ describe("benchmark analyzer & CLI", () => {
       });
       assert.notEqual(res.status, 0, `expected failure for ${tc.args.join(" ")}`);
       assert.match(res.stderr, tc.expected, `unexpected stderr for ${tc.args.join(" ")}: ${res.stderr}`);
+    }
+  });
+
+  it("captures EACCES/EPERM on unreadable transcript files/dirs and emits sandbox hints on stderr without breaking --json stdout", async () => {
+    // 1. Cross-platform unit tests for formatSkippedFilesWarning & isPermissionDeniedSkipped
+    assert.equal(formatSkippedFilesWarning([]), null);
+
+    const corruptOnly: SkippedTranscriptFile[] = [
+      { path: "/brain/s1/transcript.jsonl", reason: "corrupted JSONL (0 valid steps, 1 malformed line)" },
+    ];
+    assert.equal(isPermissionDeniedSkipped(corruptOnly[0]!), false);
+    const corruptWarning = formatSkippedFilesWarning(corruptOnly);
+    assert.ok(corruptWarning);
+    assert.match(corruptWarning, /Warning: skipped 1 unreadable\/corrupted transcript file\(s\):/);
+    assert.doesNotMatch(corruptWarning, /permission denied|sandbox/i);
+
+    const eaccesOnly: SkippedTranscriptFile[] = [
+      {
+        path: "/brain/s2/transcript.jsonl",
+        reason: "EACCES: permission denied, open '/brain/s2/transcript.jsonl'",
+        code: "EACCES",
+      },
+    ];
+    assert.equal(isPermissionDeniedSkipped(eaccesOnly[0]!), true);
+    const eaccesWarning = formatSkippedFilesWarning(eaccesOnly);
+    assert.ok(eaccesWarning);
+    assert.match(
+      eaccesWarning,
+      /Hint: 1 skipped path\(s\) blocked by permission denied \(EACCES\) — check agent\/OS sandbox read access to the brain directory or run outside sandbox\./,
+    );
+
+    const mixedPerms: SkippedTranscriptFile[] = [
+      {
+        path: "/brain/s2/transcript.jsonl",
+        reason: "EACCES: permission denied",
+        code: "EACCES",
+      },
+      {
+        path: "/brain/s3",
+        reason: "EPERM: operation not permitted, scandir '/brain/s3'",
+      },
+      {
+        path: "/brain/s4/transcript.jsonl",
+        reason: "ENOENT: no such file or directory",
+        code: "ENOENT",
+      },
+    ];
+    assert.equal(isPermissionDeniedSkipped(mixedPerms[1]!), true);
+    assert.equal(isPermissionDeniedSkipped(mixedPerms[2]!), false);
+    const mixedWarning = formatSkippedFilesWarning(mixedPerms);
+    assert.ok(mixedWarning);
+    assert.match(
+      mixedWarning,
+      /Hint: 2 skipped path\(s\) blocked by permission denied \(EACCES\/EPERM\) — check agent\/OS sandbox read access to the brain directory or run outside sandbox\./,
+    );
+
+    // 2. End-to-end POSIX permission-denied transcript file & directory checks
+    const canTestChmod =
+      process.platform !== "win32" &&
+      typeof process.getuid === "function" &&
+      process.getuid() !== 0;
+    if (!canTestChmod) return;
+
+    const permRoot = path.join(tmpDir, "eacces-sandbox-suite");
+    const goodDir = path.join(permRoot, "s-good");
+    const lockedFileDir = path.join(permRoot, "s-locked-file");
+    const lockedSubDir = path.join(permRoot, "s-locked-dir");
+    const goodFile = path.join(goodDir, "transcript.jsonl");
+    const lockedFile = path.join(lockedFileDir, "transcript.jsonl");
+    const nestedInLockedDir = path.join(lockedSubDir, "transcript.jsonl");
+
+    await fs.mkdir(goodDir, { recursive: true });
+    await fs.mkdir(lockedFileDir, { recursive: true });
+    await fs.mkdir(lockedSubDir, { recursive: true });
+
+    const validSession = [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", created_at: "2026-12-01T10:00:00Z" }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-01T10:00:02Z",
+        input_tokens: 1000,
+        output_tokens: 50,
+      }),
+    ].join("\n") + "\n";
+
+    await fs.writeFile(goodFile, validSession, "utf8");
+    await fs.writeFile(lockedFile, validSession, "utf8");
+    await fs.writeFile(nestedInLockedDir, validSession, "utf8");
+
+    await fs.chmod(lockedFile, 0o000);
+    await fs.chmod(lockedSubDir, 0o000);
+    try {
+      // API captures both unreadable file and unreadable subdir with EACCES code
+      const skipped: SkippedTranscriptFile[] = [];
+      const metrics = await analyzePaths([permRoot], { skippedFiles: skipped });
+      assert.equal(metrics.sessions, 1);
+      assert.equal(skipped.length, 2);
+      assert.ok(
+        skipped.some((s) => s.path === lockedFile && s.code === "EACCES"),
+        `Expected locked file EACCES in ${JSON.stringify(skipped)}`,
+      );
+      assert.ok(
+        skipped.some((s) => s.path === lockedSubDir && s.code === "EACCES"),
+        `Expected locked dir EACCES in ${JSON.stringify(skipped)}`,
+      );
+
+      // CLI emits sandbox hint on stderr while preserving pure valid --json stdout
+      const cliRes = spawnSync(process.execPath, [BENCHMARK_CLI, "analyze", permRoot, "--json"], {
+        encoding: "utf8",
+      });
+      assert.equal(cliRes.status, 0, cliRes.stderr);
+      const parsedJson = JSON.parse(cliRes.stdout) as { sessions: number };
+      assert.equal(parsedJson.sessions, 1);
+      assert.match(cliRes.stderr, /Warning: skipped 2 unreadable\/corrupted transcript file\(s\):/);
+      assert.match(
+        cliRes.stderr,
+        /Hint: 2 skipped path\(s\) blocked by permission denied \(EACCES\) — check agent\/OS sandbox read access to the brain directory or run outside sandbox\./,
+      );
+
+      // Explicit target behind an unreadable parent reports permission denied (not "does not exist")
+      const directDenied = spawnSync(
+        process.execPath,
+        [BENCHMARK_CLI, "analyze", nestedInLockedDir, "--json"],
+        { encoding: "utf8" },
+      );
+      assert.notEqual(directDenied.status, 0);
+      assert.equal(directDenied.stdout, "");
+      assert.match(directDenied.stderr, /Error: permission denied \(EACCES\)/);
+      assert.match(directDenied.stderr, /sandbox/i);
+    } finally {
+      await fs.chmod(lockedSubDir, 0o755).catch(() => {});
+      await fs.chmod(lockedFile, 0o644).catch(() => {});
     }
   });
 });

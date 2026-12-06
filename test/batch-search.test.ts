@@ -2183,4 +2183,92 @@ describe("batch_search", () => {
       await fs.rm(tightDir, { recursive: true, force: true });
     }
   });
+
+  it("decodes GB18030/GBK files cleanly in Node fallback for Chinese and ASCII queries and surfaces [encoding: gb18030 (read-only)]", async () => {
+    const gbkDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-gbk-search-"));
+    try {
+      // Exact GB18030 bytes: "测试" = B2 E2 CA D4, "计算" = BC C6 CB E3, "中文" = D6 D0 CE C4
+      const gbkPy = Buffer.concat([
+        Buffer.from("# ", "ascii"),
+        Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0xb2, 0xe2, 0xca, 0xd4]), // 中文测试
+        Buffer.from("\r\ndef calc_gbk(): # ", "ascii"),
+        Buffer.from([0xb2, 0xe2, 0xca, 0xd4]), // 测试
+        Buffer.from("\r\n    # ", "ascii"),
+        Buffer.from([0xbc, 0xc6, 0xcb, 0xe3]), // 计算
+        Buffer.from(" value\r\n    return 42\r\n", "ascii"),
+      ]);
+      await fs.writeFile(path.join(gbkDir, "legacy.py"), gbkPy);
+      await fs.writeFile(
+        path.join(gbkDir, "modern.py"),
+        "# 中文测试\ndef calc_utf8():\n    return 1\n",
+        "utf8",
+      );
+      // Corrupt non-UTF-8, non-GB18030 bytes without NUL should be skipped cleanly
+      await fs.writeFile(
+        path.join(gbkDir, "garbage.txt"),
+        Buffer.from([0x80, 0xff, 0x80, 0xff]),
+      );
+
+      // 1. Node fallback matches Chinese text, regex, count, and files_with_matches inside GB18030 files
+      const nodeRes = await runBatchSearch(
+        {
+          cwd: gbkDir,
+          queries: [
+            { type: "text", pattern: "测试" },
+            { type: "text", pattern: "计算" },
+            { type: "regex", pattern: "计算\\s+value" },
+            { type: "text", pattern: "测试", outputMode: "count" },
+            { type: "text", pattern: "计算", outputMode: "files_with_matches" },
+          ],
+        },
+        { forceNodeFallback: true },
+      );
+      assert.equal(nodeRes.isError, false);
+      assert.ok(!nodeRes.text.includes("\uFFFD"), `Unexpected mojibake:\n${nodeRes.text}`);
+
+      const sections = nodeRes.text.split("\n\n");
+      // Q1: matches both legacy.py (with encoding tag) and modern.py (without encoding tag)
+      assert.match(sections[0]!, /legacy\.py \[encoding: gb18030 \(read-only\)\]\n\s+1: # 中文测试/);
+      assert.match(sections[0]!, /modern\.py\n\s+1: # 中文测试/);
+      assert.doesNotMatch(sections[0]!, /modern\.py \[encoding:/);
+      // Q2: Chinese text unique to GB18030 file
+      assert.match(sections[1]!, /legacy\.py \[encoding: gb18030 \(read-only\)\]\n\s+3:     # 计算 value/);
+      // Q3: regex match on GB18030 decoded text
+      assert.match(sections[2]!, /legacy\.py \[encoding: gb18030 \(read-only\)\]\n\s+3:     # 计算 value/);
+      // Q4: count mode preserves read-only tag
+      assert.match(sections[3]!, /legacy\.py \[encoding: gb18030 \(read-only\)\]: 2 matching lines/);
+      assert.match(sections[3]!, /modern\.py: 1 matching lines/);
+      // Q5: files_with_matches preserves read-only tag
+      assert.match(sections[4]!, /legacy\.py \[encoding: gb18030 \(read-only\)\]/);
+
+      // 2. Tight budget triggers formatBudgetedContentSection and keeps [encoding: gb18030 (read-only)]
+      const budgetedRes = await runBatchSearch(
+        {
+          cwd: gbkDir,
+          maxChars: 1000,
+          queries: [
+            { type: "text", pattern: "测试", contextLines: 2 },
+            { type: "text", pattern: "计算", contextLines: 2 },
+            { type: "text", pattern: "calc_gbk", contextLines: 2 },
+          ],
+        },
+        { forceNodeFallback: true },
+      );
+      assert.equal(budgetedRes.isError, false);
+      assert.match(budgetedRes.text, /legacy\.py \[encoding: gb18030 \(read-only\)\]/);
+      assert.ok(!budgetedRes.text.includes("\uFFFD"));
+
+      // 3. Default mode (rg if installed, else Node): ASCII match on GB18030 line decodes Chinese cleanly
+      const defaultRes = await runBatchSearch({
+        cwd: gbkDir,
+        queries: [{ type: "text", pattern: "calc_gbk" }],
+      });
+      assert.equal(defaultRes.isError, false);
+      assert.match(defaultRes.text, /legacy\.py \[encoding: gb18030 \(read-only\)\]/);
+      assert.match(defaultRes.text, /2: def calc_gbk\(\): # 测试/);
+      assert.ok(!defaultRes.text.includes("\uFFFD"));
+    } finally {
+      await fs.rm(gbkDir, { recursive: true, force: true });
+    }
+  });
 });

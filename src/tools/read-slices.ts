@@ -10,7 +10,12 @@ import {
 } from "../utils/arg-validation.js";
 import { splitSymbolShorthandSpec } from "../utils/symbol-shorthand.js";
 export { splitSymbolShorthandSpec };
-import { readTextFile, resolvePath, toPosixPath } from "../utils/fs-utils.js";
+import {
+  readTextFile,
+  resolvePath,
+  toPosixPath,
+  type TextFileEncoding,
+} from "../utils/fs-utils.js";
 import {
   DEFAULT_INLINE_MAX_BYTES,
   computeWaterFillBudgets,
@@ -711,16 +716,26 @@ export async function runReadSlices(
     : 8_500;
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
 
-  const fileCache = new Map<string, { lines: string[]; size: number }>();
-  async function loadLines(absPath: string): Promise<{ lines: string[]; size: number }> {
+  const fileCache = new Map<
+    string,
+    { lines: string[]; size: number; encoding: TextFileEncoding }
+  >();
+  async function loadLines(
+    absPath: string,
+  ): Promise<{ lines: string[]; size: number; encoding: TextFileEncoding }> {
     const cached = fileCache.get(absPath);
     if (cached) return cached;
-    const data = await readTextFile(absPath, undefined, { decodeUtf16: true });
+    const data = await readTextFile(absPath, undefined, {
+      decodeUtf16: true,
+      allowLegacyEncoding: true,
+    });
     const lines = data.content.replace(/\r\n/g, "\n").split("\n");
-    const entry = { lines, size: data.size };
+    const entry = { lines, size: data.size, encoding: data.encoding };
     fileCache.set(absPath, entry);
     return entry;
   }
+  const formatEncodingTag = (encoding: TextFileEncoding): string =>
+    encoding === "gb18030" ? " [encoding: gb18030 (read-only)]" : "";
 
   type RenderedSection =
     | { kind: "outline"; header: string; symbols: SymbolEntry[]; fullText: string }
@@ -736,9 +751,9 @@ export async function runReadSlices(
         const relPath =
           toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
         try {
-          const { lines } = await loadLines(absPath);
+          const { lines, encoding } = await loadLines(absPath);
           const symbols = extractSymbolsFromLines(absPath, lines);
-          const header = `## Outline: ${relPath} (${lines.length} lines)`;
+          const header = `## Outline: ${relPath} (${lines.length} lines)${formatEncodingTag(encoding)}`;
           if (symbols.length === 0) {
             return {
               kind: "static",
@@ -785,7 +800,7 @@ export async function runReadSlices(
         }
 
         try {
-          const { lines } = await loadLines(absPath);
+          const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
           const blocks: string[] = [];
 
@@ -826,7 +841,7 @@ export async function runReadSlices(
 
           return {
             kind: "static",
-            fullText: `## Slice: ${relPath} (${totalLines} lines)\n${blocks.join("\n")}`,
+            fullText: `## Slice: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}\n${blocks.join("\n")}`,
           };
         } catch (err) {
           return {
@@ -888,7 +903,7 @@ export async function runReadSlices(
         const relPath =
           toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
         try {
-          const { lines } = await loadLines(absPath);
+          const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
           const allSymbols = extractSymbolsFromLines(absPath, lines);
 
@@ -1014,7 +1029,7 @@ export async function runReadSlices(
 
           return {
             kind: "static",
-            fullText: `## Symbols: ${relPath} (${totalLines} lines)\n${blocks.join("\n")}`,
+            fullText: `## Symbols: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}\n${blocks.join("\n")}`,
           };
         } catch (err) {
           return {

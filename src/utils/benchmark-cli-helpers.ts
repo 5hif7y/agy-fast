@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { SkippedTranscriptFile } from "../benchmark-core.js";
 
 export const MAX_RELATIVE_TIME_VALUE = 36_500;
 export const MAX_DAYS_VALUE = 3_650;
@@ -274,8 +275,16 @@ export async function discoverLocalBrainDirs(
     try {
       const st = await fs.stat(p);
       if (st.isDirectory()) addDir(p);
-    } catch {
-      // Ignore missing brain dir
+    } catch (err) {
+      const code =
+        err && typeof err === "object" && "code" in err && typeof err.code === "string"
+          ? err.code
+          : "";
+      if (code === "EACCES" || code === "EPERM") {
+        // Keep sandbox-blocked brain dirs so collectTranscriptFiles records
+        // the permission error and warnSkippedFiles emits an actionable hint.
+        addDir(p);
+      }
     }
   };
 
@@ -423,4 +432,42 @@ export function formatSurfacesZeroSessionHint(
     return `${line1}\n`;
   }
   return `${line1}\n${details.join("; ")}.\n`;
+}
+
+export function isPermissionDeniedSkipped(item: SkippedTranscriptFile): boolean {
+  if (item.code === "EACCES" || item.code === "EPERM") return true;
+  return /\b(?:EACCES|EPERM)\b/.test(item.reason);
+}
+
+export function formatSkippedFilesWarning(
+  skippedFiles: SkippedTranscriptFile[],
+): string | null {
+  if (skippedFiles.length === 0) return null;
+  const maxShown = 10;
+  const lines = [
+    `Warning: skipped ${skippedFiles.length} unreadable/corrupted transcript file(s):`,
+  ];
+  for (const item of skippedFiles.slice(0, maxShown)) {
+    lines.push(`  - ${item.path}: ${item.reason}`);
+  }
+  if (skippedFiles.length > maxShown) {
+    lines.push(`  ... and ${skippedFiles.length - maxShown} more`);
+  }
+  const permissionDenied = skippedFiles.filter(isPermissionDeniedSkipped);
+  if (permissionDenied.length > 0) {
+    const codes = [
+      ...new Set(
+        permissionDenied.map((item) => {
+          if (item.code === "EACCES" || item.code === "EPERM") return item.code;
+          const match = /\b(EACCES|EPERM)\b/.exec(item.reason);
+          return match ? match[1]! : "EACCES/EPERM";
+        }),
+      ),
+    ];
+    const codeLabel = codes.length === 1 ? codes[0]! : "EACCES/EPERM";
+    lines.push(
+      `Hint: ${permissionDenied.length} skipped path(s) blocked by permission denied (${codeLabel}) — check agent/OS sandbox read access to the brain directory or run outside sandbox.`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
 }

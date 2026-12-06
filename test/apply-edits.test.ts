@@ -3552,4 +3552,77 @@ describe("apply_edits", () => {
       await fs.rm(hydrateDir, { recursive: true, force: true });
     }
   });
+
+  it("refuses hunk edits on GB18030/GBK files with actionable gb18030 error and leaves bytes untouched bit-for-bit", async () => {
+    const gbkDir = path.join(tmpDir, "gbk-guard");
+    await fs.mkdir(gbkDir, { recursive: true });
+    // Exact GB18030 bytes: "测试" = B2 E2 CA D4, "计算" = BC C6 CB E3
+    const gbkBytes = Buffer.concat([
+      Buffer.from("# ", "ascii"),
+      Buffer.from([0xb2, 0xe2, 0xca, 0xd4]),
+      Buffer.from("\ndef calc():\n    # ", "ascii"),
+      Buffer.from([0xbc, 0xc6, 0xcb, 0xe3]),
+      Buffer.from("\n    return 1\n", "ascii"),
+    ]);
+    const gbkPath = path.join(gbkDir, "legacy.py");
+    const utf8SiblingPath = path.join(gbkDir, "sibling.py");
+    await fs.writeFile(gbkPath, gbkBytes);
+    await fs.writeFile(utf8SiblingPath, "def ok():\n    return 1\n", "utf8");
+
+    // 1. Atomic mode refuses ASCII-target hunk edit on GB18030 file and leaves all files untouched
+    const atomicAscii = await runApplyEdits({
+      cwd: gbkDir,
+      edits: [
+        {
+          path: "legacy.py",
+          hunks: [{ target: "return 1", replacement: "return 2" }],
+        },
+        {
+          path: "sibling.py",
+          hunks: [{ target: "return 1", replacement: "return 2" }],
+        },
+      ],
+    });
+    assert.equal(atomicAscii.isError, true);
+    assert.match(
+      atomicAscii.text,
+      /legacy\.py: File is not valid UTF-8 \(detected gb18030 \/ legacy encoding\); refusing to modify to prevent silent encoding corruption/,
+    );
+    assert.deepEqual(await fs.readFile(gbkPath), gbkBytes);
+    assert.equal(await fs.readFile(utf8SiblingPath, "utf8"), "def ok():\n    return 1\n");
+
+    // 2. Chinese-target hunk edit on GB18030 file is also refused with bytes untouched
+    const atomicCjk = await runApplyEdits({
+      cwd: gbkDir,
+      edits: [
+        {
+          path: "legacy.py",
+          hunks: [{ target: "# 测试", replacement: "# 修改" }],
+        },
+      ],
+    });
+    assert.equal(atomicCjk.isError, true);
+    assert.match(atomicCjk.text, /detected gb18030 \/ legacy encoding/);
+    assert.deepEqual(await fs.readFile(gbkPath), gbkBytes);
+
+    // 3. bestEffort mode edits valid UTF-8 sibling while refusing GB18030 file bit-for-bit untouched
+    const bestEffortRes = await runApplyEdits({
+      cwd: gbkDir,
+      bestEffort: true,
+      edits: [
+        {
+          path: "legacy.py",
+          hunks: [{ target: "return 1", replacement: "return 2" }],
+        },
+        {
+          path: "sibling.py",
+          hunks: [{ target: "return 1", replacement: "return 2" }],
+        },
+      ],
+    });
+    assert.equal(bestEffortRes.isError, true);
+    assert.match(bestEffortRes.text, /detected gb18030 \/ legacy encoding/);
+    assert.deepEqual(await fs.readFile(gbkPath), gbkBytes);
+    assert.equal(await fs.readFile(utf8SiblingPath, "utf8"), "def ok():\n    return 2\n");
+  });
 });

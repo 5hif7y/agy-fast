@@ -3255,4 +3255,73 @@ describe("read_slices", () => {
       await fs.rm(symDir, { recursive: true, force: true });
     }
   });
+
+  it("decodes GB18030/GBK files read-only in quick_outline, read_slices, and symbols with [encoding: gb18030 (read-only)] headers", async () => {
+    const gbkDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-gbk-slices-"));
+    try {
+      // Exact GB18030 bytes: "中文" = D6 D0 CE C4, "测试" = B2 E2 CA D4, "计算" = BC C6 CB E3
+      const gbkPy = Buffer.concat([
+        Buffer.from("# ", "ascii"),
+        Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0xb2, 0xe2, 0xca, 0xd4]), // 中文测试
+        Buffer.from("\r\ndef calc_total(items):\r\n    # ", "ascii"),
+        Buffer.from([0xbc, 0xc6, 0xcb, 0xe3]), // 计算
+        Buffer.from("\r\n    return sum(items)\r\n\r\nclass Order:\r\n    def run(self):\r\n        return \"", "ascii"),
+        Buffer.from([0xb2, 0xe2, 0xca, 0xd4]), // 测试
+        Buffer.from("\"\r\n", "ascii"),
+      ]);
+      await fs.writeFile(path.join(gbkDir, "legacy.py"), gbkPy);
+      await fs.writeFile(
+        path.join(gbkDir, "modern.py"),
+        "# UTF-8 测试\ndef greet():\n    return 'ok'\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(gbkDir, "corrupt.bin"),
+        Buffer.from([0x80, 0xff, 0x80, 0xff]),
+      );
+
+      // 1. quick_outline surfaces [encoding: gb18030 (read-only)] only for GB18030 files
+      const outlineRes = await runQuickOutline({
+        cwd: gbkDir,
+        paths: ["legacy.py", "modern.py"],
+      });
+      assert.equal(outlineRes.isError, false);
+      assert.match(
+        outlineRes.text,
+        /## Outline: legacy\.py \(\d+ lines\) \[encoding: gb18030 \(read-only\)\]/,
+      );
+      assert.match(outlineRes.text, /\[function\] calc_total/);
+      assert.match(outlineRes.text, /\[class\] Order/);
+      assert.match(outlineRes.text, /\[method\] run/);
+      assert.match(outlineRes.text, /## Outline: modern\.py \(\d+ lines\)\n/);
+
+      // 2. read_slices (outlines + lineRanges + symbols) decodes exact Chinese text with zero replacement chars
+      const sliceRes = await runReadSlices({
+        cwd: gbkDir,
+        outlines: ["legacy.py"],
+        lineRanges: ["legacy.py:1-4", "corrupt.bin:1-1"],
+        symbols: ["legacy.py::calc_total"],
+      });
+      assert.equal(sliceRes.isError, false);
+      assert.ok(!sliceRes.text.includes("\uFFFD"), `Unexpected mojibake:\n${sliceRes.text}`);
+      assert.match(
+        sliceRes.text,
+        /## Slice: legacy\.py \(\d+ lines\) \[encoding: gb18030 \(read-only\)\]/,
+      );
+      assert.match(sliceRes.text, /1: # 中文测试/);
+      assert.match(sliceRes.text, /3:     # 计算/);
+      assert.match(
+        sliceRes.text,
+        /## Symbols: legacy\.py \(\d+ lines\) \[encoding: gb18030 \(read-only\)\]/,
+      );
+      assert.match(sliceRes.text, /--- \[function\] calc_total L2-L4/);
+      // Non-UTF-8 / non-GB18030 corrupt bytes without NUL fail cleanly per file
+      assert.match(
+        sliceRes.text,
+        /## Slice: corrupt\.bin\nERROR: File is not valid UTF-8 or gb18030/,
+      );
+    } finally {
+      await fs.rm(gbkDir, { recursive: true, force: true });
+    }
+  });
 });

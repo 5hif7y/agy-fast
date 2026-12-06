@@ -15,6 +15,7 @@ export interface TranscriptToolCall {
 export interface SkippedTranscriptFile {
   path: string;
   reason: string;
+  code?: string;
 }
 
 export interface AnalyzeOptions {
@@ -3134,10 +3135,21 @@ function isBrainPath(target: string): boolean {
 
 export async function collectTranscriptFiles(
   inputs: string[],
+  onSkipped?: (skipped: SkippedTranscriptFile) => void,
 ): Promise<string[]> {
   const found: string[] = [];
   const seenRealFiles = new Set<string>();
   const visitedRealDirs = new Set<string>();
+  const seenSkippedPaths = new Set<string>();
+
+  const recordPermissionError = (targetPath: string, err: unknown): void => {
+    const code = extractErrorCode(err);
+    if (code !== "EACCES" && code !== "EPERM") return;
+    const resolved = path.resolve(targetPath);
+    if (seenSkippedPaths.has(resolved)) return;
+    seenSkippedPaths.add(resolved);
+    onSkipped?.(makeSkippedEntry(targetPath, err));
+  };
 
   async function recordFile(filePath: string): Promise<void> {
     let key: string;
@@ -3160,7 +3172,8 @@ export async function collectTranscriptFiles(
     let stat;
     try {
       stat = await fs.stat(target);
-    } catch {
+    } catch (err) {
+      recordPermissionError(target, err);
       return;
     }
     if (stat.isFile()) {
@@ -3181,7 +3194,8 @@ export async function collectTranscriptFiles(
     let entries;
     try {
       entries = await fs.readdir(target, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      recordPermissionError(target, err);
       return;
     }
 
@@ -3216,8 +3230,8 @@ export async function collectTranscriptFiles(
             isDir: linkStat.isDirectory(),
             isFile: linkStat.isFile(),
           });
-        } catch {
-          // Ignore broken symlinks
+        } catch (err) {
+          recordPermissionError(fullPath, err);
         }
       }
     }
@@ -3283,14 +3297,39 @@ export async function collectTranscriptFiles(
 const DEFAULT_TRANSCRIPT_READ_CONCURRENCY = 8;
 const MAX_TRANSCRIPT_READ_CONCURRENCY = 32;
 
+function extractErrorCode(err: unknown): string | undefined {
+  if (
+    err &&
+    typeof err === "object" &&
+    "code" in err &&
+    typeof err.code === "string" &&
+    err.code
+  ) {
+    return err.code;
+  }
+  return undefined;
+}
+
 function formatReadErrorReason(err: unknown): string {
   if (err && typeof err === "object") {
-    const code = "code" in err && typeof err.code === "string" ? err.code : "";
+    const code = extractErrorCode(err) ?? "";
     const msg = err instanceof Error ? err.message : String(err);
     if (code && !msg.includes(code)) return `${code}: ${msg}`;
     return msg;
   }
   return String(err);
+}
+
+function makeSkippedEntry(
+  filePath: string,
+  err: unknown,
+): SkippedTranscriptFile {
+  const code = extractErrorCode(err);
+  return {
+    path: filePath,
+    reason: formatReadErrorReason(err),
+    ...(code ? { code } : {}),
+  };
 }
 
 function normalizeReadConcurrency(concurrency?: number): number {
@@ -3317,7 +3356,7 @@ async function sortFilesByRecentMtime(
         } catch (err) {
           return {
             ok: false as const,
-            skipped: { path: file, reason: formatReadErrorReason(err) },
+            skipped: makeSkippedEntry(file, err),
           };
         }
       }),
@@ -3368,10 +3407,7 @@ async function loadSingleTranscriptFile(
   } catch (err) {
     return {
       kind: "skipped",
-      skipped: {
-        path: file,
-        reason: formatReadErrorReason(err),
-      },
+      skipped: makeSkippedEntry(file, err),
     };
   }
 }
@@ -3464,11 +3500,11 @@ async function loadFilteredSessions(
   }
   normalizeReadConcurrency(options.concurrency);
 
-  const files = await collectTranscriptFiles(inputs);
   const recordSkipped = (skipped: SkippedTranscriptFile): void => {
     skippedFiles?.push(skipped);
     onSkippedFile?.(skipped);
   };
+  const files = await collectTranscriptFiles(inputs, recordSkipped);
   const orderedFiles =
     recent !== undefined
       ? await sortFilesByRecentMtime(files, recordSkipped)

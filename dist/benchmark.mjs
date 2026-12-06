@@ -2496,10 +2496,19 @@ function isBrainPath(target) {
   const parts = target.split(/[\\/]+/);
   return parts.includes(".system_generated") || parts.includes("brain");
 }
-async function collectTranscriptFiles(inputs) {
+async function collectTranscriptFiles(inputs, onSkipped) {
   const found = [];
   const seenRealFiles = /* @__PURE__ */ new Set();
   const visitedRealDirs = /* @__PURE__ */ new Set();
+  const seenSkippedPaths = /* @__PURE__ */ new Set();
+  const recordPermissionError = (targetPath, err) => {
+    const code = extractErrorCode(err);
+    if (code !== "EACCES" && code !== "EPERM") return;
+    const resolved = path.resolve(targetPath);
+    if (seenSkippedPaths.has(resolved)) return;
+    seenSkippedPaths.add(resolved);
+    onSkipped?.(makeSkippedEntry(targetPath, err));
+  };
   async function recordFile(filePath) {
     let key;
     try {
@@ -2516,7 +2525,8 @@ async function collectTranscriptFiles(inputs) {
     let stat;
     try {
       stat = await fs.stat(target);
-    } catch {
+    } catch (err) {
+      recordPermissionError(target, err);
       return;
     }
     if (stat.isFile()) {
@@ -2535,7 +2545,8 @@ async function collectTranscriptFiles(inputs) {
     let entries;
     try {
       entries = await fs.readdir(target, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      recordPermissionError(target, err);
       return;
     }
     const resolvedEntries = [];
@@ -2564,7 +2575,8 @@ async function collectTranscriptFiles(inputs) {
             isDir: linkStat.isDirectory(),
             isFile: linkStat.isFile()
           });
-        } catch {
+        } catch (err) {
+          recordPermissionError(fullPath, err);
         }
       }
     }
@@ -2607,14 +2619,28 @@ async function collectTranscriptFiles(inputs) {
 }
 var DEFAULT_TRANSCRIPT_READ_CONCURRENCY = 8;
 var MAX_TRANSCRIPT_READ_CONCURRENCY = 32;
+function extractErrorCode(err) {
+  if (err && typeof err === "object" && "code" in err && typeof err.code === "string" && err.code) {
+    return err.code;
+  }
+  return void 0;
+}
 function formatReadErrorReason(err) {
   if (err && typeof err === "object") {
-    const code = "code" in err && typeof err.code === "string" ? err.code : "";
+    const code = extractErrorCode(err) ?? "";
     const msg = err instanceof Error ? err.message : String(err);
     if (code && !msg.includes(code)) return `${code}: ${msg}`;
     return msg;
   }
   return String(err);
+}
+function makeSkippedEntry(filePath, err) {
+  const code = extractErrorCode(err);
+  return {
+    path: filePath,
+    reason: formatReadErrorReason(err),
+    ...code ? { code } : {}
+  };
 }
 function normalizeReadConcurrency(concurrency) {
   if (concurrency === void 0) return DEFAULT_TRANSCRIPT_READ_CONCURRENCY;
@@ -2636,7 +2662,7 @@ async function sortFilesByRecentMtime(files, onSkipped) {
         } catch (err) {
           return {
             ok: false,
-            skipped: { path: file, reason: formatReadErrorReason(err) }
+            skipped: makeSkippedEntry(file, err)
           };
         }
       })
@@ -2674,10 +2700,7 @@ async function loadSingleTranscriptFile(file, sinceMs, untilMs) {
   } catch (err) {
     return {
       kind: "skipped",
-      skipped: {
-        path: file,
-        reason: formatReadErrorReason(err)
-      }
+      skipped: makeSkippedEntry(file, err)
     };
   }
 }
@@ -2756,11 +2779,11 @@ async function loadFilteredSessions(inputs, options = {}) {
     throw new RangeError("sinceMs must be less than or equal to untilMs");
   }
   normalizeReadConcurrency(options.concurrency);
-  const files = await collectTranscriptFiles(inputs);
   const recordSkipped = (skipped) => {
     skippedFiles?.push(skipped);
     onSkippedFile?.(skipped);
   };
+  const files = await collectTranscriptFiles(inputs, recordSkipped);
   const orderedFiles = recent !== void 0 ? await sortFilesByRecentMtime(files, recordSkipped) : files;
   return loadSessionsFromFiles(orderedFiles, options);
 }
@@ -3232,7 +3255,11 @@ async function discoverLocalBrainDirs(env = process.env, platform = process.plat
     try {
       const st = await fs2.stat(p);
       if (st.isDirectory()) addDir(p);
-    } catch {
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : "";
+      if (code === "EACCES" || code === "EPERM") {
+        addDir(p);
+      }
     }
   };
   if (home && !hasUnsafeControlChars(home)) {
@@ -3360,10 +3387,12 @@ function formatSurfacesZeroSessionHint(opts) {
 ${details.join("; ")}.
 `;
 }
-
-// src/benchmark.ts
-function warnSkippedFiles(skippedFiles) {
-  if (skippedFiles.length === 0) return;
+function isPermissionDeniedSkipped(item) {
+  if (item.code === "EACCES" || item.code === "EPERM") return true;
+  return /\b(?:EACCES|EPERM)\b/.test(item.reason);
+}
+function formatSkippedFilesWarning(skippedFiles) {
+  if (skippedFiles.length === 0) return null;
   const maxShown = 10;
   const lines = [
     `Warning: skipped ${skippedFiles.length} unreadable/corrupted transcript file(s):`
@@ -3374,16 +3403,48 @@ function warnSkippedFiles(skippedFiles) {
   if (skippedFiles.length > maxShown) {
     lines.push(`  ... and ${skippedFiles.length - maxShown} more`);
   }
-  process.stderr.write(`${lines.join("\n")}
-`);
+  const permissionDenied = skippedFiles.filter(isPermissionDeniedSkipped);
+  if (permissionDenied.length > 0) {
+    const codes = [
+      ...new Set(
+        permissionDenied.map((item) => {
+          if (item.code === "EACCES" || item.code === "EPERM") return item.code;
+          const match = /\b(EACCES|EPERM)\b/.exec(item.reason);
+          return match ? match[1] : "EACCES/EPERM";
+        })
+      )
+    ];
+    const codeLabel = codes.length === 1 ? codes[0] : "EACCES/EPERM";
+    lines.push(
+      `Hint: ${permissionDenied.length} skipped path(s) blocked by permission denied (${codeLabel}) \u2014 check agent/OS sandbox read access to the brain directory or run outside sandbox.`
+    );
+  }
+  return `${lines.join("\n")}
+`;
+}
+
+// src/benchmark.ts
+function warnSkippedFiles(skippedFiles) {
+  const warning = formatSkippedFilesWarning(skippedFiles);
+  if (warning) {
+    process.stderr.write(warning);
+  }
 }
 async function assertPathsExist(paths) {
   for (const p of paths) {
     try {
       await fs3.stat(path3.resolve(p));
-    } catch {
-      process.stderr.write(`Error: path does not exist: ${p}
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : "";
+      if (code === "EACCES" || code === "EPERM") {
+        process.stderr.write(
+          `Error: permission denied (${code}) accessing path: ${p} \u2014 check agent/OS sandbox read access to the brain directory or run outside sandbox
+`
+        );
+      } else {
+        process.stderr.write(`Error: path does not exist: ${p}
 `);
+      }
       return false;
     }
   }
