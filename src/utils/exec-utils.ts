@@ -1461,6 +1461,677 @@ function spawnAndCollect(
   });
 }
 
+export const WATCH_MODE_TIMEOUT_HINT =
+  "Hint: command looks like a watch/dev-server process; pass --run or a non-watch command.";
+
+interface ShellToken {
+  value: string;
+  wasFullyQuoted: boolean;
+}
+
+const UNQUOTED_ESCAPABLE_CHARS = new Set([
+  " ",
+  "\t",
+  ";",
+  "&",
+  "|",
+  "(",
+  ")",
+  '"',
+  "'",
+  "\\",
+  "<",
+  ">",
+]);
+
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+const NPX_VALUE_FLAGS = new Set([
+  "-p",
+  "--package",
+  "-c",
+  "--call",
+  "--prefix",
+  "--userconfig",
+  "--cache",
+]);
+
+const NPM_EXEC_VALUE_FLAGS = new Set([
+  "-p",
+  "--package",
+  "-w",
+  "--workspace",
+  "--prefix",
+  "--userconfig",
+  "--cache",
+]);
+
+const PNPM_VALUE_FLAGS = new Set([
+  "-C",
+  "--dir",
+  "-F",
+  "--filter",
+  "--filter-prod",
+  "--config",
+]);
+
+const YARN_VALUE_FLAGS = new Set(["--cwd"]);
+const BUN_VALUE_FLAGS = new Set(["--cwd", "-p", "--package"]);
+const ENV_VALUE_FLAGS = new Set([
+  "-u",
+  "--unset",
+  "-C",
+  "--chdir",
+  "-S",
+  "--split-string",
+]);
+
+const YARN_NON_BIN_SUBCOMMANDS = new Set([
+  "run",
+  "test",
+  "install",
+  "add",
+  "remove",
+  "up",
+  "upgrade",
+  "publish",
+  "pack",
+  "init",
+  "config",
+  "cache",
+  "info",
+  "list",
+  "why",
+  "audit",
+  "outdated",
+  "link",
+  "unlink",
+  "version",
+  "login",
+  "logout",
+  "set",
+  "plugin",
+  "npm",
+  "node",
+  "workspaces",
+  "help",
+]);
+
+const FALSE_FLAG_VALUES = new Set(["", "false", "0", "no", "off"]);
+
+// Only tools where `-w` actually means `--watch` (explicitly excluding `jest` where `-w` is `--maxWorkers`,
+// plus `git`, `rg`, `grep`, `diff`, `prettier`, `npm`, `pnpm`, etc.).
+const SHORT_W_WATCH_TOOLS = new Set([
+  "tsc",
+  "webpack",
+  "rollup",
+  "esbuild",
+  "vite",
+  "swc",
+  "nodemon",
+  "mocha",
+  "parcel",
+  "sass",
+  "tailwindcss",
+  "babel",
+]);
+
+const ALWAYS_WATCH_TOOLS = new Set(["nodemon", "ptw", "pytest-watch"]);
+const DEV_SUBCOMMAND_TOOLS = new Set(["vite", "next", "nuxt", "astro", "remix"]);
+const WATCH_SUBCOMMAND_TOOLS = new Set(["tsx", "cargo", "parcel"]);
+
+function isPnpmDirectBinTool(name: string): boolean {
+  return (
+    name === "vitest" ||
+    name === "jest" ||
+    SHORT_W_WATCH_TOOLS.has(name) ||
+    ALWAYS_WATCH_TOOLS.has(name) ||
+    DEV_SUBCOMMAND_TOOLS.has(name) ||
+    WATCH_SUBCOMMAND_TOOLS.has(name)
+  );
+}
+
+const VITEST_NON_WATCH_SUBCOMMANDS = new Set([
+  "run",
+  "bench",
+  "typecheck",
+  "list",
+  "related",
+]);
+
+const VITEST_VALUE_FLAGS = new Set([
+  "-c",
+  "--config",
+  "-r",
+  "--root",
+  "--dir",
+  "-t",
+  "--testnamepattern",
+  "--reporter",
+  "--environment",
+  "--pool",
+  "--outputfile",
+  "--project",
+  "--mode",
+  "--bail",
+  "--retry",
+  "--maxworkers",
+  "--minworkers",
+  "--maxconcurrency",
+  "--testtimeout",
+  "--hooktimeout",
+  "--teardowntimeout",
+  "--shard",
+  "--exclude",
+  "--include",
+  "--setupfiles",
+  "--globalsetup",
+  "--merge-reports",
+]);
+
+const LONG_WATCH_FLAG_RE = /^--watch(?:all|-all|-files)?(?:=(.*))?$/i;
+const NO_WATCH_FLAG_RE = /^--no-watch(?:all|-all|-files)?$/i;
+const SHORT_W_FLAG_RE = /^-w(?:=(.*))?$/;
+const RUN_FLAG_RE = /^--run(?:=(.*))?$/i;
+
+function splitShellSegments(command: string): ShellToken[][] {
+  const segments: ShellToken[][] = [];
+  let currentSegment: ShellToken[] = [];
+  let buf = "";
+  let inToken = false;
+  let sawUnquotedChar = false;
+  let sawQuotedSpan = false;
+
+  const flushToken = (): void => {
+    if (!inToken) return;
+    currentSegment.push({
+      value: buf,
+      wasFullyQuoted: sawQuotedSpan && !sawUnquotedChar,
+    });
+    buf = "";
+    inToken = false;
+    sawUnquotedChar = false;
+    sawQuotedSpan = false;
+  };
+
+  const flushSegment = (): void => {
+    flushToken();
+    if (currentSegment.length > 0) {
+      segments.push(currentSegment);
+      currentSegment = [];
+    }
+  };
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+
+    if (ch === "'") {
+      inToken = true;
+      sawQuotedSpan = true;
+      i++;
+      while (i < command.length && command[i] !== "'") {
+        buf += command[i]!;
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inToken = true;
+      sawQuotedSpan = true;
+      i++;
+      while (i < command.length && command[i] !== '"') {
+        const inner = command[i]!;
+        if (inner === "\\" && i + 1 < command.length) {
+          const next = command[i + 1]!;
+          if (next === "\n") {
+            i += 2;
+            continue;
+          }
+          if (next === "\r" && command[i + 2] === "\n") {
+            i += 3;
+            continue;
+          }
+          if (next === '"' || next === "\\" || next === "$" || next === "`") {
+            buf += next;
+            i += 2;
+            continue;
+          }
+        }
+        buf += inner;
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < command.length) {
+      const next = command[i + 1]!;
+      if (next === "\n") {
+        i++;
+        continue;
+      }
+      if (next === "\r" && command[i + 2] === "\n") {
+        i += 2;
+        continue;
+      }
+      if (UNQUOTED_ESCAPABLE_CHARS.has(next)) {
+        inToken = true;
+        sawUnquotedChar = true;
+        buf += next;
+        i++;
+        continue;
+      }
+      inToken = true;
+      sawUnquotedChar = true;
+      buf += ch;
+      continue;
+    }
+
+    if (ch === "\n" || ch === "\r" || ch === ";") {
+      flushSegment();
+      continue;
+    }
+
+    if (ch === " " || ch === "\t") {
+      flushToken();
+      continue;
+    }
+
+    if (ch === "&") {
+      const next = command[i + 1];
+      if (next === "&") {
+        flushSegment();
+        i++;
+        continue;
+      }
+      const prev = i > 0 ? command[i - 1] : "";
+      if (prev === ">" || prev === "<" || next === ">") {
+        inToken = true;
+        sawUnquotedChar = true;
+        buf += ch;
+        continue;
+      }
+      flushSegment();
+      continue;
+    }
+
+    if (ch === "|") {
+      flushSegment();
+      const next = command[i + 1];
+      if (next === "|" || next === "&") {
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === "(" || ch === ")") {
+      flushSegment();
+      continue;
+    }
+
+    inToken = true;
+    sawUnquotedChar = true;
+    buf += ch;
+  }
+
+  flushSegment();
+  return segments;
+}
+
+function normalizeCommandHead(rawToken: string): string {
+  const lastSep = Math.max(rawToken.lastIndexOf("/"), rawToken.lastIndexOf("\\"));
+  const base = (lastSep >= 0 ? rawToken.slice(lastSep + 1) : rawToken).toLowerCase();
+  return base.replace(/\.(?:exe|cmd|bat|ps1)$/, "");
+}
+
+function skipRunnerFlags(
+  tokens: ShellToken[],
+  startIdx: number,
+  valueFlags: ReadonlySet<string>,
+): number {
+  let idx = startIdx;
+  while (idx < tokens.length) {
+    const val = tokens[idx]!.value;
+    if (val === "--") {
+      return idx + 1;
+    }
+    if (!val.startsWith("-") || val === "-") {
+      break;
+    }
+    idx++;
+    if (!val.includes("=") && valueFlags.has(val) && idx < tokens.length) {
+      idx++;
+    }
+  }
+  return idx;
+}
+
+function unwrapSegmentCommand(
+  tokens: ShellToken[],
+): { head: string; args: ShellToken[] } | null {
+  let idx = 0;
+
+  for (let depth = 0; depth < 8 && idx < tokens.length; depth++) {
+    while (
+      idx < tokens.length &&
+      !tokens[idx]!.wasFullyQuoted &&
+      ENV_ASSIGNMENT_RE.test(tokens[idx]!.value)
+    ) {
+      idx++;
+    }
+    if (idx >= tokens.length) return null;
+
+    const head = normalizeCommandHead(tokens[idx]!.value);
+
+    if (head === "env") {
+      const nextIdx = skipRunnerFlags(tokens, idx + 1, ENV_VALUE_FLAGS);
+      if (nextIdx > idx && nextIdx < tokens.length) {
+        idx = nextIdx;
+        continue;
+      }
+      break;
+    }
+
+    if (head === "cross-env") {
+      if (idx + 1 < tokens.length) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+
+    if (head === "npx") {
+      const nextIdx = skipRunnerFlags(tokens, idx + 1, NPX_VALUE_FLAGS);
+      if (nextIdx < tokens.length) {
+        idx = nextIdx;
+        continue;
+      }
+      break;
+    }
+
+    if (head === "bunx") {
+      const nextIdx = skipRunnerFlags(tokens, idx + 1, BUN_VALUE_FLAGS);
+      if (nextIdx < tokens.length) {
+        idx = nextIdx;
+        continue;
+      }
+      break;
+    }
+
+    if (head === "bun") {
+      const subIdx = skipRunnerFlags(tokens, idx + 1, BUN_VALUE_FLAGS);
+      if (subIdx < tokens.length && tokens[subIdx]!.value.toLowerCase() === "x") {
+        const nextIdx = skipRunnerFlags(tokens, subIdx + 1, BUN_VALUE_FLAGS);
+        if (nextIdx < tokens.length) {
+          idx = nextIdx;
+          continue;
+        }
+      }
+      break;
+    }
+
+    if (head === "npm") {
+      const subIdx = skipRunnerFlags(tokens, idx + 1, NPM_EXEC_VALUE_FLAGS);
+      if (subIdx < tokens.length && tokens[subIdx]!.value.toLowerCase() === "exec") {
+        const nextIdx = skipRunnerFlags(tokens, subIdx + 1, NPM_EXEC_VALUE_FLAGS);
+        if (nextIdx < tokens.length) {
+          idx = nextIdx;
+          continue;
+        }
+      }
+      break;
+    }
+
+    if (head === "pnpm") {
+      const subIdx = skipRunnerFlags(tokens, idx + 1, PNPM_VALUE_FLAGS);
+      if (subIdx < tokens.length) {
+        const sub = tokens[subIdx]!.value.toLowerCase();
+        if (sub === "exec" || sub === "dlx") {
+          const nextIdx = skipRunnerFlags(tokens, subIdx + 1, PNPM_VALUE_FLAGS);
+          if (nextIdx < tokens.length) {
+            idx = nextIdx;
+            continue;
+          }
+        } else if (isPnpmDirectBinTool(normalizeCommandHead(tokens[subIdx]!.value))) {
+          idx = subIdx;
+          continue;
+        }
+      }
+      break;
+    }
+
+    if (head === "yarn") {
+      let subIdx = skipRunnerFlags(tokens, idx + 1, YARN_VALUE_FLAGS);
+      if (
+        subIdx + 2 < tokens.length &&
+        tokens[subIdx]!.value.toLowerCase() === "workspace"
+      ) {
+        subIdx += 2;
+      }
+      if (subIdx < tokens.length) {
+        const sub = tokens[subIdx]!.value.toLowerCase();
+        if (sub === "dlx" || sub === "exec") {
+          const nextIdx = skipRunnerFlags(tokens, subIdx + 1, YARN_VALUE_FLAGS);
+          if (nextIdx < tokens.length) {
+            idx = nextIdx;
+            continue;
+          }
+        } else if (!YARN_NON_BIN_SUBCOMMANDS.has(sub)) {
+          idx = subIdx;
+          continue;
+        }
+      }
+      break;
+    }
+
+    break;
+  }
+
+  if (idx >= tokens.length) return null;
+  return {
+    head: normalizeCommandHead(tokens[idx]!.value),
+    args: tokens.slice(idx + 1),
+  };
+}
+
+function findFirstPositionalArg(
+  args: ShellToken[],
+  valueFlags?: ReadonlySet<string>,
+  skipPlusPrefix = false,
+): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const val = args[i]!.value;
+    if (val === "--") return null;
+    if (skipPlusPrefix && val.startsWith("+")) continue;
+    if (val.startsWith("-") && val !== "-") {
+      if (
+        valueFlags &&
+        !val.includes("=") &&
+        valueFlags.has(val.toLowerCase()) &&
+        i + 1 < args.length
+      ) {
+        i++;
+      }
+      continue;
+    }
+    return val;
+  }
+  return null;
+}
+
+function isSegmentWatchMode(tokens: ShellToken[]): boolean {
+  const unwrapped = unwrapSegmentCommand(tokens);
+  if (!unwrapped) return false;
+  const { head, args } = unwrapped;
+
+  let watchFlagState: "none" | "on" | "off" = "none";
+  let hasHelpOrVersion = false;
+  let hasVitestNonWatchFlag = false;
+  let sawDoubleDash = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!;
+    const val = tok.value;
+
+    if (val === "--" && !tok.wasFullyQuoted) {
+      sawDoubleDash = true;
+      continue;
+    }
+
+    if (sawDoubleDash) {
+      continue;
+    }
+
+    if (!tok.wasFullyQuoted) {
+      const lower = val.toLowerCase();
+      if (lower === "--help" || val === "-h" || lower === "--version") {
+        hasHelpOrVersion = true;
+      }
+      if (val === "-v" || val === "-V") {
+        hasVitestNonWatchFlag = true;
+      }
+      const runMatch = RUN_FLAG_RE.exec(val);
+      if (runMatch) {
+        const inlineVal = runMatch[1];
+        if (inlineVal === undefined) {
+          const next = args[i + 1];
+          const nextLower = next?.value.trim().toLowerCase();
+          if (nextLower !== undefined && FALSE_FLAG_VALUES.has(nextLower)) {
+            i++;
+          } else {
+            hasVitestNonWatchFlag = true;
+          }
+        } else if (!FALSE_FLAG_VALUES.has(inlineVal.trim().toLowerCase())) {
+          hasVitestNonWatchFlag = true;
+        }
+        continue;
+      }
+    }
+
+    if (NO_WATCH_FLAG_RE.test(val)) {
+      watchFlagState = "off";
+      continue;
+    }
+
+    const longWatchMatch = LONG_WATCH_FLAG_RE.exec(val);
+    if (longWatchMatch) {
+      const inlineVal = longWatchMatch[1];
+      if (inlineVal !== undefined) {
+        if (FALSE_FLAG_VALUES.has(inlineVal.trim().toLowerCase())) {
+          watchFlagState = "off";
+        } else if (!tok.wasFullyQuoted) {
+          watchFlagState = "on";
+        }
+      } else {
+        const next = args[i + 1];
+        const nextLower = next?.value.trim().toLowerCase();
+        if (nextLower !== undefined && FALSE_FLAG_VALUES.has(nextLower)) {
+          watchFlagState = "off";
+          i++;
+        } else if (!tok.wasFullyQuoted) {
+          watchFlagState = "on";
+        }
+      }
+      continue;
+    }
+
+    if (SHORT_W_WATCH_TOOLS.has(head) && !tok.wasFullyQuoted) {
+      const shortWMatch = SHORT_W_FLAG_RE.exec(val);
+      if (shortWMatch) {
+        const inlineVal = shortWMatch[1];
+        if (inlineVal !== undefined) {
+          if (FALSE_FLAG_VALUES.has(inlineVal.trim().toLowerCase())) {
+            watchFlagState = "off";
+          } else {
+            watchFlagState = "on";
+          }
+        } else {
+          const next = args[i + 1];
+          const nextLower = next?.value.trim().toLowerCase();
+          if (nextLower !== undefined && FALSE_FLAG_VALUES.has(nextLower)) {
+            watchFlagState = "off";
+            i++;
+          } else {
+            watchFlagState = "on";
+          }
+        }
+      }
+    }
+  }
+
+  if (hasHelpOrVersion) return false;
+  if (head === "vitest" && hasVitestNonWatchFlag) return false;
+  if (watchFlagState === "on") return true;
+
+  if (ALWAYS_WATCH_TOOLS.has(head)) {
+    return watchFlagState !== "off";
+  }
+
+  if (head === "vitest") {
+    if (watchFlagState === "off") return false;
+    const subcmd = findFirstPositionalArg(args, VITEST_VALUE_FLAGS);
+    if (subcmd && VITEST_NON_WATCH_SUBCOMMANDS.has(subcmd.toLowerCase())) {
+      return false;
+    }
+    return true;
+  }
+
+  if (DEV_SUBCOMMAND_TOOLS.has(head)) {
+    const subcmd = findFirstPositionalArg(args);
+    return subcmd?.toLowerCase() === "dev";
+  }
+
+  if (WATCH_SUBCOMMAND_TOOLS.has(head)) {
+    const subcmd = findFirstPositionalArg(args, undefined, head === "cargo");
+    return subcmd?.toLowerCase() === "watch";
+  }
+
+  return false;
+}
+
+/**
+ * Returns a concise hint when any command segment of a timed-out command
+ * matches common watch-mode or dev-server CLI patterns that do not exit on
+ * their own. Unwraps trivial Windows PowerShell wrappers before inspection.
+ */
+export function detectWatchModeHint(command: string): string | null {
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+  const unwrapped = unwrapTrivialWindowsPowerShellCommand(trimmed);
+  const effective =
+    unwrapped !== trimmed
+      ? unwrapped
+      : (extractExplicitWindowsPowerShellInvocation(trimmed)?.script ?? trimmed);
+  for (const segment of splitShellSegments(effective)) {
+    if (isSegmentWatchMode(segment)) {
+      return WATCH_MODE_TIMEOUT_HINT;
+    }
+  }
+  return null;
+}
+
+/**
+ * Defaults `CI=1` when unset so non-interactive test runners (vitest, jest,
+ * react-scripts, next lint, etc.) exit instead of entering watch/prompt mode,
+ * while preserving any explicit caller `CI` value (including `""`, `"0"`, or `"false"`).
+ * Composes with `buildSpawnEnv` when called against the live `process.env` so
+ * GUI `PATH` enrichment is preserved.
+ */
+export function buildNonInteractiveCheckEnv(
+  baseEnv?: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const effectiveBase =
+    baseEnv === undefined || baseEnv === process.env
+      ? buildSpawnEnv(process.env, platform)
+      : baseEnv;
+  const result: NodeJS.ProcessEnv = { ...effectiveBase };
+  if (!hasDefinedEnvKey(effectiveBase, "CI", platform)) {
+    result.CI = "1";
+  }
+  return result;
+}
+
 let cachedRgAvailable: boolean | null = null;
 let cachedRgAvailableBin: string | null = null;
 let pendingRgProbe: Promise<boolean> | null = null;

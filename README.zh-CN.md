@@ -263,6 +263,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 ### 5. `run_checks` — 并发构建、规范检查、测试与诊断执行器
 - **单次最多 12 条命令**：在受控并发池（`concurrency: 1..8`）中并行执行独立非交互命令，支持单条超时强杀（`1..150 s`，单次调用共享 `150 s` 预算以适配 Antigravity `180 s` MCP 上限）、ANSI 转义符清理，并在 Windows 下自动透明解包针对白名单 CLI（`git`/`npm`/`node`/`rg`/`pytest`/`cargo` 等）的冗余 `powershell -Command "..."` 包装，免去 PowerShell 冷启动开销（PowerShell cmdlet、别名与管道完全原样保留）。
 - **头尾折叠（Head-Tail）双输出模式**：默认 `compact` 模式将通过项折叠为 1 行摘要、超长失败日志采用**头尾折叠**（同时保留首条根因报错与末尾测试汇总/堆栈尾部）；`full` 模式在 `≤8.8 KB` 预算内保留标准输出，超限时同样采用头尾折叠。
+- **默认非交互 `CI=1` 与监听模式超时提示**：`run_checks` 与 `apply_edits(verify)` 在未设置 `CI` 时默认注入 `CI=1`（防止 Vitest/Jest 等工具卡在交互/监听模式），若 watch 或开发服务器命令仍超时还会追加非监听命令提示。如需关闭 CI 行为（例如 CRA 警告转报错、Playwright `forbidOnly`/`retries`、`pnpm install --frozen-lockfile` 或 Jest 快照更新），请显式覆盖为空 `CI=`（POSIX 用 `CI= <cmd>`，`cmd.exe` 用 `set "CI=" && <cmd>`，PowerShell 用 `$env:CI=''; <cmd>`，或在环境中设置 `CI=""`）。
 
 <details>
 <summary>批量 MCP 调用示例（JSON 参数）</summary>
