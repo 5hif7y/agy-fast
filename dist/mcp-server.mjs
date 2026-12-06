@@ -2338,14 +2338,46 @@ var EXPLICIT_POWERSHELL_INVOCATION_RE = /^\s*(?:["']?)(?:pwsh|powershell)(?:\.ex
 var PS_NON_INVOCATION_TAIL_RE = /^(?:[|;&+}=),*?]|(?:[1-6*])?>|-(?:c|i)?(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|replace|split|join|in|notin|contains|notcontains|is|isnot|as|and|or|xor|shl|shr|band|bor|bxor)\b|-f\b|$)/i;
 var PS_UTF8_PREFIX = "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}; $OutputEncoding = [System.Text.UTF8Encoding]::new($false);";
 var WINDOWS_PS_WRAPPER_BIN_RE = /^(?:"(?:pwsh|powershell)(?:\.exe)?"|'(?:pwsh|powershell)(?:\.exe)?'|(?:pwsh|powershell)(?:\.exe)?)(?=\s)/i;
-var WINDOWS_PS_BENIGN_FLAGS = /* @__PURE__ */ new Set([
-  "-noprofile",
-  "-nop",
-  "-noninteractive",
-  "-noni",
-  "-nologo",
-  "-nol"
-]);
+function isPowerShellFlagPrefix(flag, canonicalLower, minLength) {
+  const lower = flag.toLowerCase();
+  return lower.length >= minLength && canonicalLower.startsWith(lower);
+}
+function isNoLogoFlag(flag) {
+  return isPowerShellFlagPrefix(flag, "-nologo", 4);
+}
+function isNoProfileFlag(flag) {
+  return isPowerShellFlagPrefix(flag, "-noprofile", 4);
+}
+function isNonInteractiveFlag(flag) {
+  return isPowerShellFlagPrefix(flag, "-noninteractive", 5);
+}
+function isBenignWindowsPowerShellFlag(flag) {
+  return isNoLogoFlag(flag) || isNoProfileFlag(flag) || isNonInteractiveFlag(flag);
+}
+function isExecutionPolicyFlag(flag) {
+  const lower = flag.toLowerCase();
+  return lower === "-ep" || isPowerShellFlagPrefix(flag, "-executionpolicy", 3);
+}
+function mergeWindowsPowerShellFlags(extraFlags) {
+  const merged = [...extraFlags];
+  let hasNoLogo = false;
+  let hasNoProfile = false;
+  let hasNonInteractive = false;
+  for (let i = 0; i < extraFlags.length; i++) {
+    const flag = extraFlags[i];
+    if (isExecutionPolicyFlag(flag)) {
+      i++;
+      continue;
+    }
+    if (isNoLogoFlag(flag)) hasNoLogo = true;
+    else if (isNoProfileFlag(flag)) hasNoProfile = true;
+    else if (isNonInteractiveFlag(flag)) hasNonInteractive = true;
+  }
+  if (!hasNoLogo) merged.push("-NoLogo");
+  if (!hasNoProfile) merged.push("-NoProfile");
+  if (!hasNonInteractive) merged.push("-NonInteractive");
+  return merged;
+}
 var WINDOWS_UNWRAP_SAFE_BINS = /* @__PURE__ */ new Set([
   "git",
   "rg",
@@ -2423,7 +2455,7 @@ function unwrapTrivialWindowsPowerShellCommand(command) {
       sawCommandFlag = true;
       break;
     }
-    if (!WINDOWS_PS_BENIGN_FLAGS.has(lower)) {
+    if (!isBenignWindowsPowerShellFlag(tok)) {
       return command;
     }
   }
@@ -2583,7 +2615,7 @@ function extractExplicitWindowsPowerShellInvocation(command) {
       sawCommandFlag = true;
       break;
     }
-    if (!WINDOWS_PS_BENIGN_FLAGS.has(lower)) {
+    if (!isBenignWindowsPowerShellFlag(tok)) {
       return null;
     }
   }
@@ -2649,8 +2681,13 @@ function stripQuotedSpans(command, stripDoubleQuotes) {
       continue;
     }
     if (ch === "'") {
-      quote = "'";
-      out += " ";
+      const prev = i > 0 ? command[i - 1] : "";
+      if ((i === 0 || /[\s=;|&({,]/.test(prev)) && command.indexOf("'", i + 1) !== -1) {
+        quote = "'";
+        out += " ";
+        continue;
+      }
+      out += ch;
       continue;
     }
     if (ch === '"') {
@@ -2662,21 +2699,121 @@ function stripQuotedSpans(command, stripDoubleQuotes) {
   }
   return out;
 }
+function hasEmbeddedNewline(command) {
+  return /[\r\n]/.test(command.trim());
+}
+function advanceCmdLineQuoteState(line, initialQuote, hasFollowingSingleQuote) {
+  let quote = initialQuote;
+  if (quote === null) {
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith("::") || /^@?rem(?:\s|$)/i.test(trimmed)) {
+      return null;
+    }
+  }
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        if (line[i + 1] === "'") i++;
+        else quote = null;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        let bs = 0;
+        while (i + bs < line.length && line[i + bs] === "\\") bs++;
+        if (line[i + bs] === '"') {
+          i += bs;
+          if (bs % 2 === 0) quote = null;
+          continue;
+        }
+        i += bs - 1;
+        continue;
+      }
+      if (ch === "`" && line[i + 1] !== void 0) {
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        if (line[i + 1] === '"') i++;
+        else quote = null;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      quote = '"';
+      continue;
+    }
+    if (ch === "'") {
+      const prev = i > 0 ? line[i - 1] : "";
+      if ((i === 0 || /[\s=]/.test(prev)) && (hasFollowingSingleQuote || line.indexOf("'", i + 1) !== -1)) {
+        quote = "'";
+      }
+    }
+  }
+  return quote;
+}
+function stripExplicitPowerShellLines(command) {
+  if (!hasEmbeddedNewline(command)) {
+    return EXPLICIT_POWERSHELL_INVOCATION_RE.test(command) ? "" : command;
+  }
+  const lines = command.split(/\r?\n/);
+  let lastSingleQuoteLine = -1;
+  for (let k = lines.length - 1; k >= 0; k--) {
+    if (lines[k].includes("'")) {
+      lastSingleQuoteLine = k;
+      break;
+    }
+  }
+  const kept = [];
+  let quote = null;
+  let skippingExplicitBlock = false;
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    const hasFollowingSingleQuote = idx < lastSingleQuoteLine;
+    if (skippingExplicitBlock) {
+      quote = advanceCmdLineQuoteState(line, quote, hasFollowingSingleQuote);
+      if (quote === null) {
+        skippingExplicitBlock = false;
+      }
+      continue;
+    }
+    if (quote === null && EXPLICIT_POWERSHELL_INVOCATION_RE.test(line)) {
+      const endQuote = advanceCmdLineQuoteState(line, null, hasFollowingSingleQuote);
+      if (endQuote !== null) {
+        quote = endQuote;
+        skippingExplicitBlock = true;
+      }
+      continue;
+    }
+    kept.push(line);
+    quote = advanceCmdLineQuoteState(line, quote, hasFollowingSingleQuote);
+  }
+  return kept.join("\n").trim();
+}
 function needsPowerShellOnWindows(command) {
-  if (!command || EXPLICIT_POWERSHELL_INVOCATION_RE.test(command)) {
+  const trimmed = command.trim();
+  if (!trimmed) {
     return false;
   }
-  const withoutSingle = stripQuotedSpans(command, false);
+  const inspectable = stripExplicitPowerShellLines(trimmed);
+  if (!inspectable) {
+    return false;
+  }
+  const withoutSingle = stripQuotedSpans(inspectable, false);
   if (WINDOWS_PS_DOUBLE_QUOTABLE_VAR_RE.test(withoutSingle)) {
     return true;
   }
-  const unquoted = stripQuotedSpans(command, true);
-  return WINDOWS_PS_UNQUOTED_SYNTAX_RE.test(unquoted) || WINDOWS_PS_CMDLET_RE.test(unquoted) || hasPowerShellSemicolonChaining(command, withoutSingle, unquoted);
+  const unquoted = stripQuotedSpans(inspectable, true);
+  return WINDOWS_PS_UNQUOTED_SYNTAX_RE.test(unquoted) || WINDOWS_PS_CMDLET_RE.test(unquoted) || hasPowerShellSemicolonChaining(inspectable, withoutSingle, unquoted);
 }
-function formatPowerShellCommand(command) {
-  const trimmed = command.trim();
+function formatSinglePowerShellLine(line) {
+  const leadMatch = /^([ \t]*)/.exec(line);
+  const indent = leadMatch?.[1] ?? "";
+  const trimmed = line.slice(indent.length);
   if (!trimmed || trimmed[0] !== '"' && trimmed[0] !== "'") {
-    return command;
+    return line;
   }
   const quote = trimmed[0];
   let idx = 1;
@@ -2691,21 +2828,1020 @@ function formatPowerShellCommand(command) {
         continue;
       }
       const afterQuote = trimmed.slice(idx + 1);
+      if (!/^[ \t]+/.test(afterQuote)) {
+        return line;
+      }
       const rest = afterQuote.replace(/^[ \t]+/, "");
-      if (rest.length === afterQuote.length || !rest || /^[\r\n]/.test(rest)) {
-        return command;
+      if (rest && !/^[\r\n]/.test(rest) && !PS_NON_INVOCATION_TAIL_RE.test(rest)) {
+        return `${indent}& ${trimmed}`;
       }
-      if (!PS_NON_INVOCATION_TAIL_RE.test(rest)) {
-        return `& ${trimmed}`;
-      }
-      return command;
+      return line;
     }
     idx++;
   }
-  return command;
+  return line;
+}
+function createPowerShellScanState() {
+  return {
+    quote: null,
+    hereQuote: null,
+    inBlockComment: false,
+    braceDepth: 0,
+    parenDepth: 0,
+    bracketDepth: 0
+  };
+}
+function scanPowerShellLine(line, state) {
+  let startIdx = 0;
+  let codePart = "";
+  if (state.hereQuote !== null) {
+    const closeMarker = state.hereQuote === '"' ? '"@' : "'@";
+    if (!line.startsWith(closeMarker)) {
+      return { codePart: "", stayedInHereString: true };
+    }
+    state.hereQuote = null;
+    codePart = " __STR__ ";
+    startIdx = 2;
+  }
+  for (let j = startIdx; j < line.length; j++) {
+    const ch = line[j];
+    const next = line[j + 1];
+    if (state.inBlockComment) {
+      if (ch === "#" && next === ">") {
+        state.inBlockComment = false;
+        j++;
+      }
+      continue;
+    }
+    if (state.quote === "'") {
+      if (ch === "'") {
+        if (next === "'") {
+          j++;
+        } else {
+          state.quote = null;
+          if (!codePart) codePart += " __STR__ ";
+        }
+      }
+      continue;
+    }
+    if (state.quote === '"') {
+      if (ch === "`" && next !== void 0) {
+        j++;
+        continue;
+      }
+      if (ch === '"') {
+        if (next === '"') {
+          j++;
+        } else {
+          state.quote = null;
+          if (!codePart) codePart += " __STR__ ";
+        }
+      }
+      continue;
+    }
+    if (ch === "<" && next === "#") {
+      state.inBlockComment = true;
+      j++;
+      continue;
+    }
+    if (ch === "#") break;
+    if (ch === "@" && (next === '"' || next === "'") && line.slice(j + 2).trim() === "") {
+      state.hereQuote = next;
+      break;
+    }
+    if (ch === "'" || ch === '"') {
+      state.quote = ch;
+      codePart += " __STR__ ";
+      continue;
+    }
+    if (ch === "{") state.braceDepth++;
+    else if (ch === "}") state.braceDepth = Math.max(0, state.braceDepth - 1);
+    else if (ch === "(") state.parenDepth++;
+    else if (ch === ")") state.parenDepth = Math.max(0, state.parenDepth - 1);
+    else if (ch === "[") state.bracketDepth++;
+    else if (ch === "]") state.bracketDepth = Math.max(0, state.bracketDepth - 1);
+    codePart += ch;
+  }
+  return { codePart, stayedInHereString: false };
+}
+function formatPowerShellCommand(command) {
+  if (!/[\r\n]/.test(command)) {
+    const trimmed = command.trim();
+    if (!trimmed || trimmed[0] !== '"' && trimmed[0] !== "'") {
+      return command;
+    }
+    const formatted = formatSinglePowerShellLine(trimmed);
+    return formatted === trimmed ? command : formatted;
+  }
+  const parts = command.split(/(\r\n|\n|\r)/);
+  const state = createPowerShellScanState();
+  let changed = false;
+  const outParts = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i] ?? "";
+    const sep = parts[i + 1] ?? "";
+    const formatted = state.quote === null && state.hereQuote === null && !state.inBlockComment ? formatSinglePowerShellLine(line) : line;
+    if (formatted !== line) changed = true;
+    outParts.push(formatted, sep);
+    scanPowerShellLine(line, state);
+  }
+  return changed ? outParts.join("") : command;
+}
+var PS_FAIL_FAST_STMT_CHECK = "$__agyOk = $?; $__agyCode = $LASTEXITCODE; if ($__agyCode -and $__agyCode -ne 0) { exit $__agyCode }; if (-not $__agyOk -and $null -eq $__agyCode) { exit 1 }; $global:LASTEXITCODE = $null";
+var PS_LINE_CONTINUATION_TAIL_RE = /(?:`|\||,|&&|\|\||[{(=]|(?<!\+)\+)\s*$/;
+var PS_NEXT_BLOCK_CONT_RE = /^\s*(?:[{}|]|else\b|elseif\b|catch\b|finally\b)/i;
+function peekNextNonCommentPowerShellLine(lines, startIndex) {
+  let inBlockComment = false;
+  for (let k = startIndex; k < lines.length; k++) {
+    const raw = lines[k];
+    let code = "";
+    for (let j = 0; j < raw.length; j++) {
+      const ch = raw[j];
+      const next = raw[j + 1];
+      if (inBlockComment) {
+        if (ch === "#" && next === ">") {
+          inBlockComment = false;
+          j++;
+        }
+        continue;
+      }
+      if (ch === "<" && next === "#") {
+        inBlockComment = true;
+        j++;
+        continue;
+      }
+      if (ch === "#") break;
+      code += ch;
+    }
+    const trimmed = code.trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+function wrapMultilinePowerShellFailFast(script) {
+  const lines = script.split(/\r?\n/);
+  const state = createPowerShellScanState();
+  let hasPendingCodeBeforeBlockComment = false;
+  const out = ["$global:LASTEXITCODE = $null"];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const wasInMultilineToken = state.quote !== null || state.hereQuote !== null;
+    out.push(line);
+    const { codePart, stayedInHereString } = scanPowerShellLine(line, state);
+    if (stayedInHereString) {
+      continue;
+    }
+    const trimmedCode = codePart.trim();
+    if (state.inBlockComment) {
+      if (trimmedCode && !PS_LINE_CONTINUATION_TAIL_RE.test(trimmedCode)) {
+        hasPendingCodeBeforeBlockComment = true;
+      }
+      continue;
+    }
+    const hadPendingCode = hasPendingCodeBeforeBlockComment;
+    if (hadPendingCode) {
+      hasPendingCodeBeforeBlockComment = false;
+    }
+    if (!trimmedCode && !wasInMultilineToken && !hadPendingCode) continue;
+    if (state.quote !== null || state.hereQuote !== null || state.braceDepth > 0 || state.parenDepth > 0 || state.bracketDepth > 0) {
+      continue;
+    }
+    if (trimmedCode && PS_LINE_CONTINUATION_TAIL_RE.test(trimmedCode)) continue;
+    const nextNonEmpty = peekNextNonCommentPowerShellLine(lines, i + 1);
+    if (nextNonEmpty && PS_NEXT_BLOCK_CONT_RE.test(nextNonEmpty)) continue;
+    out.push(PS_FAIL_FAST_STMT_CHECK);
+  }
+  return out.join("\n");
 }
 function buildPowerShellUtf8Command(command) {
+  const trimmed = command.trim();
+  if (hasEmbeddedNewline(trimmed)) {
+    const formatted = formatPowerShellCommand(trimmed);
+    return `${PS_UTF8_PREFIX}
+${wrapMultilinePowerShellFailFast(formatted)}`;
+  }
   return `${PS_UTF8_PREFIX} ${formatPowerShellCommand(command)}`;
+}
+function encodePowerShellCommand(script) {
+  return Buffer.from(script, "utf16le").toString("base64");
+}
+var MAX_PS_ENCODED_COMMAND_CHARS = 28e3;
+function parseExplicitMultilinePowerShell(command) {
+  const trimmed = command.trim();
+  if (!hasEmbeddedNewline(trimmed)) return null;
+  const binMatch = WINDOWS_PS_WRAPPER_BIN_RE.exec(trimmed);
+  if (!binMatch) return null;
+  const rawBin = binMatch[0].trim();
+  const bin = rawBin.startsWith('"') && rawBin.endsWith('"') || rawBin.startsWith("'") && rawBin.endsWith("'") ? rawBin.slice(1, -1) : rawBin;
+  let rest = trimmed.slice(binMatch[0].length);
+  const flags = [];
+  let sawCommandFlag = false;
+  while (true) {
+    rest = rest.replace(/^[ \t]+/, "");
+    if (!rest || rest[0] === "\r" || rest[0] === "\n") return null;
+    const tokMatch = /^(\S+)/.exec(rest);
+    if (!tokMatch) return null;
+    const tok = tokMatch[1];
+    const lower = tok.toLowerCase();
+    rest = rest.slice(tok.length);
+    if (lower === "-command" || lower === "-c") {
+      if (!/^[ \t]/.test(rest)) return null;
+      sawCommandFlag = true;
+      break;
+    }
+    if (isBenignWindowsPowerShellFlag(tok)) {
+      flags.push(tok);
+      continue;
+    }
+    if (isExecutionPolicyFlag(tok)) {
+      rest = rest.replace(/^[ \t]+/, "");
+      if (!rest || rest[0] === "\r" || rest[0] === "\n") return null;
+      const valMatch = /^(\S+)/.exec(rest);
+      if (!valMatch) return null;
+      flags.push(tok, valMatch[1]);
+      rest = rest.slice(valMatch[1].length);
+      continue;
+    }
+    return null;
+  }
+  if (!sawCommandFlag) return null;
+  const payload = rest.replace(/^[ \t]+/, "");
+  if (!payload || payload[0] !== '"' && payload[0] !== "'") return null;
+  const quote = payload[0];
+  let idx = 1;
+  let closedAt = -1;
+  let script = "";
+  if (quote === "'") {
+    while (idx < payload.length) {
+      if (payload[idx] === "'") {
+        if (payload[idx + 1] === "'") {
+          script += "'";
+          idx += 2;
+          continue;
+        }
+        closedAt = idx;
+        break;
+      }
+      script += payload[idx];
+      idx++;
+    }
+  } else {
+    while (idx < payload.length) {
+      if (payload[idx] === "\\") {
+        let bs = 0;
+        while (idx + bs < payload.length && payload[idx + bs] === "\\") bs++;
+        if (payload[idx + bs] === '"') {
+          script += "\\".repeat(Math.floor(bs / 2));
+          if (bs % 2 === 1) {
+            script += '"';
+            idx += bs + 1;
+            continue;
+          }
+          if (payload[idx + bs + 1] === '"') {
+            script += '"';
+            idx += bs + 2;
+            continue;
+          }
+          closedAt = idx + bs;
+          break;
+        }
+        script += "\\".repeat(bs);
+        idx += bs;
+        continue;
+      }
+      if (payload[idx] === "`") {
+        let bt = 0;
+        while (idx + bt < payload.length && payload[idx + bt] === "`") bt++;
+        if (payload[idx + bt] === '"' && bt % 2 === 1) {
+          script += `${"`".repeat(bt)}"`;
+          idx += bt + 1;
+          continue;
+        }
+        script += "`".repeat(bt);
+        idx += bt;
+        continue;
+      }
+      if (payload[idx] === '"') {
+        if (payload[idx + 1] === '"') {
+          script += '"';
+          idx += 2;
+          continue;
+        }
+        closedAt = idx;
+        break;
+      }
+      script += payload[idx];
+      idx++;
+    }
+  }
+  if (closedAt !== payload.length - 1 || !script.trim()) return null;
+  return { bin, flags, script };
+}
+function hasNewlineInsideQuotes(command) {
+  let quote = null;
+  let atLineStart = true;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote === "'") {
+      if (ch === "\n" || ch === "\r") return true;
+      if (ch === "'") {
+        if (command[i + 1] === "'") i++;
+        else quote = null;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\n" || ch === "\r") return true;
+      if (ch === "\\") {
+        let bs = 0;
+        while (i + bs < command.length && command[i + bs] === "\\") bs++;
+        if (command[i + bs] === '"') {
+          i += bs;
+          if (bs % 2 === 0) quote = null;
+          continue;
+        }
+        i += bs - 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r") {
+      atLineStart = true;
+      continue;
+    }
+    if (atLineStart) {
+      if (ch === " " || ch === "	") continue;
+      atLineStart = false;
+      const rest = command.slice(i);
+      if (rest.startsWith("::") || /^@?rem(?:\s|$)/i.test(rest)) {
+        while (i < command.length && command[i] !== "\n" && command[i] !== "\r") {
+          i++;
+        }
+        i--;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      quote = '"';
+      continue;
+    }
+    if (ch === "'") {
+      const prev = i > 0 ? command[i - 1] : "";
+      if ((i === 0 || /[\s=]/.test(prev)) && command.indexOf("'", i + 1) !== -1) {
+        quote = "'";
+      }
+    }
+  }
+  return false;
+}
+var WINDOWS_CMD_BUILTINS = /* @__PURE__ */ new Set([
+  "assoc",
+  "break",
+  "call",
+  "cd",
+  "chdir",
+  "cls",
+  "color",
+  "copy",
+  "date",
+  "del",
+  "dir",
+  "echo",
+  "endlocal",
+  "erase",
+  "exit",
+  "for",
+  "ftype",
+  "goto",
+  "if",
+  "md",
+  "mkdir",
+  "mklink",
+  "move",
+  "path",
+  "pause",
+  "popd",
+  "prompt",
+  "pushd",
+  "rd",
+  "rem",
+  "ren",
+  "rename",
+  "rmdir",
+  "set",
+  "setlocal",
+  "shift",
+  "start",
+  "time",
+  "title",
+  "type",
+  "ver",
+  "verify",
+  "vol"
+]);
+var DIRECT_FORBIDDEN_UNQUOTED_RE = /[|&;><()`$%]/;
+var WINDOWS_BATCH_SHIMS = /* @__PURE__ */ new Set([
+  "npm",
+  "npx",
+  "pnpm",
+  "pnpx",
+  "yarn",
+  "yarnpkg",
+  "corepack",
+  "tsc",
+  "tsx",
+  "eslint",
+  "prettier",
+  "vitest",
+  "jest",
+  "biome",
+  "next",
+  "vite",
+  "astro",
+  "nuxt",
+  "ng",
+  "nx",
+  "turbo",
+  "playwright",
+  "cypress"
+]);
+var DEFAULT_WINDOWS_PATHEXT = [".COM", ".EXE", ".BAT", ".CMD"];
+function getEnvKeyValueCaseInsensitive(env, targetName) {
+  if (!env) return void 0;
+  const upper = targetName.toUpperCase();
+  const keys = Object.keys(env);
+  for (let i = keys.length - 1; i >= 0; i--) {
+    const k = keys[i];
+    if (k.toUpperCase() === upper && env[k] !== void 0) {
+      return env[k];
+    }
+  }
+  return void 0;
+}
+function getWindowsPathextList(env) {
+  const raw = getEnvKeyValueCaseInsensitive(env, "PATHEXT");
+  if (!raw || !raw.trim()) return DEFAULT_WINDOWS_PATHEXT;
+  const exts = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const part of raw.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const ext = trimmed.startsWith(".") ? trimmed : `.${trimmed}`;
+    const lower = ext.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      exts.push(ext);
+    }
+  }
+  return exts.length > 0 ? exts : DEFAULT_WINDOWS_PATHEXT;
+}
+function isRegularFileSync(filePath) {
+  try {
+    return fs3.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+function findFileWithPathextSync(basePath, pathextList, hasKnownExt) {
+  if (hasKnownExt && isRegularFileSync(basePath)) {
+    return basePath;
+  }
+  for (const ext of pathextList) {
+    const lowerExt = ext.toLowerCase();
+    const lowerCandidate = `${basePath}${lowerExt}`;
+    if (isRegularFileSync(lowerCandidate)) {
+      return lowerCandidate;
+    }
+    if (lowerExt !== ext) {
+      const exactCandidate = `${basePath}${ext}`;
+      if (isRegularFileSync(exactCandidate)) {
+        return exactCandidate;
+      }
+    }
+  }
+  return null;
+}
+function resolveWindowsCommandPathSync(rawCommand, options) {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "win32") return null;
+  const cmd = rawCommand.replace(/"/g, "").trim();
+  if (!cmd || cmd === "." || cmd === ".." || /[%*?<>|]/.test(cmd)) {
+    return null;
+  }
+  const env = options?.env ?? process.env;
+  const cwd = options?.cwd ?? process.cwd();
+  const pathextList = getWindowsPathextList(env);
+  const cmdLower = cmd.toLowerCase();
+  const hasKnownExt = /\.(?:exe|com|cmd|bat)$/i.test(cmd) || pathextList.some((ext) => cmdLower.endsWith(ext.toLowerCase()));
+  const hasSepOrDrive = cmd.includes("\\") || cmd.includes("/") || /^[A-Za-z]:/.test(cmd);
+  if (hasSepOrDrive) {
+    let resolvedBase;
+    if (process.platform === "win32") {
+      resolvedBase = path3.win32.resolve(cwd, cmd);
+    } else {
+      if (/^[A-Za-z]:|^\\\\/.test(cmd)) {
+        return null;
+      }
+      resolvedBase = path3.posix.resolve(cwd, cmd.replace(/\\/g, "/"));
+    }
+    return findFileWithPathextSync(resolvedBase, pathextList, hasKnownExt);
+  }
+  if (WINDOWS_CMD_BUILTINS.has(cmdLower)) {
+    return null;
+  }
+  const searchDirs = [];
+  if (cwd) searchDirs.push(cwd);
+  const { value: pathVal } = getEnvPathKeyAndValue(env, "win32");
+  if (pathVal) {
+    for (const rawDir of pathVal.split(";")) {
+      const dir = rawDir.trim().replace(/^"+|"+$/g, "").trim();
+      if (dir) searchDirs.push(dir);
+    }
+  }
+  for (const dir of searchDirs) {
+    let candidateBase;
+    if (process.platform === "win32") {
+      candidateBase = path3.win32.join(dir, cmd);
+    } else {
+      if (/^[A-Za-z]:|^\\\\/.test(dir) || dir.includes("\\")) {
+        continue;
+      }
+      candidateBase = path3.posix.join(dir, cmd);
+    }
+    const found = findFileWithPathextSync(candidateBase, pathextList, hasKnownExt);
+    if (found) return found;
+  }
+  return null;
+}
+function isWindowsBatchShimCommand(rawCommand, options) {
+  const unquoted = rawCommand.replace(/"/g, "").trim();
+  if (!unquoted) return false;
+  if (/\.(?:cmd|bat)$/i.test(unquoted)) return true;
+  if (/\.(?:exe|com)$/i.test(unquoted)) return false;
+  const hasSepOrDrive = unquoted.includes("\\") || unquoted.includes("/") || /^[A-Za-z]:/.test(unquoted);
+  const base = path3.win32.basename(unquoted).toLowerCase();
+  if (!hasSepOrDrive && WINDOWS_CMD_BUILTINS.has(base)) {
+    return false;
+  }
+  const resolved = resolveWindowsCommandPathSync(unquoted, options);
+  if (resolved !== null) {
+    return /\.(?:cmd|bat)$/i.test(resolved);
+  }
+  return WINDOWS_BATCH_SHIMS.has(base);
+}
+function parseDirectMultilineCommand(command, options) {
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+  const tokens = [];
+  let i = 0;
+  while (i < trimmed.length) {
+    while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "	")) i++;
+    if (i >= trimmed.length) break;
+    if (trimmed[i] === "\r" || trimmed[i] === "\n") return null;
+    let tok = "";
+    let quote = null;
+    while (i < trimmed.length) {
+      const ch = trimmed[i];
+      if (quote === null) {
+        if (ch === " " || ch === "	") break;
+        if (ch === "\r" || ch === "\n") return null;
+        if (DIRECT_FORBIDDEN_UNQUOTED_RE.test(ch)) return null;
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          i++;
+          continue;
+        }
+        tok += ch;
+        i++;
+        continue;
+      }
+      if (quote === "'") {
+        if (ch === "'") {
+          quote = null;
+          i++;
+          continue;
+        }
+        tok += ch;
+        i++;
+        continue;
+      }
+      if (ch === "\\") {
+        let bs = 0;
+        while (i + bs < trimmed.length && trimmed[i + bs] === "\\") bs++;
+        if (trimmed[i + bs] === '"') {
+          tok += "\\".repeat(Math.floor(bs / 2));
+          if (bs % 2 === 1) {
+            tok += '"';
+          } else {
+            quote = null;
+          }
+          i += bs + 1;
+          continue;
+        }
+        tok += "\\".repeat(bs);
+        i += bs;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        i++;
+        continue;
+      }
+      tok += ch;
+      i++;
+    }
+    if (quote !== null) return null;
+    tokens.push(tok);
+  }
+  if (tokens.length === 0) return null;
+  const bin = tokens[0];
+  if (!bin) return null;
+  if (/\.(?:cmd|bat)$/i.test(bin)) return null;
+  const base = path3.win32.basename(bin).toLowerCase().replace(/\.exe$/, "");
+  if (WINDOWS_CMD_BUILTINS.has(base) || isWindowsBatchShimCommand(bin, options)) {
+    return null;
+  }
+  return { bin, args: tokens.slice(1) };
+}
+function escapeBatchStrayPercents(segment, callMode = "none") {
+  const strayReplacement = callMode === "none" ? "%%" : "%%%%";
+  const doubledReplacement = callMode === "auto" ? "%%%%" : "%%";
+  let out = "";
+  for (let i = 0; i < segment.length; i++) {
+    if (segment[i] !== "%") {
+      out += segment[i];
+      continue;
+    }
+    if (segment[i + 1] === "%") {
+      out += doubledReplacement;
+      i++;
+      continue;
+    }
+    const envMatch = /^%(?:[A-Za-z_][A-Za-z0-9_]*|(?:Common)?ProgramFiles\(x86\))%/i.exec(
+      segment.slice(i)
+    );
+    if (envMatch) {
+      out += envMatch[0];
+      i += envMatch[0].length - 1;
+      continue;
+    }
+    out += strayReplacement;
+  }
+  return out;
+}
+function processWindowsCmdBatchLine(line, options) {
+  let out = "";
+  let inQuotes = false;
+  let atStmtStart = true;
+  let stmtStart = 0;
+  let openBlockParens = 0;
+  let callMode = "none";
+  let segmentBuf = "";
+  const flushSegment = () => {
+    if (segmentBuf) {
+      out += escapeBatchStrayPercents(segmentBuf, callMode);
+      segmentBuf = "";
+    }
+  };
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (!inQuotes && atStmtStart) {
+      if (ch === " " || ch === "	") {
+        out += ch;
+        continue;
+      }
+      if (ch === "(") {
+        out += "(";
+        openBlockParens++;
+        stmtStart = i + 1;
+        callMode = "none";
+        continue;
+      }
+      let cursor = i;
+      let atPrefix = "";
+      if (line[cursor] === "@") {
+        atPrefix = "@";
+        cursor++;
+        while (cursor < line.length && (line[cursor] === " " || line[cursor] === "	")) {
+          atPrefix += line[cursor];
+          cursor++;
+        }
+      }
+      let rawTok = "";
+      if (cursor < line.length && line[cursor] === '"') {
+        const closeQuote = line.indexOf('"', cursor + 1);
+        if (closeQuote !== -1) {
+          const tailMatch = /^[^\s&|><()]*/.exec(line.slice(closeQuote + 1));
+          const end = closeQuote + 1 + (tailMatch ? tailMatch[0].length : 0);
+          rawTok = line.slice(cursor, end);
+        }
+      } else if (cursor < line.length) {
+        const tokMatch = /^([^\s&|><()"]+)/.exec(line.slice(cursor));
+        if (tokMatch) {
+          rawTok = tokMatch[1];
+        }
+      }
+      if (rawTok) {
+        const unquoted = rawTok.replace(/"/g, "");
+        const isCallKeyword = unquoted.toLowerCase() === "call";
+        if (isCallKeyword) {
+          callMode = "explicit";
+          out += `${atPrefix}${rawTok}`;
+        } else if (isWindowsBatchShimCommand(unquoted, options)) {
+          callMode = "auto";
+          out += `${atPrefix}call ${escapeBatchStrayPercents(rawTok, callMode)}`;
+        } else {
+          callMode = "none";
+          out += `${atPrefix}${escapeBatchStrayPercents(rawTok, callMode)}`;
+        }
+        i = cursor + rawTok.length - 1;
+        atStmtStart = false;
+        continue;
+      }
+      if (atPrefix) {
+        out += atPrefix;
+        i = cursor - 1;
+        callMode = "none";
+        atStmtStart = false;
+        continue;
+      }
+      callMode = "none";
+      atStmtStart = false;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      segmentBuf += ch;
+      continue;
+    }
+    if (!inQuotes && ch === "^" && i + 1 < line.length && line[i + 1] !== "%") {
+      segmentBuf += ch + line[i + 1];
+      i++;
+      continue;
+    }
+    if (!inQuotes && (ch === "&" || ch === "|")) {
+      if (line[i + 1] === ch) {
+        flushSegment();
+        out += ch + ch;
+        i++;
+        atStmtStart = true;
+        stmtStart = i + 1;
+        callMode = "none";
+        continue;
+      }
+      if (ch === "&") {
+        const prev = i > 0 ? line[i - 1] : "";
+        if (prev === ">") {
+          segmentBuf += ch;
+          continue;
+        }
+        flushSegment();
+        out += ch;
+        atStmtStart = true;
+        stmtStart = i + 1;
+        callMode = "none";
+        continue;
+      }
+      flushSegment();
+      out += ch;
+      stmtStart = i + 1;
+      callMode = "none";
+      continue;
+    }
+    if (!inQuotes && ch === "(" && isCmdBlockOpenParen(line, i, stmtStart)) {
+      flushSegment();
+      out += "(";
+      openBlockParens++;
+      atStmtStart = true;
+      stmtStart = i + 1;
+      callMode = "none";
+      continue;
+    }
+    if (!inQuotes && ch === ")" && openBlockParens > 0) {
+      flushSegment();
+      out += ")";
+      openBlockParens--;
+      stmtStart = i + 1;
+      callMode = "none";
+      continue;
+    }
+    segmentBuf += ch;
+  }
+  flushSegment();
+  return out;
+}
+function isCmdCommentOrEmptyLine(trimmed) {
+  return !trimmed || trimmed.startsWith("::") || /^@?rem(?:\s|$)/i.test(trimmed);
+}
+function isCmdBlockOpenParen(line, parenIdx, stmtStart) {
+  const stmtPrefix = line.slice(stmtStart, parenIdx).trim();
+  if (!stmtPrefix || stmtPrefix === "@") return true;
+  if (/(?:^|[\s)])(?:else|do)$/i.test(stmtPrefix)) return true;
+  if (/^(?:else\s+)?@?if\b/i.test(stmtPrefix)) return true;
+  if (/^@?for\b.*\bin$/i.test(stmtPrefix)) return true;
+  return false;
+}
+function countCmdUnquotedClosingParens(lines, startIndex) {
+  let count = 0;
+  for (let idx = startIndex; idx < lines.length; idx++) {
+    const rawLine = lines[idx];
+    if (isCmdCommentOrEmptyLine(rawLine.trim())) continue;
+    let inQuotes = false;
+    for (let i = 0; i < rawLine.length; i++) {
+      const ch = rawLine[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        continue;
+      }
+      if (!inQuotes) {
+        if (ch === "^" && i + 1 < rawLine.length) {
+          i++;
+          continue;
+        }
+        if (ch === ")") count++;
+      }
+    }
+  }
+  return count;
+}
+function buildWindowsCmdBatchScript(command, options) {
+  const rawLines = command.trim().split(/\r?\n/);
+  const out = ["@echo off"];
+  let parenDepth = 0;
+  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+    const rawLine = rawLines[lineIdx];
+    const trimmed = rawLine.trim();
+    if (isCmdCommentOrEmptyLine(trimmed)) {
+      out.push(rawLine);
+      continue;
+    }
+    const processed = processWindowsCmdBatchLine(rawLine, options);
+    out.push(processed);
+    let inQuotes = false;
+    let stmtStart = 0;
+    let nextDepth = parenDepth;
+    for (let i = 0; i < rawLine.length; i++) {
+      const ch = rawLine[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        continue;
+      }
+      if (!inQuotes) {
+        if (ch === "^" && i + 1 < rawLine.length) {
+          i++;
+          continue;
+        }
+        if (ch === "&" || ch === "|") {
+          stmtStart = i + 1;
+          continue;
+        }
+        if (ch === "(") {
+          if (isCmdBlockOpenParen(rawLine, i, stmtStart)) {
+            nextDepth++;
+            stmtStart = i + 1;
+          }
+          continue;
+        }
+        if (ch === ")") {
+          if (nextDepth > 0) {
+            nextDepth--;
+            stmtStart = i + 1;
+          }
+        }
+      }
+    }
+    if (nextDepth > 0) {
+      const remainingCloseParens = countCmdUnquotedClosingParens(rawLines, lineIdx + 1);
+      parenDepth = Math.min(nextDepth, remainingCloseParens);
+    } else {
+      parenDepth = 0;
+    }
+    const continuesLine = /\^\s*$/.test(rawLine);
+    const isLabel = /^:[A-Za-z0-9_.-]+$/.test(trimmed);
+    if (parenDepth === 0 && !continuesLine && !isLabel) {
+      out.push("if %ERRORLEVEL% neq 0 exit /b %ERRORLEVEL%");
+    }
+  }
+  return `${out.join("\r\n")}\r
+`;
+}
+var tempScriptSeq = 0;
+var defaultTempScriptWriter = (filePath, data, encoding) => fs3.promises.writeFile(filePath, data, encoding);
+async function runPowerShellScript(psExecutable, extraFlags, fullScript, useEncoded, options, writeScriptFile = defaultTempScriptWriter) {
+  if (options.signal?.aborted) {
+    return {
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      stdout: "",
+      stderr: "",
+      truncated: false
+    };
+  }
+  const baseFlags = mergeWindowsPowerShellFlags(extraFlags);
+  if (!useEncoded) {
+    return spawnAndCollect(
+      psExecutable,
+      [...baseFlags, "-Command", fullScript],
+      false,
+      options
+    );
+  }
+  const encoded = encodePowerShellCommand(fullScript);
+  if (encoded.length <= MAX_PS_ENCODED_COMMAND_CHARS) {
+    return spawnAndCollect(
+      psExecutable,
+      [...baseFlags, "-EncodedCommand", encoded],
+      false,
+      options
+    );
+  }
+  const startMs = Date.now();
+  const tmpPs1 = path3.join(
+    os2.tmpdir(),
+    `agy-fast-ps-${process.pid}-${Date.now()}-${tempScriptSeq++}.ps1`
+  );
+  try {
+    try {
+      await writeScriptFile(tmpPs1, `\uFEFF${fullScript}\r
+`, "utf8");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const errorText = `Failed to write temporary PowerShell script: ${msg}`;
+      return {
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        durationMs: Date.now() - startMs,
+        stdout: "",
+        stderr: errorText,
+        truncated: false,
+        error: errorText
+      };
+    }
+    const fileFlags = baseFlags.some((f) => isExecutionPolicyFlag(f)) ? baseFlags : [...baseFlags, "-ExecutionPolicy", "Bypass"];
+    return await spawnAndCollect(
+      psExecutable,
+      [...fileFlags, "-File", tmpPs1],
+      false,
+      options
+    );
+  } finally {
+    await fs3.promises.rm(tmpPs1, { force: true }).catch(() => {
+    });
+  }
+}
+async function runWindowsMultilineCmdBatch(command, options, writeScriptFile = defaultTempScriptWriter) {
+  if (options.signal?.aborted) {
+    return {
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      stdout: "",
+      stderr: "",
+      truncated: false
+    };
+  }
+  const startMs = Date.now();
+  const tmpCmd = path3.join(
+    os2.tmpdir(),
+    `agy-fast-cmd-${process.pid}-${Date.now()}-${tempScriptSeq++}.cmd`
+  );
+  const cmdExe = process.env.ComSpec || getWindowsSystem32Binary("cmd.exe").bin;
+  try {
+    try {
+      await writeScriptFile(
+        tmpCmd,
+        buildWindowsCmdBatchScript(command, {
+          cwd: options.cwd,
+          env: options.env,
+          platform: process.platform
+        }),
+        "utf8"
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const errorText = `Failed to write temporary Windows cmd script: ${msg}`;
+      return {
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        durationMs: Date.now() - startMs,
+        stdout: "",
+        stderr: errorText,
+        truncated: false,
+        error: errorText
+      };
+    }
+    return await spawnAndCollect(cmdExe, ["/d", "/c", tmpCmd], false, options);
+  } finally {
+    await fs3.promises.rm(tmpCmd, { force: true }).catch(() => {
+    });
+  }
 }
 var cachedWindowsPowerShell;
 var cachedWindowsPowerShellExecPath = null;
@@ -2825,6 +3961,57 @@ function withNonInteractiveGitEnv(baseEnv, platform = process.platform) {
   }
   return result;
 }
+function planWindowsShellRoute(command, options) {
+  const effectiveCommand = unwrapTrivialWindowsPowerShellCommand(command).trim();
+  const isMultiline = hasEmbeddedNewline(effectiveCommand);
+  if (!isMultiline) {
+    const explicitPs = extractExplicitWindowsPowerShellInvocation(effectiveCommand);
+    if (explicitPs) {
+      return {
+        kind: "explicit-ps-single",
+        requestedBin: explicitPs.requestedBin,
+        script: explicitPs.script,
+        effectiveCommand
+      };
+    }
+  }
+  if (isMultiline && EXPLICIT_POWERSHELL_INVOCATION_RE.test(effectiveCommand)) {
+    const parsedExplicit = parseExplicitMultilinePowerShell(effectiveCommand);
+    if (parsedExplicit) {
+      const requestedBin = parsedExplicit.bin.toLowerCase().startsWith("pwsh") ? "pwsh" : "powershell.exe";
+      return {
+        kind: "explicit-ps-multiline",
+        requestedBin,
+        bin: parsedExplicit.bin,
+        flags: parsedExplicit.flags,
+        script: parsedExplicit.script
+      };
+    }
+    if (hasNewlineInsideQuotes(effectiveCommand)) {
+      return {
+        kind: "explicit-ps-multiline-error",
+        error: "Multiline explicit PowerShell invocation with outer shell chaining is not supported on Windows; pass the PowerShell script directly without wrapping it in `pwsh -Command`."
+      };
+    }
+  }
+  if (needsPowerShellOnWindows(effectiveCommand)) {
+    return { kind: "powershell", command: effectiveCommand, isMultiline };
+  }
+  if (isMultiline) {
+    if (hasNewlineInsideQuotes(effectiveCommand)) {
+      const direct = parseDirectMultilineCommand(effectiveCommand, options);
+      if (direct) {
+        return { kind: "direct-multiline", bin: direct.bin, args: direct.args };
+      }
+      return {
+        kind: "direct-multiline-error",
+        error: "Multiline quoted arguments combined with shell operators are not supported by cmd.exe on Windows; use a script file or PowerShell syntax."
+      };
+    }
+    return { kind: "cmd-multiline-batch", command: effectiveCommand };
+  }
+  return { kind: "cmd-single", command: effectiveCommand };
+}
 async function runShellCommandAsync(command, options) {
   if (options.signal?.aborted) {
     return {
@@ -2843,35 +4030,96 @@ async function runShellCommandAsync(command, options) {
     env: withNonInteractiveGitEnv(options.env)
   };
   if (process.platform === "win32") {
-    const effectiveCommand = unwrapTrivialWindowsPowerShellCommand(command);
-    const explicitPs = extractExplicitWindowsPowerShellInvocation(effectiveCommand);
-    if (explicitPs) {
-      const explicitExecPath = await resolveExplicitWindowsPowerShellExecPath(
-        explicitPs.requestedBin
-      );
-      if (explicitExecPath) {
-        const utf8Command = buildPowerShellUtf8Command(explicitPs.script);
-        return spawnAndCollect(
+    const route = planWindowsShellRoute(command, {
+      cwd: effectiveOptions.cwd,
+      env: effectiveOptions.env,
+      platform: process.platform
+    });
+    switch (route.kind) {
+      case "explicit-ps-single": {
+        const explicitExecPath = await resolveExplicitWindowsPowerShellExecPath(
+          route.requestedBin
+        );
+        if (explicitExecPath) {
+          const utf8Command = buildPowerShellUtf8Command(route.script);
+          return runPowerShellScript(
+            explicitExecPath,
+            [],
+            utf8Command,
+            false,
+            effectiveOptions
+          );
+        }
+        return spawnAndCollect(route.effectiveCommand, [], true, effectiveOptions);
+      }
+      case "explicit-ps-multiline": {
+        const explicitExecPath = await resolveExplicitWindowsPowerShellExecPath(route.requestedBin) ?? route.bin;
+        const scriptBody = buildPowerShellUtf8Command(route.script);
+        return runPowerShellScript(
           explicitExecPath,
-          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
-          false,
+          route.flags,
+          scriptBody,
+          true,
           effectiveOptions
         );
       }
-    }
-    if (needsPowerShellOnWindows(effectiveCommand)) {
-      const psBin = await resolveWindowsPowerShell();
-      if (psBin) {
-        const utf8Command = buildPowerShellUtf8Command(effectiveCommand);
-        return spawnAndCollect(
-          cachedWindowsPowerShellExecPath ?? psBin,
-          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
-          false,
-          effectiveOptions
-        );
+      case "explicit-ps-multiline-error":
+      case "direct-multiline-error":
+        return {
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          durationMs: 0,
+          stdout: "",
+          stderr: "",
+          truncated: false,
+          error: route.error
+        };
+      case "powershell": {
+        const psBin = await resolveWindowsPowerShell();
+        if (effectiveOptions.signal?.aborted) {
+          return {
+            exitCode: null,
+            signal: null,
+            timedOut: false,
+            aborted: true,
+            durationMs: 0,
+            stdout: "",
+            stderr: "",
+            truncated: false
+          };
+        }
+        if (psBin) {
+          const utf8Command = buildPowerShellUtf8Command(route.command);
+          return runPowerShellScript(
+            cachedWindowsPowerShellExecPath ?? psBin,
+            [],
+            utf8Command,
+            route.isMultiline,
+            effectiveOptions
+          );
+        }
+        if (route.isMultiline) {
+          return {
+            exitCode: null,
+            signal: null,
+            timedOut: false,
+            durationMs: 0,
+            stdout: "",
+            stderr: "",
+            truncated: false,
+            error: "Multiline PowerShell command requires pwsh or powershell.exe on Windows, which was not found."
+          };
+        }
+        return spawnAndCollect(route.command, [], true, effectiveOptions);
       }
+      case "direct-multiline":
+        return spawnAndCollect(route.bin, route.args, false, effectiveOptions);
+      case "cmd-multiline-batch":
+        return runWindowsMultilineCmdBatch(route.command, effectiveOptions);
+      case "cmd-single":
+        return spawnAndCollect(route.command, [], true, effectiveOptions);
     }
-    return spawnAndCollect(effectiveCommand, [], true, effectiveOptions);
   }
   return spawnAndCollect(command, [], true, effectiveOptions);
 }
