@@ -1394,6 +1394,7 @@ describe("installer", () => {
         repoUrl: "https://example.com/fork/agy-fast.git",
         editsFormat: "array",
         toolLoading: "lazy",
+        toolProfile: "full",
       });
       assert.deepEqual(setJson.envOverrides, {});
       assert.match(
@@ -1450,6 +1451,7 @@ describe("installer", () => {
         repoUrl: "https://github.com/INK-Q/agy-fast.git",
         editsFormat: "auto",
         toolLoading: "eager",
+        toolProfile: "full",
       });
       assert.deepEqual(JSON.parse(await fs.readFile(statePath, "utf8")), {
         lastCheckAt: "2026-06-03T10:00:00Z",
@@ -1507,6 +1509,9 @@ describe("installer", () => {
         [["config", "--repo=https://example.com/a\nfoo"], /Invalid control character/],
         [["config", "--edits-format="], /Invalid value after --edits-format/],
         [["config", "--tool-loading="], /Invalid value after --tool-loading/],
+        [["config", "--profile="], /Invalid value after --profile/],
+        [["config", "--profile", "--json"], /Invalid value after --profile/],
+        [["config", "--profile=bogus"], /Invalid value after --profile/],
         [["install", "--target="], /Missing directory path after --target/],
         [["install", "--target", "--no-enable"], /Missing directory path after --target/],
         [["install", "--project="], /Missing directory path after --project/],
@@ -1518,6 +1523,7 @@ describe("installer", () => {
         [["mcp-config", "--schema-compat="], /Missing value after --schema-compat/],
         [["config", "--reset", "--auto-update", "off"], /--reset cannot be combined/],
         [["config", "--reset", "--tool-loading=lazy"], /--reset cannot be combined/],
+        [["config", "--reset", "--profile=readonly"], /--reset cannot be combined/],
       ];
       for (const [args, pattern] of badInvocations) {
         const res = spawnSync(process.execPath, [INSTALL_SCRIPT, ...args], {
@@ -1595,6 +1601,8 @@ describe("installer", () => {
       [["doctor", "--edits-format", "array"], /only supported with 'install', 'update', or 'config'/],
       [["doctor", "--tool-loading", "lazy"], /--tool-loading is only supported/],
       [["uninstall", "--tool-loading", "lazy"], /--tool-loading is only supported/],
+      [["doctor", "--profile", "readonly"], /--profile is only supported/],
+      [["uninstall", "--profile=minimal"], /--profile is only supported/],
       [["update", "--link"], /--link is only supported with the 'install' command/],
       [["config", "--link"], /--link is only supported with the 'install' command/],
       [["doctor", "--no-enable"], /--no-enable is only supported with the 'install' or 'uninstall' commands/],
@@ -2212,6 +2220,406 @@ describe("installer", () => {
     } finally {
       await fs.rm(uxHome, { recursive: true, force: true });
       await fs.rm(projDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports --profile full|readonly|minimal across install, config, reset, env overrides, mcp-config, and symlink/git-clone doctor mismatch diagnostics", async () => {
+    const profHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-profile-"));
+    try {
+      const cacheDir = path.join(profHome, ".gemini", "cache", "agy-fast");
+      const cfgPath = path.join(cacheDir, "config.json");
+      const makeCleanEnv = (extra: Record<string, string | undefined> = {}) => {
+        const env = makeIsolatedEnv(profHome);
+        for (const key of Object.keys(env)) {
+          if (key.toUpperCase().startsWith("AGY_FAST_")) delete env[key];
+        }
+        env.AGY_FAST_CACHE_DIR = cacheDir;
+        for (const [k, v] of Object.entries(extra)) {
+          if (v === undefined) delete env[k];
+          else env[k] = v;
+        }
+        return env;
+      };
+      const env = makeCleanEnv();
+      const pluginDir = path.join(profHome, ".gemini", "config", "plugins", "agy-fast");
+      const mcpCfgPath = path.join(pluginDir, "mcp_config.json");
+
+      // 1. install --profile=readonly restricts args --tools and eager map to 3 read-only tools and passes doctor cleanly
+      const roInstall = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp", "--profile=readonly"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(roInstall, /Applied MCP tool profile: readonly/);
+      assert.match(roInstall, /MCP server\s+: OK \(3 tools:/);
+      assert.match(roInstall, /3\/3 tools eager in mcp_config\.json; profile=readonly\)/);
+
+      const roMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8"));
+      assert.deepEqual(roMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        "batch_search,quick_outline,read_slices",
+      ]);
+      assert.deepEqual(Object.keys(roMcp.mcpServers.fast.tools).sort(), [
+        "batch_search",
+        "quick_outline",
+        "read_slices",
+      ]);
+
+      const roDocJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(roDocJson.ok, true);
+      assert.deepEqual([...roDocJson.mcpTools].sort(), [
+        "batch_search",
+        "quick_outline",
+        "read_slices",
+      ]);
+      assert.equal(roDocJson.hostCompat.activeEditsSchemaType, "disabled");
+      assert.equal(roDocJson.toolLoading.eagerCount, 3);
+      assert.equal(roDocJson.toolLoading.expectedCount, 3);
+      assert.equal(roDocJson.toolLoading.mismatch, false);
+      assert.equal(roDocJson.toolLoading.profile, "readonly");
+      assert.equal(roDocJson.toolLoading.installedProfile, "readonly");
+      assert.equal(roDocJson.toolLoading.profileMismatch, false);
+      assert.equal(roDocJson.toolProfile.effective, "readonly");
+      assert.equal(roDocJson.toolProfile.saved, "readonly");
+      assert.equal(roDocJson.toolProfile.installed, "readonly");
+      assert.equal(roDocJson.toolProfile.mismatch, false);
+
+      // Plain re-install preserves persisted toolProfile: "readonly"
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      const afterReinstallMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8"));
+      assert.deepEqual(afterReinstallMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        "batch_search,quick_outline,read_slices",
+      ]);
+
+      // 2. install --profile minimal --tool-loading lazy configures 3 minimal tools lazily and passes doctor
+      const minInstall = execFileSync(
+        process.execPath,
+        [
+          INSTALL_SCRIPT,
+          "install",
+          "--no-enable",
+          "--no-acp",
+          "--profile",
+          "minimal",
+          "--tool-loading",
+          "lazy",
+        ],
+        { env, encoding: "utf8" },
+      );
+      assert.match(minInstall, /Applied MCP tool loading mode: lazy \(all 3 tools via call_mcp_tool\)\./);
+      assert.match(minInstall, /Applied MCP tool profile: minimal/);
+      assert.match(minInstall, /0\/3 tools eager in mcp_config\.json; profile=minimal\)/);
+      const minMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8"));
+      assert.deepEqual(minMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        "batch_search,apply_edits,run_checks",
+      ]);
+      assert.equal(minMcp.mcpServers.fast.tools, undefined);
+
+      // 3. config --profile readonly updates mcp_config.json in-place while preserving toolLoading: "lazy"
+      const roCfgOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--no-acp", "--profile", "readonly"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(roCfgOut, /toolLoading\s+: lazy/);
+      assert.match(roCfgOut, /toolProfile\s+: readonly/);
+      assert.match(roCfgOut, /Applied 'lazy' mode \(profile='readonly'\)/);
+      const roLazyMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8"));
+      assert.deepEqual(roLazyMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        "batch_search,quick_outline,read_slices",
+      ]);
+      assert.equal(roLazyMcp.mcpServers.fast.tools, undefined);
+
+      // 4. config --reset clears toolProfile back to "full" and resyncs mcp_config.json to 5/5 eager
+      const resetJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--reset", "--no-acp", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(resetJson.saved.toolProfile, undefined);
+      assert.equal(resetJson.effective.toolProfile, "full");
+      assert.equal(resetJson.effective.toolLoading, "eager");
+      assert.match(resetJson.appliedToolLoadingNote, /Applied 'eager' mode \(profile='full'\)/);
+
+      const fullMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8"));
+      assert.equal(fullMcp.mcpServers.fast.args.includes("--tools"), false);
+      assert.equal(Object.keys(fullMcp.mcpServers.fast.tools).length, 5);
+      const fullDocJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(fullDocJson.ok, true);
+      assert.equal(fullDocJson.mcpTools.length, 5);
+      assert.equal(fullDocJson.toolLoading.profile, "full");
+      assert.equal(fullDocJson.toolLoading.profileMismatch, false);
+      assert.equal(fullDocJson.toolProfile.effective, "full");
+      assert.equal(fullDocJson.toolProfile.saved, null);
+      assert.equal(fullDocJson.toolProfile.installed, "full");
+      assert.equal(fullDocJson.toolProfile.mismatch, false);
+
+      // 5. AGY_FAST_PROFILE env override visibility in config, config --json, doctor, doctor --json, status --json
+      const envRo = makeCleanEnv({ AGY_FAST_PROFILE: "readonly" });
+      const envCfgText = execFileSync(process.execPath, [INSTALL_SCRIPT, "config"], {
+        env: envRo,
+        encoding: "utf8",
+      });
+      assert.match(envCfgText, /toolProfile\s+: readonly \(overridden by AGY_FAST_PROFILE env\)/);
+      const envCfgJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--json"], {
+          env: envRo,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(envCfgJson.effective.toolProfile, "readonly");
+      assert.equal(envCfgJson.envOverrides.toolProfile, "AGY_FAST_PROFILE");
+
+      const envDocText = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env: envRo,
+        encoding: "utf8",
+      });
+      assert.match(
+        envDocText,
+        /Tool loading: eager \(5\/5 tools eager in mcp_config\.json; profile=readonly, mcp_config\.json=full\) \[env: AGY_FAST_PROFILE\]/,
+      );
+      assert.match(
+        envDocText,
+        /Hint: AGY_FAST_PROFILE=readonly overrides mcp_config\.json \(full: 5 tools\); unset it or run 'node ".*install\.mjs" config --profile readonly' to persist & sync\./,
+      );
+
+      const envStatusJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "status", "--no-acp", "--json"], {
+          env: envRo,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(envStatusJson.ok, true);
+      assert.equal(envStatusJson.toolLoading.profile, "readonly");
+      assert.equal(envStatusJson.toolLoading.installedProfile, "full");
+      assert.equal(envStatusJson.toolLoading.profileMismatch, true);
+      assert.equal(envStatusJson.toolLoading.profileEnvOverride, "AGY_FAST_PROFILE");
+      assert.equal(envStatusJson.toolProfile.effective, "readonly");
+      assert.equal(envStatusJson.toolProfile.installed, "full");
+      assert.equal(envStatusJson.toolProfile.mismatch, true);
+      assert.equal(envStatusJson.toolProfile.envOverride, "AGY_FAST_PROFILE");
+
+      // Bogus AGY_FAST_PROFILE falls back cleanly to default "full"
+      const bogusEnvJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--json"], {
+          env: makeCleanEnv({ AGY_FAST_PROFILE: "bogus" }),
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(bogusEnvJson.effective.toolProfile, "full");
+      assert.equal(bogusEnvJson.envOverrides.toolProfile, undefined);
+
+      // 6. mcp-config --profile readonly (default, antigravity, rules, full) + conflict & invalid rejection
+      const snippet = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "mcp-config", "--quiet", "--profile", "readonly"],
+          { env, encoding: "utf8" },
+        ),
+      );
+      assert.deepEqual(snippet.mcpServers["agy-fast"].args.slice(-2), [
+        "--tools",
+        "batch_search,quick_outline,read_slices",
+      ]);
+
+      const agySnippet = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "mcp-config", "--quiet", "--host", "antigravity", "--profile=minimal"],
+          { env, encoding: "utf8" },
+        ),
+      );
+      assert.deepEqual(agySnippet.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        "batch_search,apply_edits,run_checks",
+      ]);
+      assert.deepEqual(Object.keys(agySnippet.mcpServers.fast.tools).sort(), [
+        "apply_edits",
+        "batch_search",
+        "run_checks",
+      ]);
+
+      const roRules = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "mcp-config", "--quiet", "--rules", "--profile", "readonly"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(roRules, /`batch_search`/);
+      assert.match(roRules, /`quick_outline`/);
+      assert.match(roRules, /`read_slices`/);
+      assert.doesNotMatch(roRules, /`apply_edits`/);
+      assert.doesNotMatch(roRules, /`run_checks`/);
+
+      const fullSnippet = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "mcp-config", "--quiet", "--profile=full"],
+          { env, encoding: "utf8" },
+        ),
+      );
+      assert.equal(fullSnippet.mcpServers["agy-fast"].args.includes("--tools"), false);
+
+      assert.throws(
+        () => {
+          execFileSync(
+            process.execPath,
+            [INSTALL_SCRIPT, "mcp-config", "--profile", "readonly", "--tools", "batch_search"],
+            { env, encoding: "utf8", stdio: "pipe" },
+          );
+        },
+        /Cannot combine --profile and --tools/,
+      );
+
+      const badProfileRes = spawnSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--profile", "invalid"],
+        { env, encoding: "utf8" },
+      );
+      assert.notEqual(badProfileRes.status, 0);
+      assert.match(badProfileRes.stderr, /Invalid value after --profile 'invalid'/);
+
+      // 7. Symlink & git-clone doctor mismatch diagnostics (never contradictorily print 5/5 + profile=readonly without mismatch!)
+      const linkedTarget = path.join(profHome, "linked-profile-plugin");
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--link", "--target", linkedTarget, "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      const linkCfgOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--profile=readonly", "--target", linkedTarget],
+        { env, encoding: "utf8" },
+      );
+      assert.match(
+        linkCfgOut,
+        /Saved toolProfile='readonly' in config\.json \(skipped rewriting .*mcp_config\.json because it is a symlink/,
+      );
+
+      const linkDocText = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--target", linkedTarget, "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.doesNotMatch(linkDocText, /5\/5 tools eager in mcp_config\.json; profile=readonly\)/);
+      assert.match(
+        linkDocText,
+        /Tool loading: eager \(5\/5 tools eager in mcp_config\.json; profile=readonly, mcp_config\.json=full\)/,
+      );
+      assert.match(
+        linkDocText,
+        /Hint: toolProfile='readonly' differs from mcp_config\.json \(full: 5 tools; skipped automatic rewrite for symlink install; edit mcp_config\.json manually or reinstall as a copied install\)\./,
+      );
+      assert.doesNotMatch(linkDocText, /config --profile/);
+
+      const linkDocJson = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "doctor", "--target", linkedTarget, "--no-acp", "--json"],
+          { env, encoding: "utf8" },
+        ),
+      );
+      assert.equal(linkDocJson.ok, true);
+      assert.equal(linkDocJson.toolLoading.profile, "readonly");
+      assert.equal(linkDocJson.toolLoading.installedProfile, "full");
+      assert.equal(linkDocJson.toolLoading.profileMismatch, true);
+      assert.equal(linkDocJson.toolProfile.effective, "readonly");
+      assert.equal(linkDocJson.toolProfile.installed, "full");
+      assert.equal(linkDocJson.toolProfile.mismatch, true);
+
+      // Symlink install with AGY_FAST_PROFILE env override
+      const linkEnvDocText = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--target", linkedTarget, "--no-acp"],
+        { env: makeCleanEnv({ AGY_FAST_PROFILE: "minimal" }), encoding: "utf8" },
+      );
+      assert.match(
+        linkEnvDocText,
+        /Tool loading: eager \(5\/5 tools eager in mcp_config\.json; profile=minimal, mcp_config\.json=full\) \[env: AGY_FAST_PROFILE\]/,
+      );
+      assert.match(
+        linkEnvDocText,
+        /Hint: AGY_FAST_PROFILE=minimal differs from mcp_config\.json \(full: 5 tools; symlink install is not rewritten automatically; unset env or edit mcp_config\.json manually\)\./,
+      );
+      assert.doesNotMatch(linkEnvDocText, /config --profile/);
+
+      // Simulated git-clone install with mismatched config.json
+      const gitCloneTarget = path.join(profHome, "git-clone-profile-plugin");
+      execFileSync(
+        process.execPath,
+        [
+          INSTALL_SCRIPT,
+          "install",
+          "--profile=full",
+          "--target",
+          gitCloneTarget,
+          "--no-enable",
+          "--no-acp",
+        ],
+        { env, encoding: "utf8" },
+      );
+      await fs.mkdir(path.join(gitCloneTarget, ".git"), { recursive: true });
+      await fs.writeFile(cfgPath, `${JSON.stringify({ toolProfile: "readonly" }, null, 2)}\n`, "utf8");
+      const gitCloneDocText = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--target", gitCloneTarget, "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(
+        gitCloneDocText,
+        /Tool loading: eager \(5\/5 tools eager in mcp_config\.json; profile=readonly, mcp_config\.json=full\)/,
+      );
+      assert.match(
+        gitCloneDocText,
+        /Hint: toolProfile='readonly' differs from mcp_config\.json \(full: 5 tools; skipped automatic rewrite for git-clone install; edit mcp_config\.json manually or reinstall as a copied install\)\./,
+      );
+      assert.doesNotMatch(gitCloneDocText, /config --profile/);
+
+      // Non-global copied install mismatch includes --target in sync hint
+      const customCopiedTarget = path.join(profHome, "custom-copied-profile-plugin");
+      execFileSync(
+        process.execPath,
+        [
+          INSTALL_SCRIPT,
+          "install",
+          "--profile=full",
+          "--target",
+          customCopiedTarget,
+          "--no-enable",
+          "--no-acp",
+        ],
+        { env, encoding: "utf8" },
+      );
+      await fs.writeFile(cfgPath, `${JSON.stringify({ toolProfile: "minimal" }, null, 2)}\n`, "utf8");
+      const copiedMismatchText = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--target", customCopiedTarget, "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(
+        copiedMismatchText,
+        /Hint: run 'node ".*install\.mjs" config --profile minimal --target ".*"' to sync mcp_config\.json \(currently full: 5 tools\)\./,
+      );
+      assert.ok(copiedMismatchText.includes(`--target "${customCopiedTarget}"`));
+    } finally {
+      await fs.rm(profHome, { recursive: true, force: true });
     }
   });
 });

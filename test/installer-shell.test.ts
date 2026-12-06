@@ -167,6 +167,39 @@ test("explicit and installed shell invocations forward mcp and mcp-config withou
     });
     assert.equal(valueFlagRes.status, 0, valueFlagRes.stderr);
     assert.deepEqual(JSON.parse(valueFlagRes.stdout), ["install", "--project", "doctor"]);
+
+    // --profile consumes its value accurately for subcommand detection
+    const profileBeforeSubcmd = spawnSync("sh", [localShell, "--profile", "readonly", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(profileBeforeSubcmd.status, 0, profileBeforeSubcmd.stderr);
+    assert.deepEqual(JSON.parse(profileBeforeSubcmd.stdout), ["--profile", "readonly", "doctor"]);
+
+    const profileEqualsBeforeSubcmd = spawnSync("sh", [localShell, "--profile=readonly", "config"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(profileEqualsBeforeSubcmd.status, 0, profileEqualsBeforeSubcmd.stderr);
+    assert.deepEqual(JSON.parse(profileEqualsBeforeSubcmd.stdout), ["--profile=readonly", "config"]);
+
+    const profileInstallDefault = spawnSync("sh", [localShell, "--profile", "readonly"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(profileInstallDefault.status, 0, profileInstallDefault.stderr);
+    assert.deepEqual(JSON.parse(profileInstallDefault.stdout), ["install", "--profile", "readonly"]);
+
+    const profileValueMatchesSubcmd = spawnSync("sh", [localShell, "--profile", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(profileValueMatchesSubcmd.status, 0, profileValueMatchesSubcmd.stderr);
+    assert.deepEqual(JSON.parse(profileValueMatchesSubcmd.stdout), ["install", "--profile", "doctor"]);
   });
 });
 

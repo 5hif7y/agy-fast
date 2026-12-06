@@ -41,7 +41,7 @@ for arg in "$@"; do
     --)
       break
       ;;
-    --target|--project|--bin-shim-dir|--auto-update|--interval|--channel|--repo|--edits-format|--tool-loading|--skip-version|--host|--tools|--schema-compat)
+    --target|--project|--bin-shim-dir|--auto-update|--interval|--channel|--repo|--edits-format|--tool-loading|--profile|--skip-version|--host|--tools|--schema-compat)
       EXPECT_VAL=1
       ;;
     -h|--help)
