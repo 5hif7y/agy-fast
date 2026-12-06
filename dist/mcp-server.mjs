@@ -3255,6 +3255,557 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     }
   });
 }
+var WATCH_MODE_TIMEOUT_HINT = "Hint: command looks like a watch/dev-server process; pass --run or a non-watch command.";
+var UNQUOTED_ESCAPABLE_CHARS = /* @__PURE__ */ new Set([
+  " ",
+  "	",
+  ";",
+  "&",
+  "|",
+  "(",
+  ")",
+  '"',
+  "'",
+  "\\",
+  "<",
+  ">"
+]);
+var ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+var NPX_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "-p",
+  "--package",
+  "-c",
+  "--call",
+  "--prefix",
+  "--userconfig",
+  "--cache"
+]);
+var NPM_EXEC_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "-p",
+  "--package",
+  "-w",
+  "--workspace",
+  "--prefix",
+  "--userconfig",
+  "--cache"
+]);
+var PNPM_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "-C",
+  "--dir",
+  "-F",
+  "--filter",
+  "--filter-prod",
+  "--config"
+]);
+var YARN_VALUE_FLAGS = /* @__PURE__ */ new Set(["--cwd"]);
+var BUN_VALUE_FLAGS = /* @__PURE__ */ new Set(["--cwd", "-p", "--package"]);
+var ENV_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "-u",
+  "--unset",
+  "-C",
+  "--chdir",
+  "-S",
+  "--split-string"
+]);
+var YARN_NON_BIN_SUBCOMMANDS = /* @__PURE__ */ new Set([
+  "run",
+  "test",
+  "install",
+  "add",
+  "remove",
+  "up",
+  "upgrade",
+  "publish",
+  "pack",
+  "init",
+  "config",
+  "cache",
+  "info",
+  "list",
+  "why",
+  "audit",
+  "outdated",
+  "link",
+  "unlink",
+  "version",
+  "login",
+  "logout",
+  "set",
+  "plugin",
+  "npm",
+  "node",
+  "workspaces",
+  "help"
+]);
+var FALSE_FLAG_VALUES = /* @__PURE__ */ new Set(["", "false", "0", "no", "off"]);
+var SHORT_W_WATCH_TOOLS = /* @__PURE__ */ new Set([
+  "tsc",
+  "webpack",
+  "rollup",
+  "esbuild",
+  "vite",
+  "swc",
+  "nodemon",
+  "mocha",
+  "parcel",
+  "sass",
+  "tailwindcss",
+  "babel"
+]);
+var ALWAYS_WATCH_TOOLS = /* @__PURE__ */ new Set(["nodemon", "ptw", "pytest-watch"]);
+var DEV_SUBCOMMAND_TOOLS = /* @__PURE__ */ new Set(["vite", "next", "nuxt", "astro", "remix"]);
+var WATCH_SUBCOMMAND_TOOLS = /* @__PURE__ */ new Set(["tsx", "cargo", "parcel"]);
+function isPnpmDirectBinTool(name) {
+  return name === "vitest" || name === "jest" || SHORT_W_WATCH_TOOLS.has(name) || ALWAYS_WATCH_TOOLS.has(name) || DEV_SUBCOMMAND_TOOLS.has(name) || WATCH_SUBCOMMAND_TOOLS.has(name);
+}
+var VITEST_NON_WATCH_SUBCOMMANDS = /* @__PURE__ */ new Set([
+  "run",
+  "bench",
+  "typecheck",
+  "list",
+  "related"
+]);
+var VITEST_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "-c",
+  "--config",
+  "-r",
+  "--root",
+  "--dir",
+  "-t",
+  "--testnamepattern",
+  "--reporter",
+  "--environment",
+  "--pool",
+  "--outputfile",
+  "--project",
+  "--mode",
+  "--bail",
+  "--retry",
+  "--maxworkers",
+  "--minworkers",
+  "--maxconcurrency",
+  "--testtimeout",
+  "--hooktimeout",
+  "--teardowntimeout",
+  "--shard",
+  "--exclude",
+  "--include",
+  "--setupfiles",
+  "--globalsetup",
+  "--merge-reports"
+]);
+var LONG_WATCH_FLAG_RE = /^--watch(?:all|-all|-files)?(?:=(.*))?$/i;
+var NO_WATCH_FLAG_RE = /^--no-watch(?:all|-all|-files)?$/i;
+var SHORT_W_FLAG_RE = /^-w(?:=(.*))?$/;
+var RUN_FLAG_RE = /^--run(?:=(.*))?$/i;
+function splitShellSegments(command) {
+  const segments = [];
+  let currentSegment = [];
+  let buf = "";
+  let inToken = false;
+  let sawUnquotedChar = false;
+  let sawQuotedSpan = false;
+  const flushToken = () => {
+    if (!inToken) return;
+    currentSegment.push({
+      value: buf,
+      wasFullyQuoted: sawQuotedSpan && !sawUnquotedChar
+    });
+    buf = "";
+    inToken = false;
+    sawUnquotedChar = false;
+    sawQuotedSpan = false;
+  };
+  const flushSegment = () => {
+    flushToken();
+    if (currentSegment.length > 0) {
+      segments.push(currentSegment);
+      currentSegment = [];
+    }
+  };
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (ch === "'") {
+      inToken = true;
+      sawQuotedSpan = true;
+      i++;
+      while (i < command.length && command[i] !== "'") {
+        buf += command[i];
+        i++;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inToken = true;
+      sawQuotedSpan = true;
+      i++;
+      while (i < command.length && command[i] !== '"') {
+        const inner = command[i];
+        if (inner === "\\" && i + 1 < command.length) {
+          const next = command[i + 1];
+          if (next === "\n") {
+            i += 2;
+            continue;
+          }
+          if (next === "\r" && command[i + 2] === "\n") {
+            i += 3;
+            continue;
+          }
+          if (next === '"' || next === "\\" || next === "$" || next === "`") {
+            buf += next;
+            i += 2;
+            continue;
+          }
+        }
+        buf += inner;
+        i++;
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      const next = command[i + 1];
+      if (next === "\n") {
+        i++;
+        continue;
+      }
+      if (next === "\r" && command[i + 2] === "\n") {
+        i += 2;
+        continue;
+      }
+      if (UNQUOTED_ESCAPABLE_CHARS.has(next)) {
+        inToken = true;
+        sawUnquotedChar = true;
+        buf += next;
+        i++;
+        continue;
+      }
+      inToken = true;
+      sawUnquotedChar = true;
+      buf += ch;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r" || ch === ";") {
+      flushSegment();
+      continue;
+    }
+    if (ch === " " || ch === "	") {
+      flushToken();
+      continue;
+    }
+    if (ch === "&") {
+      const next = command[i + 1];
+      if (next === "&") {
+        flushSegment();
+        i++;
+        continue;
+      }
+      const prev = i > 0 ? command[i - 1] : "";
+      if (prev === ">" || prev === "<" || next === ">") {
+        inToken = true;
+        sawUnquotedChar = true;
+        buf += ch;
+        continue;
+      }
+      flushSegment();
+      continue;
+    }
+    if (ch === "|") {
+      flushSegment();
+      const next = command[i + 1];
+      if (next === "|" || next === "&") {
+        i++;
+      }
+      continue;
+    }
+    if (ch === "(" || ch === ")") {
+      flushSegment();
+      continue;
+    }
+    inToken = true;
+    sawUnquotedChar = true;
+    buf += ch;
+  }
+  flushSegment();
+  return segments;
+}
+function normalizeCommandHead(rawToken) {
+  const lastSep = Math.max(rawToken.lastIndexOf("/"), rawToken.lastIndexOf("\\"));
+  const base = (lastSep >= 0 ? rawToken.slice(lastSep + 1) : rawToken).toLowerCase();
+  return base.replace(/\.(?:exe|cmd|bat|ps1)$/, "");
+}
+function skipRunnerFlags(tokens, startIdx, valueFlags) {
+  let idx = startIdx;
+  while (idx < tokens.length) {
+    const val = tokens[idx].value;
+    if (val === "--") {
+      return idx + 1;
+    }
+    if (!val.startsWith("-") || val === "-") {
+      break;
+    }
+    idx++;
+    if (!val.includes("=") && valueFlags.has(val) && idx < tokens.length) {
+      idx++;
+    }
+  }
+  return idx;
+}
+function unwrapSegmentCommand(tokens) {
+  let idx = 0;
+  for (let depth = 0; depth < 8 && idx < tokens.length; depth++) {
+    while (idx < tokens.length && !tokens[idx].wasFullyQuoted && ENV_ASSIGNMENT_RE.test(tokens[idx].value)) {
+      idx++;
+    }
+    if (idx >= tokens.length) return null;
+    const head = normalizeCommandHead(tokens[idx].value);
+    if (head === "env") {
+      const nextIdx = skipRunnerFlags(tokens, idx + 1, ENV_VALUE_FLAGS);
+      if (nextIdx > idx && nextIdx < tokens.length) {
+        idx = nextIdx;
+        continue;
+      }
+      break;
+    }
+    if (head === "cross-env") {
+      if (idx + 1 < tokens.length) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    if (head === "npx") {
+      const nextIdx = skipRunnerFlags(tokens, idx + 1, NPX_VALUE_FLAGS);
+      if (nextIdx < tokens.length) {
+        idx = nextIdx;
+        continue;
+      }
+      break;
+    }
+    if (head === "bunx") {
+      const nextIdx = skipRunnerFlags(tokens, idx + 1, BUN_VALUE_FLAGS);
+      if (nextIdx < tokens.length) {
+        idx = nextIdx;
+        continue;
+      }
+      break;
+    }
+    if (head === "bun") {
+      const subIdx = skipRunnerFlags(tokens, idx + 1, BUN_VALUE_FLAGS);
+      if (subIdx < tokens.length && tokens[subIdx].value.toLowerCase() === "x") {
+        const nextIdx = skipRunnerFlags(tokens, subIdx + 1, BUN_VALUE_FLAGS);
+        if (nextIdx < tokens.length) {
+          idx = nextIdx;
+          continue;
+        }
+      }
+      break;
+    }
+    if (head === "npm") {
+      const subIdx = skipRunnerFlags(tokens, idx + 1, NPM_EXEC_VALUE_FLAGS);
+      if (subIdx < tokens.length && tokens[subIdx].value.toLowerCase() === "exec") {
+        const nextIdx = skipRunnerFlags(tokens, subIdx + 1, NPM_EXEC_VALUE_FLAGS);
+        if (nextIdx < tokens.length) {
+          idx = nextIdx;
+          continue;
+        }
+      }
+      break;
+    }
+    if (head === "pnpm") {
+      const subIdx = skipRunnerFlags(tokens, idx + 1, PNPM_VALUE_FLAGS);
+      if (subIdx < tokens.length) {
+        const sub = tokens[subIdx].value.toLowerCase();
+        if (sub === "exec" || sub === "dlx") {
+          const nextIdx = skipRunnerFlags(tokens, subIdx + 1, PNPM_VALUE_FLAGS);
+          if (nextIdx < tokens.length) {
+            idx = nextIdx;
+            continue;
+          }
+        } else if (isPnpmDirectBinTool(normalizeCommandHead(tokens[subIdx].value))) {
+          idx = subIdx;
+          continue;
+        }
+      }
+      break;
+    }
+    if (head === "yarn") {
+      let subIdx = skipRunnerFlags(tokens, idx + 1, YARN_VALUE_FLAGS);
+      if (subIdx + 2 < tokens.length && tokens[subIdx].value.toLowerCase() === "workspace") {
+        subIdx += 2;
+      }
+      if (subIdx < tokens.length) {
+        const sub = tokens[subIdx].value.toLowerCase();
+        if (sub === "dlx" || sub === "exec") {
+          const nextIdx = skipRunnerFlags(tokens, subIdx + 1, YARN_VALUE_FLAGS);
+          if (nextIdx < tokens.length) {
+            idx = nextIdx;
+            continue;
+          }
+        } else if (!YARN_NON_BIN_SUBCOMMANDS.has(sub)) {
+          idx = subIdx;
+          continue;
+        }
+      }
+      break;
+    }
+    break;
+  }
+  if (idx >= tokens.length) return null;
+  return {
+    head: normalizeCommandHead(tokens[idx].value),
+    args: tokens.slice(idx + 1)
+  };
+}
+function findFirstPositionalArg(args, valueFlags, skipPlusPrefix = false) {
+  for (let i = 0; i < args.length; i++) {
+    const val = args[i].value;
+    if (val === "--") return null;
+    if (skipPlusPrefix && val.startsWith("+")) continue;
+    if (val.startsWith("-") && val !== "-") {
+      if (valueFlags && !val.includes("=") && valueFlags.has(val.toLowerCase()) && i + 1 < args.length) {
+        i++;
+      }
+      continue;
+    }
+    return val;
+  }
+  return null;
+}
+function isSegmentWatchMode(tokens) {
+  const unwrapped = unwrapSegmentCommand(tokens);
+  if (!unwrapped) return false;
+  const { head, args } = unwrapped;
+  let watchFlagState = "none";
+  let hasHelpOrVersion = false;
+  let hasVitestNonWatchFlag = false;
+  let sawDoubleDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i];
+    const val = tok.value;
+    if (val === "--" && !tok.wasFullyQuoted) {
+      sawDoubleDash = true;
+      continue;
+    }
+    if (sawDoubleDash) {
+      continue;
+    }
+    if (!tok.wasFullyQuoted) {
+      const lower = val.toLowerCase();
+      if (lower === "--help" || val === "-h" || lower === "--version") {
+        hasHelpOrVersion = true;
+      }
+      if (val === "-v" || val === "-V") {
+        hasVitestNonWatchFlag = true;
+      }
+      const runMatch = RUN_FLAG_RE.exec(val);
+      if (runMatch) {
+        const inlineVal = runMatch[1];
+        if (inlineVal === void 0) {
+          const next = args[i + 1];
+          const nextLower = next?.value.trim().toLowerCase();
+          if (nextLower !== void 0 && FALSE_FLAG_VALUES.has(nextLower)) {
+            i++;
+          } else {
+            hasVitestNonWatchFlag = true;
+          }
+        } else if (!FALSE_FLAG_VALUES.has(inlineVal.trim().toLowerCase())) {
+          hasVitestNonWatchFlag = true;
+        }
+        continue;
+      }
+    }
+    if (NO_WATCH_FLAG_RE.test(val)) {
+      watchFlagState = "off";
+      continue;
+    }
+    const longWatchMatch = LONG_WATCH_FLAG_RE.exec(val);
+    if (longWatchMatch) {
+      const inlineVal = longWatchMatch[1];
+      if (inlineVal !== void 0) {
+        if (FALSE_FLAG_VALUES.has(inlineVal.trim().toLowerCase())) {
+          watchFlagState = "off";
+        } else if (!tok.wasFullyQuoted) {
+          watchFlagState = "on";
+        }
+      } else {
+        const next = args[i + 1];
+        const nextLower = next?.value.trim().toLowerCase();
+        if (nextLower !== void 0 && FALSE_FLAG_VALUES.has(nextLower)) {
+          watchFlagState = "off";
+          i++;
+        } else if (!tok.wasFullyQuoted) {
+          watchFlagState = "on";
+        }
+      }
+      continue;
+    }
+    if (SHORT_W_WATCH_TOOLS.has(head) && !tok.wasFullyQuoted) {
+      const shortWMatch = SHORT_W_FLAG_RE.exec(val);
+      if (shortWMatch) {
+        const inlineVal = shortWMatch[1];
+        if (inlineVal !== void 0) {
+          if (FALSE_FLAG_VALUES.has(inlineVal.trim().toLowerCase())) {
+            watchFlagState = "off";
+          } else {
+            watchFlagState = "on";
+          }
+        } else {
+          const next = args[i + 1];
+          const nextLower = next?.value.trim().toLowerCase();
+          if (nextLower !== void 0 && FALSE_FLAG_VALUES.has(nextLower)) {
+            watchFlagState = "off";
+            i++;
+          } else {
+            watchFlagState = "on";
+          }
+        }
+      }
+    }
+  }
+  if (hasHelpOrVersion) return false;
+  if (head === "vitest" && hasVitestNonWatchFlag) return false;
+  if (watchFlagState === "on") return true;
+  if (ALWAYS_WATCH_TOOLS.has(head)) {
+    return watchFlagState !== "off";
+  }
+  if (head === "vitest") {
+    if (watchFlagState === "off") return false;
+    const subcmd = findFirstPositionalArg(args, VITEST_VALUE_FLAGS);
+    if (subcmd && VITEST_NON_WATCH_SUBCOMMANDS.has(subcmd.toLowerCase())) {
+      return false;
+    }
+    return true;
+  }
+  if (DEV_SUBCOMMAND_TOOLS.has(head)) {
+    const subcmd = findFirstPositionalArg(args);
+    return subcmd?.toLowerCase() === "dev";
+  }
+  if (WATCH_SUBCOMMAND_TOOLS.has(head)) {
+    const subcmd = findFirstPositionalArg(args, void 0, head === "cargo");
+    return subcmd?.toLowerCase() === "watch";
+  }
+  return false;
+}
+function detectWatchModeHint(command) {
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+  const unwrapped = unwrapTrivialWindowsPowerShellCommand(trimmed);
+  const effective = unwrapped !== trimmed ? unwrapped : extractExplicitWindowsPowerShellInvocation(trimmed)?.script ?? trimmed;
+  for (const segment of splitShellSegments(effective)) {
+    if (isSegmentWatchMode(segment)) {
+      return WATCH_MODE_TIMEOUT_HINT;
+    }
+  }
+  return null;
+}
+function buildNonInteractiveCheckEnv(baseEnv, platform = process.platform) {
+  const effectiveBase = baseEnv === void 0 || baseEnv === process.env ? buildSpawnEnv(process.env, platform) : baseEnv;
+  const result = { ...effectiveBase };
+  if (!hasDefinedEnvKey(effectiveBase, "CI", platform)) {
+    result.CI = "1";
+  }
+  return result;
+}
 var cachedRgAvailable = null;
 var cachedRgAvailableBin = null;
 var pendingRgProbe = null;
@@ -5779,14 +6330,15 @@ ${summaryLines.join("\n")}`;
     const maxVerifyChars = Number.isFinite(rawMaxVerifyChars) ? Math.max(300, Math.min(7500, Math.trunc(rawMaxVerifyChars))) : 4e3;
     const res = await runShellCommandAsync(verifySpec.command, {
       cwd: verifyCwd,
-      timeoutMs
+      timeoutMs,
+      env: buildNonInteractiveCheckEnv()
     });
     const status = res.timedOut ? "TIMEOUT" : res.error ? "ERROR" : res.exitCode === 0 ? "PASS" : `FAIL (${formatExitFailureLabel(res.exitCode, res.signal)})`;
     const verifyPrefix = `
 
 Verify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:
 `;
-    const preparedVerify = prepareCompactCommandOutput({
+    const rawPreparedVerify = prepareCompactCommandOutput({
       stdout: res.stdout,
       stderr: res.stderr,
       exitCode: res.exitCode,
@@ -5794,6 +6346,9 @@ Verify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:
       timedOut: res.timedOut,
       error: res.error
     });
+    const watchHint = res.timedOut ? detectWatchModeHint(verifySpec.command) : null;
+    const preparedVerify = watchHint ? { ...rawPreparedVerify, bodyText: `${rawPreparedVerify.bodyText}
+${watchHint}` } : rawPreparedVerify;
     const verifyScopedHeader = status === "PASS" ? header : `${header} [VERIFY ${status} \u2014 fix before proceeding]`;
     const verifyAppliedFull = `${verifyScopedHeader}
 ${summaryLines.join("\n")}`;
@@ -17944,6 +18499,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   const wallStart = performance.now();
   const deadline = wallStart + safeBudgetMs;
   const abortController = failFast ? new AbortController() : null;
+  const checkEnv = buildNonInteractiveCheckEnv();
   const outcomes = await mapWithConcurrency(
     normalized,
     concurrency,
@@ -17956,6 +18512,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
       const result = await runShellCommandAsync(spec.command, {
         cwd: spec.cwd,
         timeoutMs: Math.min(spec.timeoutMs, remainingMs),
+        env: checkEnv,
         ...abortController ? { signal: abortController.signal } : {}
       });
       if (result.aborted) {
@@ -18102,7 +18659,10 @@ $ ${echoCmd}
       normalizeTerminalOutput(result.stdout),
       normalizeTerminalOutput(result.stderr)
     ].filter(Boolean).join("\n");
-    const rawBody = result.error ? `spawn error: ${result.error}` : combined || "(no output)";
+    const baseBody = result.error ? `spawn error: ${result.error}` : combined || "(no output)";
+    const watchHint = result.timedOut ? detectWatchModeHint(spec.command) : null;
+    const rawBody = watchHint ? `${baseBody}
+${watchHint}` : baseBody;
     const fullBlock = `${fullPrefix}${rawBody}`;
     return {
       notRun: false,
@@ -18187,7 +18747,7 @@ $ ${echoCmd}
       const header = `${badgeLine}
 $ ${echoCmd}
 `;
-      const prepared = prepareCompactCommandOutput({
+      const rawPrepared = prepareCompactCommandOutput({
         stdout: result.stdout,
         stderr: result.stderr,
         exitCode: result.exitCode,
@@ -18195,6 +18755,9 @@ $ ${echoCmd}
         timedOut: result.timedOut,
         error: result.error
       });
+      const watchHint = result.timedOut ? detectWatchModeHint(spec.command) : null;
+      const prepared = watchHint ? { ...rawPrepared, bodyText: `${rawPrepared.bodyText}
+${watchHint}` } : rawPrepared;
       const pass1Ceiling = Math.max(maxChars, prepared.bodyText.length + 256);
       const pass1Meta = renderPreparedCompactCommandOutput(prepared, pass1Ceiling);
       compactFailPrepared.push({
@@ -21198,7 +21761,7 @@ function buildApplyEditsToolDefinition(compat) {
       required: ["path"]
     }
   };
-  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
+  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max, CI=1). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
   return {
     name: "apply_edits",
     description: preferStringEdits ? baseDesc : `${baseDesc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope.`,
@@ -21509,7 +22072,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "run_checks",
-        description: `Batch >=2 independent non-interactive shell commands concurrently (for 1 lightweight command, prefer run_command). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps all passing stdout. concurrency default 4; failFast aborts remaining cmds on first failure. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; unstarted cmds are marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+        description: `Batch >=2 independent non-interactive shell commands concurrently (for 1 lightweight command, prefer run_command). Defaults CI=1 when unset (override with empty CI=). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps all passing stdout. concurrency default 4; failFast aborts remaining cmds on first failure. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; unstarted cmds are marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
         inputSchema: {
           type: "object",
           properties: {

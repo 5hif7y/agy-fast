@@ -265,6 +265,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 ### 5. `run_checks` — ビルド・Lint・テスト・診断の並行ランナー
 - **1回の呼び出しで最大12コマンド：** 独立した非対話型シェルコマンドを、有界なワーカープール（`concurrency: 1..8`）で実行します。コマンドごとのタイムアウト（`1..150 s`、Antigravity の `180 s` MCP 上限の下で呼び出し予算 `150 s` を共有）、ANSI エスケープの除去、許可リスト登録済みバイナリ（`git`、`npm`、`node`、`rg`、`pytest`、`cargo` など）を包む自明な `powershell -Command "..."` ラッパーの透過的な Windows アンラップを行い、PowerShell のコールドスタートのオーバーヘッドを回避します（PowerShell のコマンドレット／エイリアスには触れません）。
 - **Head-Tail 適応型の出力モード：** `compact`（デフォルト）は、成功したコマンドを1行の要約に畳み、大きな失敗には **Head-Tail 折りたたみ** を使って、冒頭の根本原因エラーと末尾の要約／スタックの両方を `≤8.8 KB` インライン上限内に残します。`full` は診断用・監査用スクリプトのために stdout を保持し、上限に達した場合は Head-Tail 折りたたみを行います。
+- **非対話型の `CI=1` デフォルトとウォッチモードのタイムアウトヒント：** `run_checks` と `apply_edits(verify)` は `CI` が未設定のときにデフォルトで `CI=1` を注入し（Vitest/Jest などのランナーがウォッチモードに入らず正常終了するようにするため）、ウォッチ／開発サーバーコマンドがそれでもタイムアウトした場合はウォッチモードのヒントを出力します。`CI=1` はツールの挙動を変えることがあるため（CRA の警告エラー化、Playwright の `forbidOnly`/`retries`、`pnpm install --frozen-lockfile`、Jest スナップショットなど）、ローカルの非 CI 挙動が必要な場合は空の `CI=` で上書きしてください（POSIX は `CI= <cmd>`、`cmd.exe` は `set "CI=" && <cmd>`、PowerShell は `$env:CI=''; <cmd>`、または環境変数で `CI=""` を設定）。
 
 <details>
 <summary>バッチ化された MCP 呼び出しの例（JSON ペイロード）</summary>

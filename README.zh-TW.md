@@ -263,6 +263,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 ### 5. `run_checks` — 並行建置、規範檢查、測試與診斷執行器
 - **單次最多 12 條指令**：在受控的並行工作池（`concurrency: 1..8`）中並行執行獨立非互動指令，支援單條逾時強制終止（`1..150 s`，單次呼叫共享 `150 s` 預算以適配 Antigravity `180 s` MCP 上限）、ANSI 跳脫字元清理，並在 Windows 下自動透明解包針對白名單 CLI（`git`/`npm`/`node`/`rg`/`pytest`/`cargo` 等）的冗餘 `powershell -Command "..."` 包裝，免去 PowerShell 冷啟動開銷（PowerShell cmdlet、別名與管線完全原樣保留）。
 - **頭尾折疊（Head-Tail）雙輸出模式**：預設 `compact` 模式將通過項折疊為 1 行摘要、超長失敗日誌採用**頭尾折疊**（同時保留第一個根因錯誤與末尾測試彙總/堆疊尾部）；`full` 模式在 `≤8.8 KB` 預算內保留標準輸出，超限時同樣採用頭尾折疊。
+- **預設非互動 `CI=1` 與監聽模式逾時提示**：`run_checks` 與 `apply_edits(verify)` 在未設定 `CI` 時預設注入 `CI=1`（防止 Vitest/Jest 等工具卡在互動/監聽模式），若 watch 或開發伺服器指令仍逾時還會附加非監聽指令提示。如需關閉 CI 行為（例如 CRA 警告轉報錯、Playwright `forbidOnly`/`retries`、`pnpm install --frozen-lockfile` 或 Jest 快照更新），請明確覆寫為空 `CI=`（POSIX 用 `CI= <cmd>`，`cmd.exe` 用 `set "CI=" && <cmd>`，PowerShell 用 `$env:CI=''; <cmd>`，或在環境中設定 `CI=""`）。
 
 <details>
 <summary>批次 MCP 呼叫示例（JSON 參數）</summary>

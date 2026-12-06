@@ -404,6 +404,8 @@ describe("MCP Stdio Server end-to-end", () => {
       const applyTool = tools.find((t) => t.name === "apply_edits")!;
       assert.match(applyTool.description, /One edits entry per file/);
       assert.match(applyTool.description, /Omit line bounds for a unique target/);
+      assert.match(applyTool.description, /CI=1/);
+      assert.doesNotMatch(applyTool.description, /CI=0/);
       assert.deepEqual(
         (applyTool.inputSchema as { properties?: Record<string, unknown> }).properties?.diff,
         { type: "boolean" },
@@ -419,6 +421,9 @@ describe("MCP Stdio Server end-to-end", () => {
       const runChecksTool = tools.find((t) => t.name === "run_checks")!;
       assert.match(runChecksTool.description, /1-line pass summary/i);
       assert.match(runChecksTool.description, /failFast/i);
+      assert.match(runChecksTool.description, /CI=1/);
+      assert.match(runChecksTool.description, /empty CI=/);
+      assert.doesNotMatch(runChecksTool.description, /CI=0/);
       assert.doesNotMatch(runChecksTool.description, /hides pass logs/i);
       assert.deepEqual(
         (runChecksTool.inputSchema as { properties?: Record<string, unknown> }).properties

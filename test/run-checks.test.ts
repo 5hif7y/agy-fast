@@ -6,10 +6,13 @@ import { describe, it } from "node:test";
 import { decodeStringifiedCommandSpec, runChecks } from "../src/tools/run-checks.js";
 import { hydrateErrorContext } from "../src/utils/error-hydrate.js";
 import {
+  WATCH_MODE_TIMEOUT_HINT,
   buildEnrichedPath,
+  buildNonInteractiveCheckEnv,
   buildPowerShellUtf8Command,
   buildSpawnEnv,
   decodeProcessOutput,
+  detectWatchModeHint,
   execBinaryAsync,
   extractExplicitWindowsPowerShellInvocation,
   findBinaryInPathSync,
@@ -2841,6 +2844,407 @@ describe("run_checks", () => {
       }
     } finally {
       resetRipgrepCache();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("defaults CI=1 when unset, composes with buildSpawnEnv for GUI PATH enrichment, and preserves explicit CI overrides", async () => {
+    const base: NodeJS.ProcessEnv = { CUSTOM_VAR: "keep" };
+    const defaulted = buildNonInteractiveCheckEnv(base);
+    assert.equal(defaulted.CUSTOM_VAR, "keep");
+    assert.equal(defaulted.CI, "1");
+    assert.equal(base.CI, undefined);
+
+    assert.equal(buildNonInteractiveCheckEnv({ CI: undefined }).CI, "1");
+    assert.equal(buildNonInteractiveCheckEnv({ CI: "" }).CI, "");
+    assert.equal(buildNonInteractiveCheckEnv({ CI: "0" }).CI, "0");
+    assert.equal(buildNonInteractiveCheckEnv({ CI: "false" }).CI, "false");
+    assert.equal(buildNonInteractiveCheckEnv({ CI: "custom" }).CI, "custom");
+
+    for (const platform of ["linux", "darwin", "win32"] as const) {
+      assert.equal(buildNonInteractiveCheckEnv({ CI: "" }, platform).CI, "");
+      assert.equal(buildNonInteractiveCheckEnv({ CI: "0" }, platform).CI, "0");
+    }
+
+    // POSIX is case-sensitive: lowercase `ci` must NOT suppress `CI=1`
+    for (const posixPlatform of ["linux", "darwin"] as const) {
+      const posixLower = buildNonInteractiveCheckEnv({ ci: "0" }, posixPlatform);
+      assert.equal(posixLower.ci, "0");
+      assert.equal(posixLower.CI, "1");
+    }
+
+    // Windows is case-insensitive: lowercase `ci` (including empty string) suppresses `CI=1`
+    const winLowerZero = buildNonInteractiveCheckEnv({ ci: "0" }, "win32");
+    assert.equal(winLowerZero.ci, "0");
+    assert.equal(winLowerZero.CI, undefined);
+
+    const winLowerEmpty = buildNonInteractiveCheckEnv({ ci: "" }, "win32");
+    assert.equal(winLowerEmpty.ci, "");
+    assert.equal(winLowerEmpty.CI, undefined);
+
+    const winLowerUndef = buildNonInteractiveCheckEnv({ ci: undefined }, "win32");
+    assert.equal(winLowerUndef.CI, "1");
+
+    // Verify composition with buildSpawnEnv (#33/#159): no-arg / process.env calls set CI=1
+    // AND still enrich stripped GUI PATH, while preserving explicit empty CI="" override.
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-check-env-path-"));
+    const minimalDir = path.join(tmp, "minimal-bin");
+    const fakeHome = path.join(tmp, "home");
+    const localBin = path.join(fakeHome, ".local", "bin");
+    await fs.mkdir(minimalDir, { recursive: true });
+    await fs.mkdir(localBin, { recursive: true });
+
+    const savedPathEntries = Object.keys(process.env)
+      .filter((k) => k.toUpperCase() === "PATH")
+      .map((k) => [k, process.env[k]] as const);
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    const prevCI = process.env.CI;
+    try {
+      for (const [k] of savedPathEntries) delete process.env[k];
+      process.env.PATH = minimalDir;
+      process.env.HOME = fakeHome;
+      process.env.USERPROFILE = fakeHome;
+      delete process.env.CI;
+      resetEnrichedPathCache();
+
+      const delim = process.platform === "win32" ? ";" : ":";
+      const guiCheckEnv = buildNonInteractiveCheckEnv();
+      assert.equal(guiCheckEnv.CI, "1");
+      const guiPathParts = (guiCheckEnv.PATH || guiCheckEnv.Path || "").split(delim);
+      assert.ok(
+        guiPathParts.includes(path.dirname(process.execPath)),
+        "Expected buildNonInteractiveCheckEnv() to enrich stripped GUI PATH via buildSpawnEnv",
+      );
+      if (process.platform !== "win32") {
+        assert.ok(
+          guiPathParts.includes(localBin),
+          "Expected buildNonInteractiveCheckEnv() to include HOME/.local/bin",
+        );
+        try {
+          if ((await fs.stat("/opt/homebrew/bin")).isDirectory()) {
+            assert.ok(
+              guiPathParts.includes("/opt/homebrew/bin"),
+              "Expected buildNonInteractiveCheckEnv() to include /opt/homebrew/bin when present",
+            );
+          }
+        } catch {
+          // /opt/homebrew/bin not present on this host
+        }
+      }
+
+      // Explicit empty CI="" is preserved AND PATH is still enriched
+      process.env.CI = "";
+      const emptyCiGuiEnv = buildNonInteractiveCheckEnv();
+      assert.equal(emptyCiGuiEnv.CI, "");
+      const emptyCiPathParts = (emptyCiGuiEnv.PATH || emptyCiGuiEnv.Path || "").split(delim);
+      assert.ok(
+        emptyCiPathParts.includes(path.dirname(process.execPath)),
+        "Expected buildNonInteractiveCheckEnv() with CI='' to still enrich PATH",
+      );
+      if (process.platform !== "win32") {
+        assert.ok(emptyCiPathParts.includes(localBin));
+      }
+
+      // Passing process.env explicitly also composes with buildSpawnEnv
+      const explicitProcessEnv = buildNonInteractiveCheckEnv(process.env);
+      assert.equal(explicitProcessEnv.CI, "");
+      assert.ok(
+        (explicitProcessEnv.PATH || explicitProcessEnv.Path || "")
+          .split(delim)
+          .includes(path.dirname(process.execPath)),
+      );
+
+      // Isolated custom baseEnv keeps PATH untouched while defaulting CI=1
+      const isolatedEmpty = buildNonInteractiveCheckEnv({ PATH: "" });
+      assert.equal(isolatedEmpty.PATH, "");
+      assert.equal(isolatedEmpty.CI, "1");
+
+      const isolatedCustom = buildNonInteractiveCheckEnv({
+        PATH: minimalDir,
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+      });
+      assert.equal(isolatedCustom.PATH, minimalDir);
+      assert.equal(isolatedCustom.CI, "1");
+
+      // End-to-end runChecks: default CI=1 + enriched PATH + explicit CI overrides
+      delete process.env.CI;
+      const defaultRes = await runChecks({
+        outputMode: "full",
+        commands: [
+          {
+            name: "ci-default",
+            command: `${nodeBin} -e "console.log('CI=' + process.env.CI + '|HAS_NODE_DIR=' + (process.env.PATH || process.env.Path || '').includes(require('node:path').dirname(process.execPath)))"`,
+          },
+        ],
+      });
+      assert.equal(defaultRes.isError, false);
+      assert.match(defaultRes.text, /CI=1\|HAS_NODE_DIR=true/);
+
+      process.env.CI = "";
+      const emptyRes = await runChecks({
+        outputMode: "full",
+        commands: [
+          {
+            name: "ci-empty",
+            command: `${nodeBin} -e "console.log('CI=' + JSON.stringify(process.env.CI))"`,
+          },
+        ],
+      });
+      assert.equal(emptyRes.isError, false);
+      assert.match(emptyRes.text, /CI=""/);
+
+      process.env.CI = "custom";
+      const explicitRes = await runChecks({
+        outputMode: "full",
+        commands: [
+          {
+            name: "ci-explicit",
+            command: `${nodeBin} -e "console.log('CI=' + process.env.CI)"`,
+          },
+        ],
+      });
+      assert.equal(explicitRes.isError, false);
+      assert.match(explicitRes.text, /CI=custom/);
+    } finally {
+      for (const k of Object.keys(process.env)) {
+        if (k.toUpperCase() === "PATH") delete process.env[k];
+      }
+      for (const [k, v] of savedPathEntries) {
+        if (v !== undefined) process.env[k] = v;
+      }
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+      if (prevCI === undefined) delete process.env.CI;
+      else process.env.CI = prevCI;
+      resetEnrichedPathCache();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("detects watch/dev-server commands accurately without false positives and emits a timeout hint in compact and full modes", async () => {
+    for (const watchCmd of [
+      "vitest",
+      "vitest && echo run",
+      "npx vitest",
+      "npx vitest src/a.test.ts",
+      "pnpm exec vitest",
+      "pnpm dlx vitest",
+      "yarn vitest",
+      "yarn dlx vitest",
+      "bunx vitest",
+      "bun x vitest",
+      "npm exec -- vitest",
+      "./node_modules/.bin/vitest",
+      ".\\node_modules\\.bin\\vitest.cmd",
+      "CI= vitest",
+      "CI=0 vitest",
+      "jest --watch",
+      "jest --watchAll",
+      "tsc -w",
+      "tsc --watch",
+      "esbuild src/index.ts --watch",
+      "echo ok && tsc -w",
+      "echo ok; vitest",
+      "false || tsc -w",
+      "vitest | cat",
+      "echo ok\nvitest",
+      "webpack --watch",
+      "webpack -w",
+      "webpack --watch-files src/",
+      "rollup -w",
+      "vite build -w",
+      "swc src -d dist -w",
+      "mocha -w",
+      "sass -w src:dist",
+      "tailwindcss -w",
+      "vite dev",
+      "next dev",
+      "nuxt dev",
+      "astro dev",
+      "remix dev",
+      "nodemon src/index.ts",
+      "nodemon -V src/index.ts",
+      "cargo watch -x test",
+      "cargo +nightly watch -x test",
+      "pytest-watch",
+      "ptw",
+      "tsx watch src/server.ts",
+      `${nodeBin} script.js --watch`,
+      // Windows PowerShell wrappers unwrapped before watch-mode detection
+      'pwsh -c "tsc -w"',
+      'powershell -Command "vitest"',
+      'powershell.exe -NoProfile -Command "npx vitest"',
+      'pwsh -NoLogo -NoProfile -NonInteractive -c "jest --watch"',
+      'pwsh -c "vite dev"',
+      `powershell -Command "$env:CI=''; vitest"`,
+    ]) {
+      assert.equal(
+        detectWatchModeHint(watchCmd),
+        WATCH_MODE_TIMEOUT_HINT,
+        `expected watch hint for: ${watchCmd}`,
+      );
+    }
+
+    for (const nonWatchCmd of [
+      // Flags after `--` are positional arguments / search patterns, NOT watch flags
+      "rg -- --watch src/",
+      "git grep -- --watch",
+      "vitest run -- --watch",
+      "tsc -- -w",
+      `${nodeBin} -e "setTimeout(()=>{}, 5000)" -- --watch`,
+      // Vitest `--run` / `-v` disable watch mode even when `--watch` is present
+      "vitest --watch --run",
+      "vitest --run --watch",
+      "vitest -v --watch",
+      // PowerShell-wrapped non-watch commands must not produce false positives
+      'pwsh -c "rg -- --watch src/"',
+      'pwsh -c "vitest --watch --run"',
+      'pwsh -c "tsc --noEmit"',
+      'powershell -Command "Get-ChildItem | Select-Object -First 5"',
+      // Jest -w is --maxWorkers, NOT --watch
+      "jest -w 2",
+      "jest --ci -w 50%",
+      "npx jest -w 4",
+      "yarn jest -w 2",
+      // Shell operators isolate segments so `-w` on later non-watch tools does not leak
+      "tsc --noEmit && git diff -w",
+      "tsc --noEmit && rg -w foo src/",
+      "tsc --noEmit; grep -w foo src/",
+      // Negated / false values including quoted forms
+      "tsc -w=false",
+      "tsc -w=0",
+      'tsc -w="false"',
+      "tsc -w='0'",
+      "tsc -w false",
+      "vitest --watch=false",
+      'vitest --watch="false"',
+      "vitest --watch='false'",
+      "vitest --watch=0",
+      'vitest --watch="0"',
+      "vitest --watch='0'",
+      "vitest --watch false",
+      "vitest --no-watch",
+      "jest --watch=false",
+      "jest --watchAll=false",
+      'jest --watchAll="false"',
+      "jest --no-watch",
+      // `vitest` in arguments, paths, or script names (not command-head)
+      "eslint vitest.config.ts",
+      "tsc --noEmit vitest.config.ts",
+      "cd /tmp/vitest-demo && cargo build",
+      "npm run test:vitest",
+      "pnpm run test:vitest",
+      "yarn run test:vitest",
+      'echo "vitest && tsc -w"',
+      "echo 'vitest' && cargo test",
+      // Non-watch vitest subcommands and flags
+      "vitest typecheck",
+      "vitest list",
+      "vitest run",
+      "vitest bench",
+      "vitest related src/index.ts",
+      "npx vitest --run",
+      "pnpm exec vitest run",
+      "./node_modules/.bin/vitest typecheck",
+      "vitest -c vitest.config.ts run",
+      "vitest --version",
+      "vitest -v",
+      "vitest --help",
+      "vitest -h",
+      // Other non-watch tools
+      "prettier -w src/",
+      "npm -w packages/a run build",
+      "pnpm -w test",
+      "npm test",
+      "tsc --noEmit",
+      "rg -w foo src/",
+      `${nodeBin} -e "setTimeout(()=>{}, 5000)"`,
+    ]) {
+      assert.equal(
+        detectWatchModeHint(nonWatchCmd),
+        null,
+        `expected no watch hint for: ${nonWatchCmd}`,
+      );
+    }
+
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-watch-hint-"));
+    try {
+      const hangScript = path.join(tmp, "hang.js");
+      await fs.writeFile(hangScript, "setTimeout(() => {}, 5000);\n", "utf8");
+      const hangScriptArg = JSON.stringify(hangScript);
+
+      const compactRes = await runChecks(
+        {
+          outputMode: "compact",
+          timeoutSec: 5,
+          commands: [
+            {
+              name: "watch-hang",
+              command: `${nodeBin} ${hangScriptArg} --watch`,
+            },
+          ],
+        },
+        400,
+      );
+      assert.equal(compactRes.isError, false);
+      assert.match(compactRes.text, /TIMEOUT/);
+      assert.ok(compactRes.text.includes(WATCH_MODE_TIMEOUT_HINT));
+
+      const fullRes = await runChecks(
+        {
+          outputMode: "full",
+          timeoutSec: 5,
+          commands: [
+            {
+              name: "watch-hang-full",
+              command: `${nodeBin} ${hangScriptArg} --watch`,
+            },
+          ],
+        },
+        400,
+      );
+      assert.equal(fullRes.isError, false);
+      assert.match(fullRes.text, /TIMEOUT/);
+      assert.ok(fullRes.text.includes(WATCH_MODE_TIMEOUT_HINT));
+
+      const afterDoubleDashRes = await runChecks(
+        {
+          outputMode: "compact",
+          timeoutSec: 5,
+          commands: [
+            {
+              name: "after-double-dash",
+              command: `${nodeBin} ${hangScriptArg} -- --watch`,
+            },
+          ],
+        },
+        400,
+      );
+      assert.equal(afterDoubleDashRes.isError, false);
+      assert.match(afterDoubleDashRes.text, /TIMEOUT/);
+      assert.ok(!afterDoubleDashRes.text.includes(WATCH_MODE_TIMEOUT_HINT));
+
+      const normalRes = await runChecks(
+        {
+          outputMode: "compact",
+          timeoutSec: 5,
+          commands: [
+            {
+              name: "plain-hang",
+              command: `${nodeBin} ${hangScriptArg}`,
+            },
+          ],
+        },
+        400,
+      );
+      assert.equal(normalRes.isError, false);
+      assert.match(normalRes.text, /TIMEOUT/);
+      assert.ok(!normalRes.text.includes(WATCH_MODE_TIMEOUT_HINT));
+    } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });

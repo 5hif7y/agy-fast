@@ -10,7 +10,12 @@ import {
   type CorruptedItem,
 } from "../utils/arg-validation.js";
 import { hydrateErrorContext } from "../utils/error-hydrate.js";
-import { MCP_CALL_BUDGET_SEC, runShellCommandAsync } from "../utils/exec-utils.js";
+import {
+  MCP_CALL_BUDGET_SEC,
+  buildNonInteractiveCheckEnv,
+  detectWatchModeHint,
+  runShellCommandAsync,
+} from "../utils/exec-utils.js";
 import {
   NonUtf8FileError,
   detectUtf16Bom,
@@ -2828,6 +2833,7 @@ export async function runApplyEdits(
     const res = await runShellCommandAsync(verifySpec.command, {
       cwd: verifyCwd,
       timeoutMs,
+      env: buildNonInteractiveCheckEnv(),
     });
 
     const status = res.timedOut
@@ -2838,7 +2844,7 @@ export async function runApplyEdits(
           ? "PASS"
           : `FAIL (${formatExitFailureLabel(res.exitCode, res.signal)})`;
     const verifyPrefix = `\n\nVerify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:\n`;
-    const preparedVerify = prepareCompactCommandOutput({
+    const rawPreparedVerify = prepareCompactCommandOutput({
       stdout: res.stdout,
       stderr: res.stderr,
       exitCode: res.exitCode,
@@ -2846,6 +2852,10 @@ export async function runApplyEdits(
       timedOut: res.timedOut,
       error: res.error,
     });
+    const watchHint = res.timedOut ? detectWatchModeHint(verifySpec.command) : null;
+    const preparedVerify = watchHint
+      ? { ...rawPreparedVerify, bodyText: `${rawPreparedVerify.bodyText}\n${watchHint}` }
+      : rawPreparedVerify;
 
     // Surface verify failures on the very first line so models skimming the
     // header never miss a broken post-edit check.

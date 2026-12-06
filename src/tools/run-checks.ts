@@ -9,7 +9,13 @@ import {
   type CorruptedItem,
 } from "../utils/arg-validation.js";
 import { hydrateErrorContext } from "../utils/error-hydrate.js";
-import { MCP_CALL_BUDGET_SEC, runShellCommandAsync, type ExecResult } from "../utils/exec-utils.js";
+import {
+  MCP_CALL_BUDGET_SEC,
+  buildNonInteractiveCheckEnv,
+  detectWatchModeHint,
+  runShellCommandAsync,
+  type ExecResult,
+} from "../utils/exec-utils.js";
 import { resolvePath } from "../utils/fs-utils.js";
 import {
   DEFAULT_INLINE_MAX_BYTES,
@@ -435,6 +441,7 @@ export async function runChecks(
   const wallStart = performance.now();
   const deadline = wallStart + safeBudgetMs;
   const abortController = failFast ? new AbortController() : null;
+  const checkEnv = buildNonInteractiveCheckEnv();
   const outcomes = await mapWithConcurrency<NormalizedCommand, CheckRunOutcome>(
     normalized,
     concurrency,
@@ -448,6 +455,7 @@ export async function runChecks(
       const result = await runShellCommandAsync(spec.command, {
         cwd: spec.cwd,
         timeoutMs: Math.min(spec.timeoutMs, remainingMs),
+        env: checkEnv,
         ...(abortController ? { signal: abortController.signal } : {}),
       });
       if (result.aborted) {
@@ -621,9 +629,11 @@ export async function runChecks(
           ]
             .filter(Boolean)
             .join("\n");
-          const rawBody = result.error
+          const baseBody = result.error
             ? `spawn error: ${result.error}`
             : combined || "(no output)";
+          const watchHint = result.timedOut ? detectWatchModeHint(spec.command) : null;
+          const rawBody = watchHint ? `${baseBody}\n${watchHint}` : baseBody;
           const fullBlock = `${fullPrefix}${rawBody}`;
           return {
             notRun: false as const,
@@ -737,7 +747,7 @@ export async function runChecks(
       const header = `${badgeLine}\n$ ${echoCmd}\n`;
 
       // Prepare & fold ONCE per failing command to measure true folded size
-      const prepared = prepareCompactCommandOutput({
+      const rawPrepared = prepareCompactCommandOutput({
         stdout: result.stdout,
         stderr: result.stderr,
         exitCode: result.exitCode,
@@ -745,6 +755,10 @@ export async function runChecks(
         timedOut: result.timedOut,
         error: result.error,
       });
+      const watchHint = result.timedOut ? detectWatchModeHint(spec.command) : null;
+      const prepared = watchHint
+        ? { ...rawPrepared, bodyText: `${rawPrepared.bodyText}\n${watchHint}` }
+        : rawPrepared;
       const pass1Ceiling = Math.max(maxChars, prepared.bodyText.length + 256);
       const pass1Meta = renderPreparedCompactCommandOutput(prepared, pass1Ceiling);
       compactFailPrepared.push({
