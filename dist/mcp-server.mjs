@@ -3312,8 +3312,20 @@ var SPILL_DEFAULT_MIN_BODY_CHARS = 400;
 var SPILL_DEFAULT_MIN_BODY_BYTES = 400;
 var SPILL_HARD_MIN_CONTENT_BYTES = 120;
 var SPILL_MAX_FOOTER_SHARE = 0.35;
+var SPILL_CONFIG_MAX_BYTES = 64 * 1024;
 var SPILL_FILENAME_RE = /^spill-\d+-[a-z0-9_-]+-[0-9a-f]+\.txt$/;
 var DISABLED_VALUES = /* @__PURE__ */ new Set(["0", "off", "false", "no"]);
+var ENABLED_VALUES = /* @__PURE__ */ new Set(["1", "on", "true", "yes"]);
+function parseSpillConfigValue(val) {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const normalized = val.trim().toLowerCase();
+    if (!normalized) return null;
+    if (DISABLED_VALUES.has(normalized)) return false;
+    if (ENABLED_VALUES.has(normalized)) return true;
+  }
+  return null;
+}
 function getEnvValue(env, key, platform = process.platform) {
   const direct = env[key];
   if (direct !== void 0) return direct;
@@ -3327,8 +3339,8 @@ function getEnvValue(env, key, platform = process.platform) {
 }
 function isSpillEnabled(env = process.env, platform = process.platform) {
   const raw = getEnvValue(env, "AGY_FAST_SPILL", platform)?.trim().toLowerCase();
-  if (!raw) return true;
-  return !DISABLED_VALUES.has(raw);
+  if (raw) return !DISABLED_VALUES.has(raw);
+  return readSpillConfigEnabled(env, platform);
 }
 function getPrivateHomeDir(env = process.env, platform = process.platform) {
   if (platform === "win32") {
@@ -3354,23 +3366,7 @@ function getPrivateHomeDir(env = process.env, platform = process.platform) {
 function hasUnsafeControlChars(p) {
   return p.includes("\n") || p.includes("\r") || p.includes("\0");
 }
-function resolveSpillPaths(env = process.env, platform = process.platform) {
-  const customCache = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
-  if (customCache) {
-    if (hasUnsafeControlChars(customCache)) return null;
-    const cacheDir2 = path4.resolve(customCache);
-    const spillDir2 = path4.join(cacheDir2, "spills");
-    return { cacheDir: cacheDir2, spillDir: spillDir2, strictDirs: [cacheDir2, spillDir2] };
-  }
-  const geminiHome = getEnvValue(env, "GEMINI_HOME", platform)?.trim();
-  if (geminiHome) {
-    if (hasUnsafeControlChars(geminiHome)) return null;
-    const base2 = path4.resolve(geminiHome);
-    const cacheParent2 = path4.join(base2, "cache");
-    const cacheDir2 = path4.join(cacheParent2, "agy-fast");
-    const spillDir2 = path4.join(cacheDir2, "spills");
-    return { cacheDir: cacheDir2, spillDir: spillDir2, strictDirs: [base2, cacheParent2, cacheDir2, spillDir2] };
-  }
+function resolveDefaultSpillPaths(env = process.env, platform = process.platform) {
   const home = getPrivateHomeDir(env, platform);
   if (!home || hasUnsafeControlChars(home)) return null;
   const base = path4.join(path4.resolve(home), ".gemini");
@@ -3378,6 +3374,25 @@ function resolveSpillPaths(env = process.env, platform = process.platform) {
   const cacheDir = path4.join(cacheParent, "agy-fast");
   const spillDir = path4.join(cacheDir, "spills");
   return { cacheDir, spillDir, strictDirs: [cacheParent, cacheDir, spillDir] };
+}
+function resolveSpillPaths(env = process.env, platform = process.platform) {
+  const customCache = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
+  if (customCache) {
+    if (hasUnsafeControlChars(customCache)) return null;
+    const cacheDir = path4.resolve(customCache);
+    const spillDir = path4.join(cacheDir, "spills");
+    return { cacheDir, spillDir, strictDirs: [cacheDir, spillDir] };
+  }
+  const geminiHome = getEnvValue(env, "GEMINI_HOME", platform)?.trim();
+  if (geminiHome) {
+    if (hasUnsafeControlChars(geminiHome)) return null;
+    const base = path4.resolve(geminiHome);
+    const cacheParent = path4.join(base, "cache");
+    const cacheDir = path4.join(cacheParent, "agy-fast");
+    const spillDir = path4.join(cacheDir, "spills");
+    return { cacheDir, spillDir, strictDirs: [base, cacheParent, cacheDir, spillDir] };
+  }
+  return resolveDefaultSpillPaths(env, platform);
 }
 function formatSpillByteSize(bytes) {
   const safe = Number.isFinite(bytes) && bytes > 0 ? Math.trunc(bytes) : 0;
@@ -3431,6 +3446,92 @@ function verifyRealDir(dirPath, platform, checkOwner) {
   } catch {
     return false;
   }
+}
+function readSafeSpillFlagFromCacheDir(cacheDir, strictDirs, platform) {
+  for (const dir of strictDirs) {
+    if (!verifyRealDir(dir, platform, true)) return null;
+  }
+  let realCacheDir;
+  try {
+    realCacheDir = fs4.realpathSync(cacheDir);
+  } catch {
+    return null;
+  }
+  if (!verifyRealDir(realCacheDir, platform, true)) return null;
+  const configPath = path4.join(realCacheDir, "config.json");
+  let st;
+  try {
+    st = fs4.lstatSync(configPath);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isFile() || !isOwnedByCurrentUser(st, platform)) {
+    return null;
+  }
+  if (st.size > SPILL_CONFIG_MAX_BYTES) return null;
+  let fd;
+  try {
+    const noFollow = platform !== "win32" && typeof fs4.constants.O_NOFOLLOW === "number" ? fs4.constants.O_NOFOLLOW : 0;
+    fd = fs4.openSync(configPath, fs4.constants.O_RDONLY | noFollow);
+    const fdStat = fs4.fstatSync(fd);
+    if (!fdStat.isFile() || !isOwnedByCurrentUser(fdStat, platform) || fdStat.size > SPILL_CONFIG_MAX_BYTES) {
+      return null;
+    }
+    const chunks = [];
+    const scratch = Buffer.allocUnsafe(4096);
+    let total = 0;
+    while (true) {
+      const n = fs4.readSync(fd, scratch, 0, scratch.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > SPILL_CONFIG_MAX_BYTES) return null;
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    const raw = Buffer.concat(chunks, total).toString("utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    return parseSpillConfigValue(parsed.spill);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== void 0) {
+      try {
+        fs4.closeSync(fd);
+      } catch {
+      }
+    }
+  }
+}
+function readSpillConfigEnabled(env, platform) {
+  const paths = resolveSpillPaths(env, platform);
+  if (!paths) return true;
+  const primaryFlag = readSafeSpillFlagFromCacheDir(
+    paths.cacheDir,
+    paths.strictDirs.slice(0, -1),
+    platform
+  );
+  if (primaryFlag !== null) return primaryFlag;
+  const hasCustomCache = Boolean(getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim());
+  const hasGeminiHome = Boolean(getEnvValue(env, "GEMINI_HOME", platform)?.trim());
+  if (!hasCustomCache && hasGeminiHome) {
+    const canonicalPaths = resolveDefaultSpillPaths(env, platform);
+    if (canonicalPaths) {
+      const caseInsensitive = platform === "win32" || platform === "darwin";
+      const canonicalKey = caseInsensitive ? canonicalPaths.cacheDir.toLowerCase() : canonicalPaths.cacheDir;
+      const primaryKey = caseInsensitive ? paths.cacheDir.toLowerCase() : paths.cacheDir;
+      if (canonicalKey !== primaryKey) {
+        const fallbackFlag = readSafeSpillFlagFromCacheDir(
+          canonicalPaths.cacheDir,
+          canonicalPaths.strictDirs.slice(0, -1),
+          platform
+        );
+        if (fallbackFlag !== null) return fallbackFlag;
+      }
+    }
+  }
+  return true;
 }
 function ensureSafeSpillDir(paths, platform) {
   const { cacheDir, spillDir, strictDirs } = paths;

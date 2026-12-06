@@ -200,6 +200,31 @@ test("explicit and installed shell invocations forward mcp and mcp-config withou
     });
     assert.equal(profileValueMatchesSubcmd.status, 0, profileValueMatchesSubcmd.stderr);
     assert.deepEqual(JSON.parse(profileValueMatchesSubcmd.stdout), ["install", "--profile", "doctor"]);
+
+    // --spill consumes its value accurately for subcommand detection
+    const spillBeforeSubcmd = spawnSync("sh", [localShell, "--spill", "off", "config"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(spillBeforeSubcmd.status, 0, spillBeforeSubcmd.stderr);
+    assert.deepEqual(JSON.parse(spillBeforeSubcmd.stdout), ["--spill", "off", "config"]);
+
+    const spillEqualsBeforeSubcmd = spawnSync("sh", [localShell, "--spill=off", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(spillEqualsBeforeSubcmd.status, 0, spillEqualsBeforeSubcmd.stderr);
+    assert.deepEqual(JSON.parse(spillEqualsBeforeSubcmd.stdout), ["--spill=off", "doctor"]);
+
+    const spillInstallDefault = spawnSync("sh", [localShell, "--spill", "off"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(spillInstallDefault.status, 0, spillInstallDefault.stderr);
+    assert.deepEqual(JSON.parse(spillInstallDefault.stdout), ["install", "--spill", "off"]);
   });
 });
 
