@@ -391,6 +391,57 @@ function nearestExistingDirSync(targetPath: string): string | null {
   return null;
 }
 
+const PROJECT_ROOT_MANIFESTS = [
+  "package.json",
+  "pyproject.toml",
+  "Cargo.toml",
+  "go.mod",
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "composer.json",
+  "Gemfile",
+  "Package.swift",
+  "CMakeLists.txt",
+  "Makefile",
+  ".hg",
+  ".svn",
+];
+
+function inferProjectRootSync(
+  targetPath: string,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  const startDir = nearestExistingDirSync(targetPath);
+  if (!startDir) return null;
+
+  let cur = startDir;
+  let nearestManifestDir: string | null = null;
+  for (let depth = 0; depth < 32; depth++) {
+    if (detectNonWorkspaceCwd(env, cur) !== null) break;
+    try {
+      if (fs.existsSync(path.join(cur, ".git"))) {
+        return cur;
+      }
+      if (!nearestManifestDir) {
+        for (const manifest of PROJECT_ROOT_MANIFESTS) {
+          if (fs.existsSync(path.join(cur, manifest))) {
+            nearestManifestDir = cur;
+            break;
+          }
+        }
+      }
+    } catch {
+      // Ignore inaccessible ancestor directories
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+
+  return nearestManifestDir ?? startDir;
+}
+
 /**
  * When a host omits MCP roots/list and starts the server in a non-workspace directory
  * (plugin dir / $HOME / root), allow omitting `cwd` ONLY if every target path in the call
@@ -399,8 +450,10 @@ function nearestExistingDirSync(targetPath: string): string | null {
 function inferCwdFromExplicitAbsoluteTargets(
   toolName: AgyFastToolName,
   args: Record<string, unknown>,
+  env: NodeJS.ProcessEnv,
 ): string | null {
   const absTargets: string[] = [];
+  const relatedRootTargets: string[] = [];
   if (toolName === "quick_outline") {
     const rawPaths =
       args.paths !== undefined
@@ -492,9 +545,20 @@ function inferCwdFromExplicitAbsoluteTargets(
     if (!queries || queries.length === 0) return null;
     for (const q of queries) {
       if (!q || typeof q !== "object" || Array.isArray(q)) return null;
-      const p = (q as Record<string, unknown>).path;
-      if (typeof p !== "string" || !isFullAbsolutePath(p.trim())) return null;
-      absTargets.push(p.trim());
+      const qObj = q as Record<string, unknown>;
+      const hasExplicitPath = typeof qObj.path === "string" && qObj.path.trim().length > 0;
+      if (hasExplicitPath) {
+        const p = (qObj.path as string).trim();
+        if (!isFullAbsolutePath(p)) return null;
+        absTargets.push(p);
+      } else if (qObj.type === "related") {
+        const pat = qObj.pattern;
+        if (typeof pat !== "string" || !isFullAbsolutePath(pat.trim())) return null;
+        relatedRootTargets.push(pat.trim());
+        absTargets.push(pat.trim());
+      } else {
+        return null;
+      }
     }
   } else if (toolName === "run_checks") {
     const commands = parseMaybeArrayForCwdCheck(args.commands, false);
@@ -507,6 +571,10 @@ function inferCwdFromExplicitAbsoluteTargets(
     }
   }
 
+  for (const target of relatedRootTargets) {
+    const root = inferProjectRootSync(target, env);
+    if (root) return root;
+  }
   if (absTargets.length === 0) return null;
   for (const target of absTargets) {
     const dir = nearestExistingDirSync(target);
@@ -643,7 +711,7 @@ export function createAgyFastServer(
         scriptPluginRoot,
       );
       if (pluginFallbackDir) {
-        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args);
+        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args, env);
         if (inferred) {
           return {
             ok: true,
@@ -657,7 +725,7 @@ export function createAgyFastServer(
       }
       const nonWorkspace = detectNonWorkspaceCwd(env, getProcessCwd());
       if (nonWorkspace) {
-        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args);
+        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args, env);
         if (inferred) {
           return {
             ok: true,
@@ -743,7 +811,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Parallel search: literal text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. Absolute cwd if no roots/list (Desktop 2.0 Hub). path rel/abs file/dir; glob filters text/regex; fileType lang/ext (text/regex/fuzzy). multiline spans lines (dot too); count/file=lines or multiline occurrences. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B UTF-8 max); glob sortBy=path (mtime newest).",
+        "Parallel search: text, regex, symbol (def-first), related (imports/tests/git co-change), fuzzy, glob (*/{a,b}, no |), read-only git. enclosing=true expands fn/class (prefer over high contextLines). Absolute cwd if no roots/list. path rel/abs; glob/fileType; multiline spans lines. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B max); glob sortBy=path.",
       inputSchema: {
         type: "object",
         properties: {
@@ -757,7 +825,7 @@ export function createAgyFastServer(
               properties: {
                 type: {
                   type: "string",
-                  enum: ["text", "regex", "glob", "fuzzy", "git"],
+                  enum: ["text", "regex", "glob", "fuzzy", "git", "symbol", "related"],
                 },
                 pattern: { type: "string" },
                 path: { type: "string" },
@@ -772,6 +840,7 @@ export function createAgyFastServer(
                 caseSensitive: { type: "boolean" },
                 contextLines: { type: "integer", minimum: 0, maximum: 10 },
                 maxResults: { type: "integer", minimum: 1, maximum: 200 },
+                enclosing: { type: "boolean" },
               },
               required: ["type", "pattern"],
             },

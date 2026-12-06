@@ -14,6 +14,13 @@ import {
 import { isRipgrepAvailable } from "../src/utils/exec-utils.js";
 import { globToRegExp, resolvePath, walkFiles } from "../src/utils/fs-utils.js";
 import { fuzzyScorePath, rankFuzzyPaths } from "../src/utils/fuzzy-match.js";
+import {
+  buildEnclosingSection,
+  MAX_ENCLOSING_CONCURRENCY,
+  MAX_ENCLOSING_FILES,
+  stripCommentsPreservingStrings,
+} from "../src/utils/smart-search.js";
+import { extractSymbols } from "../src/tools/outliners/index.js";
 
 describe("batch_search", () => {
   let tmpDir: string;
@@ -2181,6 +2188,573 @@ describe("batch_search", () => {
       }
     } finally {
       await fs.rm(tightDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports type: 'symbol' with 4-tier bucket ranking, word boundaries, tight-budget folding, and 200-match cap 0-definitions hint", async () => {
+    const symDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-symbol-"));
+    const capDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-symbol-cap-"));
+    try {
+      await fs.mkdir(path.join(symDir, "tests"), { recursive: true });
+      await fs.mkdir(path.join(symDir, "src"), { recursive: true });
+
+      // 12 comment hits in an alphabetically early file (including a commented-out definition!)
+      const commentLines = [
+        "// export function calcScore(x: number) { return x; }",
+        ...Array.from({ length: 11 }, (_, i) => `// comment ${i + 1}: calcScore should handle edge case ${i + 1}`),
+        "export const calcScoreExtended = 99;", // must NOT match word-boundary symbol 'calcScore'
+      ];
+      await fs.writeFile(path.join(symDir, "a_comments.ts"), `${commentLines.join("\n")}\n`, "utf8");
+
+      // 10 test hits in tests/ directory
+      const testLines = [
+        'import { calcScore } from "../src/z_core.js";',
+        ...Array.from({ length: 9 }, (_, i) => `  assert.equal(calcScore(${i}), ${i});`),
+      ];
+      await fs.writeFile(path.join(symDir, "tests", "a_score.test.ts"), `${testLines.join("\n")}\n`, "utf8");
+
+      // Production exports/imports, usage, and definition in alphabetically late files
+      await fs.writeFile(
+        path.join(symDir, "src", "m_index.ts"),
+        [
+          'import { calcScore } from "./z_core.js";',
+          "export { calcScore };",
+          "export function runAll() { return calcScore(42); }",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(symDir, "src", "z_core.ts"),
+        [
+          "export async function calcScore(n: number) {",
+          "  return n * 2;",
+          "}",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      // Multi-language definitions (Python, Go, Rust, Java)
+      await fs.writeFile(path.join(symDir, "src", "z_py.py"), "def calcScore(n):\n    return n\n", "utf8");
+      await fs.writeFile(path.join(symDir, "src", "z_go.go"), "func calcScore(n int) int { return n }\n", "utf8");
+      await fs.writeFile(path.join(symDir, "src", "z_rs.rs"), "pub fn calcScore(n: i32) -> i32 { n }\n", "utf8");
+      await fs.writeFile(path.join(symDir, "src", "ZJava.java"), "public static int calcScore(int n) { return n; }\n", "utf8");
+      // Non-word symbol literal fallback
+      await fs.writeFile(
+        path.join(symDir, "src", "store.ts"),
+        "export const $store = { ok: true };\nconst x = $store.ok;\n",
+        "utf8",
+      );
+
+      // Fixture for 200-match cap with 0 definitions (225 usages across 5 early files, definition hidden past cap in z_def.ts)
+      for (let f = 0; f < 5; f++) {
+        const lines = Array.from({ length: 45 }, (_, i) => `  const r_${i} = cappedSymbol(${i});`);
+        await fs.writeFile(
+          path.join(capDir, `a_use_${f}.ts`),
+          `export function batch${f}() {\n${lines.join("\n")}\n}\n`,
+          "utf8",
+        );
+      }
+      await fs.writeFile(
+        path.join(capDir, "z_def.ts"),
+        "export function cappedSymbol(n: number) {\n  return n + 1;\n}\n",
+        "utf8",
+      );
+
+      for (const forceNodeFallback of [false, true]) {
+        const fullRes = await runBatchSearch(
+          {
+            cwd: symDir,
+            queries: [
+              { type: "symbol", pattern: "calcScore" },
+              { type: "symbol", pattern: "calcScore", outputMode: "count", fileType: "ts" },
+              { type: "symbol", pattern: "$store", path: "src/store.ts" },
+              { type: "symbol", pattern: "   " },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(fullRes.isError, false);
+        const sections = fullRes.text.split("\n\n");
+        const s0 = sections[0]!;
+        const defIdx = s0.indexOf("[definitions]");
+        const impIdx = s0.indexOf("[exports/imports]");
+        const useIdx = s0.indexOf("[usages]");
+        const tstIdx = s0.indexOf("[tests/comments]");
+        assert.ok(defIdx !== -1 && impIdx > defIdx && useIdx > impIdx && tstIdx > useIdx, s0);
+        const defBlock = s0.slice(defIdx, impIdx);
+        assert.match(defBlock, /src\/z_core\.ts\n  1: export async function calcScore/);
+        assert.match(defBlock, /src\/z_py\.py\n  1: def calcScore/);
+        assert.match(defBlock, /src\/z_go\.go\n  1: func calcScore/);
+        assert.match(defBlock, /src\/z_rs\.rs\n  1: pub fn calcScore/);
+        assert.match(defBlock, /src\/ZJava\.java\n  1: public static int calcScore/);
+        assert.doesNotMatch(s0, /calcScoreExtended/);
+        assert.doesNotMatch(defBlock, /a_comments\.ts/);
+        assert.doesNotMatch(s0, /200-match cap reached/);
+        assert.match(sections[1]!, /src\/z_core\.ts: 1 matching lines/);
+        assert.match(sections[2]!, /\[definitions\]/);
+        assert.match(sections[2]!, /1: export const \$store/);
+        assert.match(sections[3]!, /ERROR:.*non-empty identifier/);
+
+        // Tight maxChars: definitions STILL rank first while 15+ test/comment hits fold cleanly
+        const tightRes = await runBatchSearch(
+          {
+            cwd: symDir,
+            maxChars: 550,
+            queries: [{ type: "symbol", pattern: "calcScore", fileType: "ts" }],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(tightRes.isError, false);
+        assert.ok(tightRes.text.length <= 550, `Got ${tightRes.text.length} chars:\n${tightRes.text}`);
+        assert.ok(Buffer.byteLength(tightRes.text, "utf8") <= 8_800);
+        assert.match(tightRes.text, /\[definitions\]/);
+        assert.match(tightRes.text, /src\/z_core\.ts\n  1: export async function calcScore/);
+        assert.match(tightRes.text, /\+\d+ hits in tests\/comments/);
+
+        // Audit fix #2: hitting 200-match cap with 0 definitions emits explicit narrowing hint
+        // in both plain symbol search and symbol + enclosing mode; narrowing path finds def without hint.
+        const capRes = await runBatchSearch(
+          {
+            cwd: capDir,
+            queries: [
+              { type: "symbol", pattern: "cappedSymbol" },
+              { type: "symbol", pattern: "cappedSymbol", enclosing: true },
+              { type: "symbol", pattern: "cappedSymbol", path: "z_def.ts" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(capRes.isError, false);
+        const capSecs = capRes.text.split("\n\n");
+        assert.match(
+          capSecs[0]!,
+          /\[note: 200-match cap reached with 0 definitions found — narrow path\/glob to locate definitions\]/,
+        );
+        assert.doesNotMatch(capSecs[0]!, /\[definitions\]/);
+        assert.match(
+          capSecs[1]!,
+          /\[note: 200-match cap reached with 0 definitions found — narrow path\/glob to locate definitions\]/,
+        );
+        assert.match(capSecs[2]!, /\[definitions\]/);
+        assert.match(capSecs[2]!, /export function cappedSymbol/);
+        assert.doesNotMatch(capSecs[2]!, /200-match cap reached/);
+      }
+    } finally {
+      await fs.rm(symDir, { recursive: true, force: true });
+      await fs.rm(capDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports enclosing: true with <=40-line expansion, >40-line compaction, bounded file cap/concurrency, deduplication, and strict budgets", async () => {
+    const encDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-enclosing-"));
+    const manyDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-enclosing-cap-"));
+    try {
+      const smallFn = [
+        "export function smallHelper(x: number): number {",
+        "  const doubled = x * 2;",
+        "  const first = MAGIC_CALL(doubled);",
+        "  const mid = first + 1;",
+        "  const second = MAGIC_CALL(mid);",
+        "  return second;",
+        "}",
+      ];
+      const bigBody = Array.from({ length: 56 }, (_, i) => {
+        const lineNum = i + 2;
+        if (lineNum === 30) return "  const hitOne = BIG_NEEDLE('a');";
+        if (lineNum === 32) return "  const hitTwo = BIG_NEEDLE('b');";
+        return `  const step_${lineNum} = ${lineNum};`;
+      });
+      const bigFn = [
+        "export function bigProcessor(",
+        "  input: string,",
+        ") {",
+        ...bigBody,
+        "  return input;",
+        "}",
+      ];
+      await fs.writeFile(
+        path.join(encDir, "mod.ts"),
+        [...smallFn, "", ...bigFn].join("\n") + "\n",
+        "utf8",
+      );
+
+      for (const forceNodeFallback of [false, true]) {
+        const res = await runBatchSearch(
+          {
+            cwd: encDir,
+            queries: [
+              { type: "text", pattern: "MAGIC_CALL", enclosing: true },
+              { type: "regex", pattern: "BIG_NEEDLE\\('[ab]'\\)", enclosing: true },
+              { type: "symbol", pattern: "MAGIC_CALL", enclosing: true },
+              { type: "text", pattern: "MAGIC_CALL", enclosing: "yes" as unknown as boolean },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(res.isError, false);
+        assert.ok(Buffer.byteLength(res.text, "utf8") <= 8_800);
+        const sections = res.text.split("\n\n");
+
+        const s0 = sections[0]!;
+        assert.equal((s0.match(/\[function smallHelper L1-L7\]/g) ?? []).length, 1, s0);
+        assert.match(s0, /  1: export function smallHelper/);
+        assert.match(s0, /> 3:   const first = MAGIC_CALL\(doubled\);/);
+        assert.match(s0, /> 5:   const second = MAGIC_CALL\(mid\);/);
+        assert.match(s0, /  7: \}/);
+
+        const s1 = sections[1]!;
+        assert.equal((s1.match(/\[function bigProcessor L9-L69\]/g) ?? []).length, 1, s1);
+        assert.match(s1, /  9: export function bigProcessor\(/);
+        assert.match(s1, /  10:   input: string,/);
+        assert.match(s1, /  11: \) \{/);
+        assert.match(s1, /\n  \.\.\.\n/);
+        assert.match(s1, /> 40:   const hitOne = BIG_NEEDLE\('a'\);/);
+        assert.match(s1, /> 42:   const hitTwo = BIG_NEEDLE\('b'\);/);
+        assert.match(s1, /  37:   const step_27 = 27;/);
+        assert.match(s1, /  45:   const step_35 = 35;/);
+        assert.doesNotMatch(s1, /step_15/);
+        assert.doesNotMatch(s1, /step_50/);
+
+        assert.match(sections[2]!, /\[usages\]/);
+        assert.equal((sections[2]!.match(/\[function smallHelper L1-L7\]/g) ?? []).length, 1);
+        assert.match(sections[3]!, /ERROR:.*enclosing must be a boolean/);
+      }
+
+      // Tight maxChars compliance with enclosing: true
+      const tight = await runBatchSearch({
+        cwd: encDir,
+        maxChars: 500,
+        queries: [{ type: "regex", pattern: "MAGIC_CALL|BIG_NEEDLE", enclosing: true }],
+      });
+      assert.equal(tight.isError, false);
+      assert.ok(tight.text.length <= 500, `Expected <= 500 chars, got ${tight.text.length}`);
+      assert.ok(Buffer.byteLength(tight.text, "utf8") <= 8_800);
+
+      // Audit fix #1: bounded enclosing file cap (MAX_ENCLOSING_FILES=20) & bounded concurrency (<=6)
+      // plus symbolMode definition-priority ordering before capping.
+      const matchedFiles: Array<{ file: string; lines: Array<{ lineNumber: number; text: string; isMatch: boolean }> }> = [];
+      for (let i = 0; i < 24; i++) {
+        const rel = `a_${String(i).padStart(2, "0")}.test.ts`;
+        const hitLine = `  return boundedSym(${i});`;
+        await fs.writeFile(
+          path.join(manyDir, rel),
+          `export function testCase${i}() {\n${hitLine}\n}\n`,
+          "utf8",
+        );
+        matchedFiles.push({ file: rel, lines: [{ lineNumber: 2, text: hitLine, isMatch: true }] });
+      }
+      const defLine = "export function boundedSym(n: number) {";
+      await fs.writeFile(
+        path.join(manyDir, "z_prod.ts"),
+        `${defLine}\n  return n * 3;\n}\n`,
+        "utf8",
+      );
+      matchedFiles.push({ file: "z_prod.ts", lines: [{ lineNumber: 1, text: defLine, isMatch: true }] });
+
+      type ReadFileFn = (...args: unknown[]) => Promise<unknown>;
+      const origReadFile = fs.readFile as ReadFileFn;
+      let inFlight = 0;
+      let peakInFlight = 0;
+      let readCount = 0;
+      let extractCalls = 0;
+      const extractedFiles: string[] = [];
+
+      (fs as unknown as { readFile: ReadFileFn }).readFile = async (...args: unknown[]) => {
+        readCount += 1;
+        inFlight += 1;
+        if (inFlight > peakInFlight) peakInFlight = inFlight;
+        try {
+          await new Promise((r) => setTimeout(r, 8));
+          return await origReadFile(...args);
+        } finally {
+          inFlight -= 1;
+        }
+      };
+
+      try {
+        const plainBounded = await buildEnclosingSection({
+          header: "## Query 1 [text] boundedSym",
+          baseCwd: manyDir,
+          files: matchedFiles,
+          extractSymbols: (fp, content) => {
+            extractCalls += 1;
+            extractedFiles.push(path.basename(fp));
+            return extractSymbols(fp, content);
+          },
+          scanTruncated: false,
+        });
+        assert.equal(readCount, MAX_ENCLOSING_FILES);
+        assert.equal(extractCalls, MAX_ENCLOSING_FILES);
+        assert.ok(
+          peakInFlight <= MAX_ENCLOSING_CONCURRENCY,
+          `Expected peak concurrency <= ${MAX_ENCLOSING_CONCURRENCY}, got ${peakInFlight}`,
+        );
+        assert.match(plainBounded.text, /enclosing expanded for 20 of 25 matched files/);
+
+        // Symbol mode prioritizes z_prod.ts (definition) before capping to 20 files!
+        readCount = 0;
+        inFlight = 0;
+        peakInFlight = 0;
+        extractCalls = 0;
+        extractedFiles.length = 0;
+        const symBounded = await buildEnclosingSection({
+          header: "## Query 1 [symbol] boundedSym",
+          baseCwd: manyDir,
+          files: matchedFiles,
+          extractSymbols: (fp, content) => {
+            extractCalls += 1;
+            extractedFiles.push(path.basename(fp));
+            return extractSymbols(fp, content);
+          },
+          symbolMode: { symbol: "boundedSym", caseSensitive: true, maxResults: 40 },
+          scanTruncated: false,
+        });
+        assert.equal(readCount, MAX_ENCLOSING_FILES);
+        assert.equal(extractCalls, MAX_ENCLOSING_FILES);
+        assert.ok(peakInFlight <= MAX_ENCLOSING_CONCURRENCY);
+        assert.ok(
+          extractedFiles.includes("z_prod.ts"),
+          `Expected z_prod.ts to be prioritized for enclosing inspection, got: ${extractedFiles.join(", ")}`,
+        );
+        assert.match(symBounded.text, /\[definitions\]\nz_prod\.ts\n  \[function boundedSym L1-L3\]/);
+        assert.match(symBounded.text, /enclosing expanded for 20 of 25 matched files/);
+      } finally {
+        (fs as unknown as { readFile: ReadFileFn }).readFile = origReadFile;
+      }
+    } finally {
+      await fs.rm(encDir, { recursive: true, force: true });
+      await fs.rm(manyDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports type: 'related' for ESM .js->.ts imports, reverse importers, test files, git co-change, and string-aware comment stripping", async () => {
+    // Audit fix #3 unit check: stripCommentsPreservingStrings keeps `"/*"`/`"*/"` inside strings, templates, regexes, and `// /*`
+    const trickySource = [
+      'const globA = "src/*";',
+      'import { a } from "./a.js";',
+      'const globB = "*/dist";',
+      "const sqA = 'pkg/*';",
+      "const b = require('./b');",
+      "const sqB = '*/out';",
+      "const tplA = `head /* ${fn('/*')} `;",
+      'import "./c.js";',
+      "const tplB = `*/`;",
+      "const re = /foo\\/*/g;",
+      'import { d } from "./d.js";',
+      'const reEnd = "*/";',
+      "// /*",
+      'import { e } from "./e.js";',
+      "// */",
+      '/* import { fakeBlock } from "./fake_block.js"; */',
+      '// import { fakeLine } from "./fake_line.js";',
+    ].join("\n");
+    const stripped = stripCommentsPreservingStrings(trickySource);
+    for (const keep of ["./a.js", "./b", "./c.js", "./d.js", "./e.js"]) {
+      assert.ok(stripped.includes(keep), `Expected ${keep} to survive comment stripping:\n${stripped}`);
+    }
+    assert.ok(!stripped.includes("./fake_block.js"), `Block-commented import should be stripped:\n${stripped}`);
+    assert.ok(!stripped.includes("./fake_line.js"), `Line-commented import should be stripped:\n${stripped}`);
+
+    const relDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-related-"));
+    const nonGitDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-related-nogit-"));
+    try {
+      await fs.mkdir(path.join(relDir, "src", "core"), { recursive: true });
+      await fs.mkdir(path.join(relDir, "src", "sub"), { recursive: true });
+      await fs.mkdir(path.join(relDir, "src", "other"), { recursive: true });
+      await fs.mkdir(path.join(relDir, "src", "core", "__tests__"), { recursive: true });
+      await fs.mkdir(path.join(relDir, "test"), { recursive: true });
+      await fs.mkdir(path.join(relDir, "tests"), { recursive: true });
+
+      // Outgoing targets (including files referenced between `"/*"` and `"*/"` string literals)
+      await fs.writeFile(path.join(relDir, "src", "core", "helper.ts"), "export const h = 1;\n", "utf8");
+      await fs.writeFile(path.join(relDir, "src", "core", "after_glob.ts"), "export const g = 2;\n", "utf8");
+      await fs.writeFile(path.join(relDir, "src", "core", "side_effect.ts"), "export const se = 3;\n", "utf8");
+      await fs.writeFile(path.join(relDir, "src", "core", "commented_out.ts"), "export const fake = 0;\n", "utf8");
+      await fs.writeFile(path.join(relDir, "src", "sub", "index.ts"), "export const s = 2;\n", "utf8");
+      await fs.writeFile(path.join(relDir, "src", "core", "legacy.cjs"), "module.exports = { ok: true };\n", "utf8");
+
+      // Target file using TS ESM .js->.ts import, directory index import, CJS require,
+      // string literals containing `"/*"` / `"*/"`, side-effect import on line >1, and real commented import
+      await fs.writeFile(
+        path.join(relDir, "src", "core", "engine.ts"),
+        [
+          'const GLOB_PREFIX = "src/*";',
+          'import { h } from "./helper.js";',
+          'import { g } from "./after_glob.js";',
+          'import "./side_effect.js";',
+          'const GLOB_SUFFIX = "*/dist";',
+          '/* import { fake } from "./commented_out.js"; */',
+          'import { s } from "../sub";',
+          'const leg = require("./legacy");',
+          "export function runEngine() { return GLOB_PREFIX.length + GLOB_SUFFIX.length + h + g + s + (leg.ok ? 1 : 0); }",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      // Reverse importers (single-line + multi-line), plus a same-stem false positive in another dir
+      await fs.writeFile(path.join(relDir, "src", "other", "engine.ts"), "export const fake = true;\n", "utf8");
+      await fs.writeFile(
+        path.join(relDir, "src", "app.ts"),
+        [
+          "import {",
+          "  runEngine,",
+          '} from "./core/engine.js";',
+          "export const main = () => runEngine();",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(relDir, "src", "unrelated.ts"),
+        [
+          'import { fake } from "./other/engine.js";',
+          'import { runEngine } from "external-engine-pkg";',
+          '// import { runEngine } from "./core/engine.js";',
+          "export const u = fake ? runEngine : null;",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      // Matching test files across conventions
+      await fs.writeFile(
+        path.join(relDir, "test", "engine.test.ts"),
+        'import { runEngine } from "../src/core/engine.js";\nconsole.log(runEngine());\n',
+        "utf8",
+      );
+      await fs.writeFile(path.join(relDir, "src", "core", "engine.spec.ts"), "export const spec = true;\n", "utf8");
+      await fs.writeFile(path.join(relDir, "src", "core", "__tests__", "engine.ts"), "export const dunder = true;\n", "utf8");
+
+      // Python & Go test discovery + Python relative import fixture
+      await fs.writeFile(path.join(relDir, "src", "py_mod.py"), "from .py_dep import val\n", "utf8");
+      await fs.writeFile(path.join(relDir, "src", "py_dep.py"), "val = 1\n", "utf8");
+      await fs.writeFile(path.join(relDir, "tests", "test_py_mod.py"), "def test_ok(): pass\n", "utf8");
+      await fs.writeFile(path.join(relDir, "src", "calc.go"), "package src\n", "utf8");
+      await fs.writeFile(path.join(relDir, "src", "calc_test.go"), "package src\n", "utf8");
+
+      // Co-changed config + deleted historical file + generated dist/lockfile noise in isolated git repo
+      await fs.mkdir(path.join(relDir, "dist"), { recursive: true });
+      await fs.writeFile(path.join(relDir, "src", "config.ts"), "export const v = 1;\n", "utf8");
+      await fs.writeFile(path.join(relDir, "src", "deleted.ts"), "export const old = 1;\n", "utf8");
+      await fs.writeFile(path.join(relDir, "dist", "bundle.mjs"), "export const b = 1;\n", "utf8");
+      await fs.writeFile(path.join(relDir, "package-lock.json"), '{"lockfileVersion":3}\n', "utf8");
+
+      execFileSync("git", ["init", "-q"], { cwd: relDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: relDir });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: relDir });
+      execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: relDir });
+      execFileSync("git", ["add", "."], { cwd: relDir });
+      execFileSync("git", ["commit", "-q", "-m", "c1"], { cwd: relDir });
+
+      await fs.appendFile(path.join(relDir, "src", "core", "engine.ts"), "// v2\n");
+      await fs.appendFile(path.join(relDir, "src", "config.ts"), "// v2\n");
+      await fs.appendFile(path.join(relDir, "src", "deleted.ts"), "// v2\n");
+      await fs.appendFile(path.join(relDir, "dist", "bundle.mjs"), "// v2\n");
+      await fs.appendFile(path.join(relDir, "package-lock.json"), " \n");
+      execFileSync(
+        "git",
+        ["add", "src/core/engine.ts", "src/config.ts", "src/deleted.ts", "dist/bundle.mjs", "package-lock.json"],
+        { cwd: relDir },
+      );
+      execFileSync("git", ["commit", "-q", "-m", "c2"], { cwd: relDir });
+
+      await fs.appendFile(path.join(relDir, "src", "core", "engine.ts"), "// v3\n");
+      await fs.appendFile(path.join(relDir, "src", "config.ts"), "// v3\n");
+      await fs.appendFile(path.join(relDir, "dist", "bundle.mjs"), "// v3\n");
+      await fs.appendFile(path.join(relDir, "package-lock.json"), " \n");
+      await fs.rm(path.join(relDir, "src", "deleted.ts"));
+      execFileSync("git", ["add", "-A"], { cwd: relDir });
+      execFileSync("git", ["commit", "-q", "-m", "c3"], { cwd: relDir });
+
+      for (const forceNodeFallback of [false, true]) {
+        const res = await runBatchSearch(
+          {
+            cwd: relDir,
+            queries: [
+              { type: "related", pattern: "src/core/engine.ts" },
+              { type: "related", pattern: "src/py_mod.py" },
+              { type: "related", pattern: "src/calc.go" },
+              { type: "related", pattern: "src/missing.ts" },
+              { type: "related", pattern: "src/core" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(res.isError, false);
+        assert.ok(Buffer.byteLength(res.text, "utf8") <= 8_800);
+        const sections = res.text.split("\n\n");
+        const s0 = sections[0]!;
+
+        // Imports (including imports sandwiched between "/*" and "*/" strings, excluding commented_out.ts)
+        const importsBlock = s0.slice(s0.indexOf("Imports:"), s0.indexOf("Imported by:"));
+        assert.match(importsBlock, /src\/core\/helper\.ts/);
+        assert.match(importsBlock, /src\/core\/after_glob\.ts/);
+        assert.match(importsBlock, /src\/core\/side_effect\.ts/);
+        assert.match(importsBlock, /src\/sub\/index\.ts/);
+        assert.match(importsBlock, /src\/core\/legacy\.cjs/);
+        assert.doesNotMatch(importsBlock, /commented_out\.ts/);
+
+        // Imported by: includes app.ts and test/engine.test.ts, excludes self & unrelated.ts
+        const impByBlock = s0.slice(s0.indexOf("Imported by:"), s0.indexOf("Tests:"));
+        assert.match(impByBlock, /src\/app\.ts/);
+        assert.match(impByBlock, /test\/engine\.test\.ts/);
+        assert.doesNotMatch(impByBlock, /src\/unrelated\.ts/);
+        assert.doesNotMatch(impByBlock, /src\/core\/engine\.ts/);
+
+        // Tests
+        const testsBlock = s0.slice(s0.indexOf("Tests:"), s0.indexOf("Git co-change:"));
+        assert.match(testsBlock, /test\/engine\.test\.ts/);
+        assert.match(testsBlock, /src\/core\/engine\.spec\.ts/);
+        assert.match(testsBlock, /src\/core\/__tests__\/engine\.ts/);
+
+        // Git co-change: config.ts co-changed in all 3 commits (3/3); deleted.ts, dist/, and lockfile noise omitted
+        const gitBlock = s0.slice(s0.indexOf("Git co-change:"));
+        assert.match(gitBlock, /src\/config\.ts \(3\/3\)/);
+        assert.doesNotMatch(gitBlock, /deleted\.ts/);
+        assert.doesNotMatch(gitBlock, /src\/core\/engine\.ts/);
+        assert.doesNotMatch(gitBlock, /dist\/bundle\.mjs/);
+        assert.doesNotMatch(gitBlock, /package-lock\.json/);
+
+        // Python relative import + test_<stem>.py and Go <stem>_test.go
+        assert.match(sections[1]!, /Imports:\n  src\/py_dep\.py/);
+        assert.match(sections[1]!, /Tests:\n  tests\/test_py_mod\.py/);
+        assert.match(sections[2]!, /Tests:\n  src\/calc_test\.go/);
+
+        // Clean error handling for missing file and directory
+        assert.match(sections[3]!, /ERROR:.*does not exist/);
+        assert.match(sections[4]!, /ERROR:.*directory/);
+      }
+
+      // Non-git directory fails open silently; absolute path inside cwd works; outside cwd rejected; tight budget keeps all 4 headings
+      await fs.writeFile(path.join(nonGitDir, "solo.ts"), "export const x = 1;\n", "utf8");
+      const extraRes = await runBatchSearch({
+        cwd: nonGitDir,
+        queries: [
+          { type: "related", pattern: "solo.ts" },
+          { type: "related", pattern: path.join(nonGitDir, "solo.ts") },
+          { type: "related", pattern: "../outside.ts" },
+        ],
+      });
+      assert.equal(extraRes.isError, false);
+      const extraSecs = extraRes.text.split("\n\n");
+      assert.doesNotMatch(extraSecs[0]!, /ERROR:/);
+      assert.match(extraSecs[0]!, /Git co-change: \(none\)/);
+      assert.doesNotMatch(extraSecs[1]!, /ERROR:/);
+      assert.match(extraSecs[1]!, /Imports: \(none\)/);
+      assert.match(extraSecs[2]!, /ERROR:.*outside cwd|ERROR:.*inside cwd/);
+
+      const tightRel = await runBatchSearch({
+        cwd: relDir,
+        maxChars: 500,
+        queries: [{ type: "related", pattern: "src/core/engine.ts" }],
+      });
+      assert.equal(tightRel.isError, false);
+      assert.ok(tightRel.text.length <= 500, `Got ${tightRel.text.length} chars`);
+      assert.ok(Buffer.byteLength(tightRel.text, "utf8") <= 8_800);
+      assert.match(tightRel.text, /Imports:/);
+      assert.match(tightRel.text, /Imported by:/);
+      assert.match(tightRel.text, /Tests:/);
+      assert.match(tightRel.text, /Git co-change:/);
+    } finally {
+      await fs.rm(relDir, { recursive: true, force: true });
+      await fs.rm(nonGitDir, { recursive: true, force: true });
     }
   });
 });

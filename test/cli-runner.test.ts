@@ -492,12 +492,15 @@ describe("agy-fast --cli direct runner", () => {
 
     // 3. Unknown search flag surfaces valid search flags in 1-line hint
     const badSearchFlag = await runCliSubprocess(
-      ["search", "--symbol", "add"],
+      ["search", "--bogus-flag", "add"],
       { cwd: tmpDir },
     );
     assert.equal(badSearchFlag.code, 1);
-    assert.match(badSearchFlag.stderr, /Unknown option '--symbol' for 'batch_search'/);
-    assert.match(badSearchFlag.stderr, /Valid flags:.*--text.*--query.*--path.*--paths.*--ignore-case/);
+    assert.match(badSearchFlag.stderr, /Unknown option '--bogus-flag' for 'batch_search'/);
+    assert.match(
+      badSearchFlag.stderr,
+      /Valid flags:.*--text.*--symbol.*--related.*--query.*--path.*--paths.*--ignore-case.*--enclosing/,
+    );
 
     // 4. Duplicate --file / --from-file and JSON + shorthand/positional mixing fail fast
     const dupFileRes = await runCliSubprocess(
@@ -1092,5 +1095,76 @@ describe("agy-fast --cli direct runner", () => {
       }),
       true,
     );
+  });
+
+  it("supports --symbol/-s, --related, and --enclosing on --cli search cleanly alongside --cli slice --symbol/-s", async () => {
+    // 1. search --enclosing --symbol <id> + --related <file>
+    const resSearch = await runCliSubprocess(
+      ["search", "--enclosing", "--symbol", "multiply", "--related", "src/math.ts"],
+      { cwd: tmpDir },
+    );
+    assert.equal(resSearch.code, 0, resSearch.stderr);
+    assert.match(resSearch.stdout, /Query 1 \[symbol\] multiply/);
+    assert.match(resSearch.stdout, /\[definitions\]/);
+    assert.match(resSearch.stdout, /\[function multiply L\d+-L\d+\]/);
+    assert.match(resSearch.stdout, /Query 2 \[related\] src\/math\.ts/);
+    assert.match(resSearch.stdout, /Imports:/);
+
+    // 2. search -s <id> and --type=symbol / --type=related + --symbol=<id> / --related=<file>
+    const shortSearch = await runCliSubprocess(
+      ["search", "-s", "multiply", "--related=src/math.ts"],
+      { cwd: tmpDir },
+    );
+    assert.equal(shortSearch.code, 0, shortSearch.stderr);
+    assert.match(shortSearch.stdout, /Query 1 \[symbol\] multiply/);
+    assert.match(shortSearch.stdout, /Query 2 \[related\] src\/math\.ts/);
+
+    const typeSearch = await runCliSubprocess(
+      ["search", "--type", "symbol", "--pattern", "multiply", "--type=related", "src/math.ts"],
+      { cwd: tmpDir },
+    );
+    assert.equal(typeSearch.code, 0, typeSearch.stderr);
+    assert.match(typeSearch.stdout, /Query 1 \[symbol\] multiply/);
+    assert.match(typeSearch.stdout, /Query 2 \[related\] src\/math\.ts/);
+
+    // 3. #105 slice --symbol <path::sym> and -s <path::sym> continue working 100% independently
+    const sliceLong = await runCliSubprocess(
+      ["slice", "--symbol", "src/math.ts::multiply"],
+      { cwd: tmpDir },
+    );
+    assert.equal(sliceLong.code, 0, sliceLong.stderr);
+    assert.match(sliceLong.stdout, /## Symbols: src\/math\.ts/);
+    assert.match(sliceLong.stdout, /--- \[function\] multiply/);
+
+    const sliceShort = await runCliSubprocess(
+      ["slice", "-s", "src/math.ts::multiply"],
+      { cwd: tmpDir },
+    );
+    assert.equal(sliceShort.code, 0, sliceShort.stderr);
+    assert.match(sliceShort.stdout, /--- \[function\] multiply/);
+
+    // 4. Error exit codes for invalid symbol/related/enclosing inputs
+    const missingRelated = await runCliSubprocess(
+      ["search", "--related", "src/does-not-exist.ts"],
+      { cwd: tmpDir },
+    );
+    assert.equal(missingRelated.code, 1);
+    assert.match(missingRelated.stdout, /ERROR:.*does not exist/);
+
+    const badEnclosingGit = await runCliSubprocess(
+      ["search", "--json", JSON.stringify({ queries: [{ type: "git", pattern: "status", enclosing: "yes" }] })],
+      { cwd: tmpDir },
+    );
+    assert.equal(badEnclosingGit.code, 1);
+    assert.match(badEnclosingGit.stdout, /ERROR:.*enclosing must be a boolean/);
+
+    // 5. --help clearly documents BOTH search (--symbol/--related/--enclosing) and slice (--symbol)
+    const helpRes = await runCliSubprocess(["--help"], { cwd: tmpDir });
+    assert.equal(helpRes.code, 0, helpRes.stderr);
+    assert.match(helpRes.stdout, /slice.*--symbol <path::sym>/);
+    assert.match(helpRes.stdout, /search.*--symbol <id>.*--related <file>/);
+    assert.match(helpRes.stdout, /--type text\|regex\|symbol\|related\|glob\|fuzzy\|git/);
+    assert.match(helpRes.stdout, /--enclosing/);
+    assert.match(helpRes.stdout, /--context <0\.\.10>/);
   });
 });

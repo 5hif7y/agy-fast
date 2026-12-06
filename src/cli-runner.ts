@@ -61,9 +61,9 @@ export function formatCliUsage(): string {
     "Commands (aliases):",
     "  outline | quick_outline <file...> [--cwd <dir>] [--max-chars <N>]",
     "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
-    "  search  | batch_search  [--text <p>] [--regex <p>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
-    "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
-    "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>]",
+    "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
+    "                          [--pattern|--query <p>] [--type text|regex|symbol|related|glob|fuzzy|git]",
+    "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>] [--enclosing]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
     "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
@@ -229,6 +229,7 @@ interface SearchQueryModifiers {
   maxResults?: number;
   caseSensitive?: boolean;
   multiline?: boolean;
+  enclosing?: boolean;
 }
 
 function applySearchModifiers(
@@ -258,6 +259,9 @@ function applySearchModifiers(
     ...(mods.multiline !== undefined && q.multiline === undefined
       ? { multiline: mods.multiline }
       : {}),
+    ...(mods.enclosing !== undefined && q.enclosing === undefined
+      ? { enclosing: mods.enclosing }
+      : {}),
   };
 }
 
@@ -267,6 +271,8 @@ const SEARCH_QUERY_TYPES = new Set<SearchQuery["type"]>([
   "glob",
   "fuzzy",
   "git",
+  "symbol",
+  "related",
 ]);
 
 const VALUE_LONG_FLAGS = new Set([
@@ -277,6 +283,8 @@ const VALUE_LONG_FLAGS = new Set([
   "--from-file",
   "--text",
   "--regex",
+  "--symbol",
+  "--related",
   "--glob",
   "--fuzzy",
   "--git",
@@ -292,7 +300,6 @@ const VALUE_LONG_FLAGS = new Set([
   "--context",
   "--max-results",
   "--outline",
-  "--symbol",
   "--concurrency",
   "--timeout",
   "--verify",
@@ -303,7 +310,7 @@ const VALUE_LONG_FLAGS = new Set([
 const MISUSED_FLAG_HINTS: Partial<Record<CliCanonicalTool, Record<string, string>>> = {
   batch_search: {
     "--queries":
-      "Pass queries via --text/--regex/--glob/--fuzzy/--git flags or UTF-8 JSON (--from-file / --json / --stdin).",
+      "Pass queries via --text/--regex/--glob/--fuzzy/--git flags (or --symbol/--related) or UTF-8 JSON (--from-file / --json / --stdin).",
   },
   read_slices: {
     "--lineranges": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
@@ -341,7 +348,7 @@ function getMisusedFlagHint(tool: CliCanonicalTool, flag: string): string {
 
 const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   batch_search:
-    "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --max-chars --json --file --from-file --stdin",
+    "--cwd --text -t --regex -r --symbol -s --related --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --file --from-file --stdin",
   quick_outline: "--cwd --max-chars --json --file --from-file --stdin",
   read_slices: "--cwd --outline -o --symbol -s --max-chars --json --file --from-file --stdin",
   apply_edits:
@@ -503,6 +510,14 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         pushScopedQuery({ type: "regex", pattern: consumeValue() }, true);
         continue;
       }
+      if (arg === "--symbol" || arg === "-s") {
+        pushScopedQuery({ type: "symbol", pattern: consumeValue() }, true);
+        continue;
+      }
+      if (arg === "--related") {
+        pushScopedQuery({ type: "related", pattern: consumeValue() }, true);
+        continue;
+      }
       if (arg === "--glob" || arg === "-g") {
         pushScopedQuery({ type: "glob", pattern: consumeValue() }, true);
         continue;
@@ -519,7 +534,7 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         const rawType = consumeValue().trim().toLowerCase();
         if (!SEARCH_QUERY_TYPES.has(rawType as SearchQuery["type"])) {
           throw new Error(
-            `Invalid --type: ${rawType} (expected text, regex, glob, fuzzy, or git)`,
+            `Invalid --type: ${rawType} (expected text, regex, symbol, related, glob, fuzzy, or git)`,
           );
         }
         pendingType = rawType as SearchQuery["type"];
@@ -572,6 +587,10 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
       }
       if (arg === "--multiline") {
         pendingMods.multiline = true;
+        continue;
+      }
+      if (arg === "--enclosing") {
+        pendingMods.enclosing = true;
         continue;
       }
     } else if (tool === "read_slices") {
@@ -858,7 +877,7 @@ export async function runAgyFastCli(
       ].map((q) => applySearchModifiers(q, opts.trailingSearchMods));
       if (queries.length === 0) {
         stderr.write(
-          "Error: 'search' requires at least one query (--text/--regex/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).\n",
+          "Error: 'search' requires at least one query (--text/--regex/--symbol/--related/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).\n",
         );
         return 1;
       }
@@ -999,7 +1018,7 @@ export async function runAgyFastCli(
 // Anchored prefix matcher for real batch_search [git] failures; excludes arbitrary
 // "ERROR: ..." lines so healthy `git log --format=%s` subjects still exit 0.
 const GIT_QUERY_ERROR_LINE_RE =
-  /^## Query \d+ \[git\] [^\n]*\nERROR: (?:Path does not exist:|Query 'pattern' must be |multiline must be |Invalid |Unsupported |Unterminated quote in git query|Empty git query\.|Git (?:query must start with |subcommand ')|Shell operator '|Flag '|Expected commit ref |Positional (?:branch|tag) argument|Mutating |Remote target '|git (?:query timed out|execution error:|exited with code )|fatal:|error:|usage: git |致命错误：|错误：|用法：git )/;
+  /^## Query \d+ \[git\] [^\n]*\nERROR: (?:Path does not exist:|Query 'pattern' must be |multiline must be |enclosing must be |Invalid |Unsupported |Unterminated quote in git query|Empty git query\.|Git (?:query must start with |subcommand ')|Shell operator '|Flag '|Expected commit ref |Positional (?:branch|tag) argument|Mutating |Remote target '|git (?:query timed out|execution error:|exited with code )|fatal:|error:|usage: git |致命错误：|错误：|用法：git )/;
 
 const SLICE_VALID_BLOCK_RE =
   /\n--- L\d+-L\d+ \((?:of \d+|out of bounds; file has \d+ lines)\) ---/;
