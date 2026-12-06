@@ -8,6 +8,10 @@ import { pathToFileURL } from "node:url";
 import { after, before, describe, it } from "node:test";
 import { MAX_FRAME_BYTES, McpStdioServer } from "../src/protocol/mcp.js";
 import { createAgyFastServer } from "../src/mcp-server-core.js";
+import {
+  inferCwdFromAllAbsoluteToolArgs,
+  isExplicitAbsoluteOrHomePath,
+} from "../src/utils/mcp-cwd.js";
 
 const MCP_SERVER_SCRIPT = path.resolve(process.cwd(), "dist", "mcp-server.mjs");
 
@@ -1187,6 +1191,130 @@ describe("MCP Stdio Server end-to-end", () => {
           await assert.rejects(fs.access(path.join(fakeDevCheckout, "rogue.txt")));
         }
       }
+
+      // 5. Desktop 2.0 Hub WITHOUT roots/list succeeds when ALL target paths are absolute,
+      //    including JSON-stringified arrays and apply_edits verify.cwd (treated as a dir, not dirname!).
+      const absAppPath = path.join(realWorkspace, "app.ts");
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs("apply_edits", {
+          edits: [{ path: absAppPath, hunks: [] }],
+          verify: { command: "echo ok", cwd: realWorkspace },
+        }),
+        realWorkspace,
+      );
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs("batch_search", {
+          queries: JSON.stringify([{ type: "text", pattern: "hubApp", path: realWorkspace }]),
+        }),
+        realWorkspace,
+      );
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs("run_checks", {
+          commands: JSON.stringify([{ command: "echo ok", cwd: realWorkspace }]),
+        }),
+        realWorkspace,
+      );
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs("read_slices", {
+          lineRanges: JSON.stringify([`${absAppPath}:1-1`]),
+        }),
+        realWorkspace,
+      );
+      // Windows drive-relative paths (`/foo/bar`, `\foo\bar`) must NOT count as explicit absolute paths
+      assert.equal(isExplicitAbsoluteOrHomePath("/foo/bar", "win32"), false);
+      assert.equal(isExplicitAbsoluteOrHomePath("\\foo\\bar", "win32"), false);
+      assert.equal(isExplicitAbsoluteOrHomePath("C:\\repo\\app.ts", "win32"), true);
+      assert.equal(isExplicitAbsoluteOrHomePath("C:/repo/app.ts", "win32"), true);
+      assert.equal(isExplicitAbsoluteOrHomePath("\\\\server\\share\\app.ts", "win32"), true);
+
+      const allAbsHubRes = await runInPluginDir(
+        [
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "hub", version: "2.34.0" } },
+          },
+          { jsonrpc: "2.0", method: "notifications/initialized" },
+          { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "quick_outline", arguments: { paths: [absAppPath] } } },
+          { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "read_slices", arguments: { lineRanges: [`${absAppPath}:1-1`] } } },
+          { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "text", pattern: "hubApp", path: realWorkspace }] } } },
+          { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "apply_edits", arguments: { dryRun: true, edits: [{ path: absAppPath, hunks: [{ target: "return 1;", replacement: "return 2;" }] }] } } },
+        ],
+        { PLUGIN_ROOT: fakePluginDir },
+      );
+      assert.equal(allAbsHubRes.code, 0);
+      const allAbsLines = allAbsHubRes.stdout.trim().split("\n").map((l) => JSON.parse(l));
+      for (const id of [2, 3, 4, 5]) {
+        const r = allAbsLines.find((l) => l.id === id);
+        assert.equal(r?.result?.isError, false, `Expected all-absolute call id=${id} to succeed: ${r?.result?.content?.[0]?.text}`);
+      }
+
+      // 6. roots-capable host STILL requests roots/list on an all-absolute first call, AND
+      //    dynamic `roots/list_changed` -> `roots: []` resets stale defaultCwd cleanly!
+      const resetChild = spawn(
+        process.execPath,
+        [path.join(fakePluginDir, "dist", "mcp-server.mjs")],
+        {
+          cwd: fakePluginDir,
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+          env: buildCleanServerEnv({ PLUGIN_ROOT: fakePluginDir }),
+        },
+      );
+      const collectedReset: Array<Record<string, unknown>> = [];
+      let resetBuf = "";
+      let sawRootsRequestBeforeFirstCall = false;
+      await new Promise<void>((resolve, reject) => {
+        resetChild.on("error", reject);
+        resetChild.on("close", () => resolve());
+        resetChild.stdout.on("data", (d) => {
+          resetBuf += d.toString("utf8");
+          let nl = resetBuf.indexOf("\n");
+          while (nl !== -1) {
+            const line = resetBuf.slice(0, nl).trim();
+            resetBuf = resetBuf.slice(nl + 1);
+            if (line) {
+              const msg = JSON.parse(line) as Record<string, unknown>;
+              collectedReset.push(msg);
+              if (msg.method === "roots/list" && msg.id === "agy-fast-roots-1") {
+                sawRootsRequestBeforeFirstCall = true;
+                resetChild.stdin.write(
+                  `${JSON.stringify({ jsonrpc: "2.0", id: "agy-fast-roots-1", result: { roots: [{ uri: pathToFileURL(realWorkspace).href }] } })}\n`,
+                );
+              } else if (msg.id === 2) {
+                resetChild.stdin.write(
+                  `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/roots/list_changed" })}\n`,
+                );
+                resetChild.stdin.write(
+                  `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "quick_outline", arguments: { paths: ["app.ts"] } } })}\n`,
+                );
+              } else if (msg.method === "roots/list" && msg.id === "agy-fast-roots-2") {
+                resetChild.stdin.write(
+                  `${JSON.stringify({ jsonrpc: "2.0", id: "agy-fast-roots-2", result: { roots: [] } })}\n`,
+                );
+              } else if (msg.id === 3) {
+                resetChild.stdin.end();
+              }
+            }
+            nl = resetBuf.indexOf("\n");
+          }
+        });
+        resetChild.stdin.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: { roots: { listChanged: true } }, clientInfo: { name: "hub", version: "2.34.0" } } })}\n`,
+        );
+        resetChild.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+        // Send an all-absolute first call to prove roots-capable hosts STILL fetch roots/list
+        resetChild.stdin.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "quick_outline", arguments: { paths: [absAppPath] } } })}\n`,
+        );
+      });
+      assert.equal(sawRootsRequestBeforeFirstCall, true);
+      const r2 = collectedReset.find((l) => l.id === 2) as { result?: { isError?: boolean } } | undefined;
+      const r3 = collectedReset.find((l) => l.id === 3) as { result?: { isError?: boolean; content?: Array<{ text?: string }> } } | undefined;
+      assert.equal(r2?.result?.isError, false);
+      assert.equal(r3?.result?.isError, true);
+      assert.match(r3?.result?.content?.[0]?.text ?? "", /'cwd' is required/);
     } finally {
       await fs.rm(fakeRoot, { recursive: true, force: true });
     }
@@ -1255,6 +1383,7 @@ describe("MCP Stdio Server end-to-end", () => {
         { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "read_slices", arguments: { outlines: ["project/app.ts"] } } },
         { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "quick_outline", arguments: { cwd: "~", paths: ["project/app.ts"] } } },
         { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "quick_outline", arguments: { cwd: fakeHome, paths: ["project/app.ts"] } } },
+        { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "quick_outline", arguments: { paths: [path.join(project, "app.ts")] } } },
       ]);
       assert.equal(homeRes.code, 0);
       assert.equal(homeRes.stderr, "");
@@ -1268,9 +1397,9 @@ describe("MCP Stdio Server end-to-end", () => {
       assert.equal(relResp?.result?.isError, true);
       assert.match(relResp?.result?.content?.[0]?.text ?? "", /'cwd' must be an absolute workspace path.*home directory/i);
       await assert.rejects(fs.access(path.join(fakeHome, "rogue.txt")));
-      for (const id of [6, 8, 9]) {
+      for (const id of [6, 8, 9, 10]) {
         const explicitResp = homeLines.find((l) => l.id === id);
-        assert.equal(explicitResp?.result?.isError, false, `Expected explicit cwd call id=${id} to succeed`);
+        assert.equal(explicitResp?.result?.isError, false, `Expected explicit/all-absolute call id=${id} to succeed`);
         assert.match(explicitResp?.result?.content?.[0]?.text ?? "", /homeApp/);
       }
 
@@ -1941,6 +2070,337 @@ describe("MCP Stdio Server end-to-end", () => {
         const rErr = lines.find((l) => l.id === id);
         assert.equal(rErr?.result?.isError, true, `Expected call id=${id} to fail fast`);
         assert.match(rErr?.result?.content?.[0]?.text ?? "", /'cwd' is required/i);
+      }
+    } finally {
+      await fs.rm(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("handles nearestExistingDirSync, common existing ancestor for apply_edits, and multi-target fallback without roots/list", async () => {
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-cwd-fallback-"));
+    try {
+      const repo = path.join(fakeHome, "repo");
+      const otherRepo = path.join(fakeHome, "other-repo");
+      const repoSrc = path.join(repo, "src");
+      const repoSubA = path.join(repo, "sub-a");
+      const repoSubB = path.join(repo, "sub-b");
+      await fs.mkdir(repoSrc, { recursive: true });
+      await fs.mkdir(repoSubA, { recursive: true });
+      await fs.mkdir(repoSubB, { recursive: true });
+      await fs.mkdir(otherRepo, { recursive: true });
+
+      const repoFileB = path.join(repo, "b.ts");
+      const subAFile = path.join(repoSubA, "a.ts");
+      const subBFile = path.join(repoSubB, "b.ts");
+      const srcTarget = path.join(repoSrc, "needle.ts");
+      const otherRepoFile = path.join(otherRepo, "c.ts");
+      await fs.writeFile(repoFileB, "export const bVal = 1;\n", "utf8");
+      await fs.writeFile(subAFile, "export const subA = 1;\n", "utf8");
+      await fs.writeFile(subBFile, "export const subB = 1;\n", "utf8");
+      await fs.writeFile(srcTarget, "export function multiTargetNeedle() { return 42; }\n", "utf8");
+      await fs.writeFile(otherRepoFile, "export const other = 1;\n", "utf8");
+
+      const fakeEnv: NodeJS.ProcessEnv = { HOME: fakeHome, USERPROFILE: fakeHome };
+      const newDirFileA = path.join(repo, "new-dir", "a.ts");
+      const missingRepoSub = path.join(repo, "missing", "sub");
+      const missingHomeSub = path.join(fakeHome, "missing", "sub");
+      const missingRepoCheckDir = path.join(repo, "missing-check-dir");
+      const missingHomeCheckDir = path.join(fakeHome, "missing-home-check-dir");
+      const fsRoot = path.parse(fakeHome).root;
+      const missingTopFile = path.join(fsRoot, "agy-fast-nonexistent-top-dir-99999", "a.ts");
+
+      // Unit checks:
+      // 1. apply_edits creating /repo/new-dir/a.ts while editing /repo/b.ts -> infers /repo
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "apply_edits",
+          {
+            edits: [
+              { path: newDirFileA, create: "export const a = 1;\n" },
+              { path: repoFileB, hunks: [{ target: "bVal = 1;", replacement: "bVal = 2;" }] },
+            ],
+          },
+          process.platform,
+          fakeEnv,
+        ),
+        repo,
+      );
+      // 1b. apply_edits across sibling subdirs -> infers common existing ancestor /repo
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "apply_edits",
+          {
+            edits: [
+              { path: subAFile, hunks: [{ target: "subA = 1;", replacement: "subA = 2;" }] },
+              { path: subBFile, hunks: [{ target: "subB = 1;", replacement: "subB = 2;" }] },
+            ],
+          },
+          process.platform,
+          fakeEnv,
+        ),
+        repo,
+      );
+      // 1c. apply_edits whose common existing ancestor is $HOME or filesystem root MUST refuse (return null)
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "apply_edits",
+          {
+            edits: [
+              { path: repoFileB, hunks: [] },
+              { path: otherRepoFile, hunks: [] },
+            ],
+          },
+          process.platform,
+          fakeEnv,
+        ),
+        null,
+      );
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "apply_edits",
+          { edits: [{ path: missingTopFile, create: "x" }] },
+          process.platform,
+          fakeEnv,
+        ),
+        null,
+      );
+
+      // 2. batch_search missing first path + valid second path
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "batch_search",
+          {
+            queries: [
+              { type: "text", pattern: "multiTargetNeedle", path: missingRepoSub },
+              { type: "text", pattern: "multiTargetNeedle", path: repoSrc },
+            ],
+          },
+          process.platform,
+          fakeEnv,
+        ),
+        repo,
+      );
+      // 2b. When first missing path walks up to $HOME (non-workspace), multi-target fallback picks second path
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "batch_search",
+          {
+            queries: [
+              { type: "text", pattern: "multiTargetNeedle", path: missingHomeSub },
+              { type: "text", pattern: "multiTargetNeedle", path: repoSrc },
+            ],
+          },
+          process.platform,
+          fakeEnv,
+        ),
+        repoSrc,
+      );
+
+      // 3. run_checks missing first commands[0].cwd walks up to existing dir or falls back to commands[1].cwd
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "run_checks",
+          {
+            commands: [
+              { command: "echo a", cwd: missingRepoCheckDir },
+              { command: "echo b", cwd: repo },
+            ],
+          },
+          process.platform,
+          fakeEnv,
+        ),
+        repo,
+      );
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "run_checks",
+          {
+            commands: [
+              { command: "echo a", cwd: missingHomeCheckDir },
+              { command: "echo b", cwd: repo },
+            ],
+          },
+          process.platform,
+          fakeEnv,
+        ),
+        repo,
+      );
+
+      // End-to-end MCP checks started inside fakeHome without roots/list
+      const runInHome = (msgs: unknown[]): Promise<{ code: number | null; stdout: string; stderr: string }> =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [MCP_SERVER_SCRIPT], {
+            cwd: fakeHome,
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            env: buildCleanServerEnv(fakeEnv),
+          });
+          let stdout = "";
+          let stderr = "";
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            reject(new Error("MCP server test timed out"));
+          }, 10_000);
+          timer.unref();
+          child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+          child.on("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          child.on("close", (code) => {
+            clearTimeout(timer);
+            resolve({ code, stdout, stderr });
+          });
+          for (const m of msgs) child.stdin.write(`${JSON.stringify(m)}\n`);
+          child.stdin.end();
+        });
+
+      const res = await runInHome([
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "hub", version: "2.34.0" } },
+        },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        // Case 1: apply_edits creating /repo/new-dir/a.ts while editing /repo/b.ts
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "apply_edits",
+            arguments: {
+              edits: [
+                { path: newDirFileA, create: "export const createdA = 1;\n" },
+                { path: repoFileB, hunks: [{ target: "bVal = 1;", replacement: "bVal = 2;" }] },
+              ],
+            },
+          },
+        },
+        // Case 1b: apply_edits across sibling subdirs /repo/sub-a/a.ts & /repo/sub-b/b.ts
+        {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "apply_edits",
+            arguments: {
+              edits: [
+                { path: subAFile, hunks: [{ target: "subA = 1;", replacement: "subA = 2;" }] },
+                { path: subBFile, hunks: [{ target: "subB = 1;", replacement: "subB = 2;" }] },
+              ],
+            },
+          },
+        },
+        // Case 1c: apply_edits spanning disjoint repos under $HOME -> refuses $HOME common ancestor
+        {
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: {
+            name: "apply_edits",
+            arguments: {
+              edits: [
+                { path: repoFileB, hunks: [{ target: "bVal = 2;", replacement: "bVal = 3;" }] },
+                { path: otherRepoFile, hunks: [{ target: "other = 1;", replacement: "other = 2;" }] },
+              ],
+            },
+          },
+        },
+        // Case 2: batch_search with missing first path (/repo/missing/sub) and valid second path (/repo/src)
+        {
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: {
+            name: "batch_search",
+            arguments: {
+              queries: [
+                { type: "text", pattern: "multiTargetNeedle", path: missingRepoSub },
+                { type: "text", pattern: "multiTargetNeedle", path: repoSrc },
+              ],
+            },
+          },
+        },
+        // Case 2b: batch_search with first path walking up to $HOME + valid second path
+        {
+          jsonrpc: "2.0",
+          id: 6,
+          method: "tools/call",
+          params: {
+            name: "batch_search",
+            arguments: {
+              queries: [
+                { type: "text", pattern: "multiTargetNeedle", path: missingHomeSub },
+                { type: "text", pattern: "multiTargetNeedle", path: repoSrc },
+              ],
+            },
+          },
+        },
+        // Case 3: run_checks with missing first commands[0].cwd -> reaches per-command cwd error, not top-level cwd error
+        {
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: {
+            name: "run_checks",
+            arguments: {
+              commands: [
+                { command: "echo bad", cwd: missingRepoCheckDir },
+                { command: "echo ok", cwd: repo },
+              ],
+            },
+          },
+        },
+        // Case 3b: run_checks with missing first commands[0].cwd under $HOME -> falls back to commands[1].cwd
+        {
+          jsonrpc: "2.0",
+          id: 8,
+          method: "tools/call",
+          params: {
+            name: "run_checks",
+            arguments: {
+              commands: [
+                { command: "echo bad", cwd: missingHomeCheckDir },
+                { command: "echo ok", cwd: repo },
+              ],
+            },
+          },
+        },
+      ]);
+      assert.equal(res.code, 0, res.stderr);
+      const lines = res.stdout.trim().split("\n").map((l) => JSON.parse(l) as { id?: number; result?: { isError?: boolean; content?: Array<{ text?: string }> } });
+
+      // Case 1 & 1b succeed and write expected contents
+      assert.equal(lines.find((l) => l.id === 2)?.result?.isError, false, lines.find((l) => l.id === 2)?.result?.content?.[0]?.text);
+      assert.match(await fs.readFile(newDirFileA, "utf8"), /createdA = 1/);
+      assert.match(await fs.readFile(repoFileB, "utf8"), /bVal = 2/);
+
+      assert.equal(lines.find((l) => l.id === 3)?.result?.isError, false, lines.find((l) => l.id === 3)?.result?.content?.[0]?.text);
+      assert.match(await fs.readFile(subAFile, "utf8"), /subA = 2/);
+      assert.match(await fs.readFile(subBFile, "utf8"), /subB = 2/);
+
+      // Case 1c refuses $HOME common ancestor
+      const rDisjoint = lines.find((l) => l.id === 4);
+      assert.equal(rDisjoint?.result?.isError, true);
+      assert.match(rDisjoint?.result?.content?.[0]?.text ?? "", /'cwd' is required/i);
+
+      // Case 2 & 2b: Query 1 reports path-not-found, Query 2 finds multiTargetNeedle without rg spawn ENOENT
+      for (const id of [5, 6]) {
+        const rSearch = lines.find((l) => l.id === id);
+        assert.equal(rSearch?.result?.isError, false, rSearch?.result?.content?.[0]?.text);
+        const txt = rSearch?.result?.content?.[0]?.text ?? "";
+        assert.match(txt, /Path does not exist/);
+        assert.match(txt, /multiTargetNeedle/);
+      }
+
+      // Case 3 & 3b: run_checks reports specific commands[0].cwd error (not generic cwd error or "'cwd' is required")
+      for (const id of [7, 8]) {
+        const rCheck = lines.find((l) => l.id === id);
+        assert.equal(rCheck?.result?.isError, true);
+        assert.match(rCheck?.result?.content?.[0]?.text ?? "", /commands\[0\]\.cwd does not exist/);
       }
     } finally {
       await fs.rm(fakeHome, { recursive: true, force: true });

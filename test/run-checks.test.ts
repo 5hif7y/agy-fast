@@ -6,15 +6,23 @@ import { describe, it } from "node:test";
 import { decodeStringifiedCommandSpec, runChecks } from "../src/tools/run-checks.js";
 import { hydrateErrorContext } from "../src/utils/error-hydrate.js";
 import {
+  buildEnrichedPath,
   buildPowerShellUtf8Command,
+  buildSpawnEnv,
   decodeProcessOutput,
   execBinaryAsync,
   extractExplicitWindowsPowerShellInvocation,
+  findBinaryInPathSync,
   formatPowerShellCommand,
+  getBundledRipgrepCandidates,
   needsPowerShellOnWindows,
   parseWindowsCodePage,
+  resetEnrichedPathCache,
+  resetRipgrepCache,
   resetWindowsShellCache,
+  resolveBundledRipgrepBinary,
   resolveExplicitWindowsPowerShellExecPath,
+  resolveRipgrepBinary,
   resolveWindowsPowerShell,
   runShellCommandAsync,
   unwrapTrivialWindowsPowerShellCommand,
@@ -2437,6 +2445,396 @@ describe("run_checks", () => {
       if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
       else process.env.GEMINI_HOME = prevGeminiHome;
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves ripgrep binary directly without mutating caller-isolated child PATH", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rg-resolve-"));
+    try {
+      const pathDir = path.join(tmp, "path-bin");
+      const ideRoot = path.join(tmp, "fake-ide");
+      const fakeHome = path.join(tmp, "fake-home");
+      const localBin = path.join(fakeHome, ".local", "bin");
+      const minimalDir = path.join(tmp, "minimal-bin");
+      await fs.mkdir(pathDir, { recursive: true });
+      await fs.mkdir(localBin, { recursive: true });
+      await fs.mkdir(minimalDir, { recursive: true });
+
+      const rgName = process.platform === "win32" ? "rg.exe" : "rg";
+      const pathRg = path.join(pathDir, rgName);
+      const customRg = path.join(tmp, process.platform === "win32" ? "rg-14.exe" : "rg-14");
+      const bundledRg = path.join(
+        ideRoot,
+        process.platform === "darwin" ? "Resources" : "resources",
+        "app",
+        "node_modules",
+        "@vscode",
+        "ripgrep",
+        "bin",
+        rgName,
+      );
+      await fs.mkdir(path.dirname(bundledRg), { recursive: true });
+      for (const f of [pathRg, customRg, bundledRg]) {
+        if (process.platform === "win32") {
+          await fs.copyFile(process.execPath, f);
+        } else {
+          await fs.writeFile(f, "#!/bin/sh\necho 'ripgrep 14.0.0'\n", { mode: 0o755 });
+        }
+      }
+
+      resetRipgrepCache();
+      resetEnrichedPathCache();
+
+      // 0. On macOS (darwin), Resources/ candidates MUST precede resources/ candidates per root
+      const darwinCands = getBundledRipgrepCandidates(
+        "darwin",
+        { AGY_FAST_IDE_ROOT: "/tmp/fake-ide" },
+        "/Users/tester",
+      );
+      const firstRootCands = darwinCands.filter((c) => c.startsWith("/tmp/fake-ide/"));
+      assert.equal(firstRootCands.length, 4);
+      assert.ok(firstRootCands[0]!.startsWith("/tmp/fake-ide/Resources/"));
+      assert.ok(firstRootCands[1]!.startsWith("/tmp/fake-ide/Resources/"));
+      assert.ok(firstRootCands[2]!.startsWith("/tmp/fake-ide/resources/"));
+      assert.ok(firstRootCands[3]!.startsWith("/tmp/fake-ide/resources/"));
+      const appRootCands = darwinCands.filter((c) =>
+        c.startsWith("/Applications/Antigravity IDE.app/Contents/"),
+      );
+      assert.equal(appRootCands.length, 4);
+      assert.ok(appRootCands[0]!.includes("/Contents/Resources/"));
+      assert.ok(appRootCands[2]!.includes("/Contents/resources/"));
+
+      // 1. AGY_FAST_RG_PATH overrides an rg already on PATH AND supports custom basenames (rg-14)
+      assert.equal(
+        resolveRipgrepBinary({ PATH: pathDir, AGY_FAST_RG_PATH: customRg, HOME: fakeHome, USERPROFILE: fakeHome }),
+        path.resolve(customRg),
+      );
+
+      // 1b. Quoted PATH entries (common on Windows, e.g. `"C:\Program Files\rg"`) are stripped before lookup
+      assert.equal(
+        resolveRipgrepBinary({ PATH: `"${pathDir}"`, HOME: fakeHome, USERPROFILE: fakeHome }),
+        pathRg,
+      );
+
+      // 2. Empty PATH="" preserves isolated pure-Node fallback when AGY_FAST_RG_PATH is unset
+      assert.equal(
+        resolveRipgrepBinary({ PATH: "", AGY_FAST_IDE_ROOT: ideRoot, HOME: fakeHome, USERPROFILE: fakeHome }),
+        null,
+      );
+
+      // 3. Falls back to bundled IDE rg when PATH lacks rg, and respects AGY_FAST_DISABLE_BUNDLED_RG=1
+      assert.equal(
+        resolveBundledRipgrepBinary({
+          AGY_FAST_IDE_ROOT: ideRoot,
+          HOME: fakeHome,
+          USERPROFILE: fakeHome,
+        }),
+        bundledRg,
+      );
+      assert.equal(
+        resolveBundledRipgrepBinary({
+          AGY_FAST_IDE_ROOT: ideRoot,
+          AGY_FAST_DISABLE_BUNDLED_RG: "1",
+          HOME: fakeHome,
+          USERPROFILE: fakeHome,
+        }),
+        null,
+      );
+      const hasAmbientStdDirRg =
+        findBinaryInPathSync(
+          "rg",
+          buildEnrichedPath({ PATH: minimalDir, HOME: fakeHome, USERPROFILE: fakeHome }),
+        ) !== null;
+      if (!hasAmbientStdDirRg) {
+        assert.equal(
+          resolveRipgrepBinary({
+            PATH: minimalDir,
+            AGY_FAST_IDE_ROOT: ideRoot,
+            HOME: fakeHome,
+            USERPROFILE: fakeHome,
+          }),
+          bundledRg,
+        );
+        assert.equal(
+          resolveRipgrepBinary({
+            PATH: minimalDir,
+            AGY_FAST_IDE_ROOT: ideRoot,
+            AGY_FAST_DISABLE_BUNDLED_RG: "1",
+            HOME: fakeHome,
+            USERPROFILE: fakeHome,
+          }),
+          null,
+        );
+      }
+
+      // 4. buildEnrichedPath respects passed env.HOME and never leaks IDE bundle dir into global PATH
+      const enriched = buildEnrichedPath({
+        PATH: pathDir,
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        AGY_FAST_IDE_ROOT: ideRoot,
+      });
+      assert.ok(!enriched.includes(path.dirname(bundledRg)), "IDE bundle dir must not leak into global PATH");
+      if (process.platform !== "win32") {
+        assert.ok(enriched.split(":").includes(localBin), "Expected passed env.HOME/.local/bin in enriched PATH");
+      }
+
+      // 5. Explicit caller options.env.PATH is NOT mutated by spawnAndCollect
+      const isolatedPath = path.dirname(process.execPath);
+      const childPathRes = await execBinaryAsync(
+        process.execPath,
+        ["-e", "console.log(process.env.PATH || process.env.Path || '')"],
+        { cwd: tmp, timeoutMs: 3000, env: { PATH: isolatedPath } },
+      );
+      assert.equal(childPathRes.exitCode, 0);
+      assert.equal(childPathRes.stdout.trim(), isolatedPath);
+
+      // 6. withNonInteractiveGitEnv() with no args enriches GUI process.env PATH,
+      //    while explicit isolated baseEnv is preserved untouched
+      const savedPathEntries = Object.keys(process.env)
+        .filter((k) => k.toUpperCase() === "PATH")
+        .map((k) => [k, process.env[k]] as const);
+      const prevHome = process.env.HOME;
+      const prevUserProfile = process.env.USERPROFILE;
+      const prevGitPrompt = process.env.GIT_TERMINAL_PROMPT;
+      const prevGcmInteractive = process.env.GCM_INTERACTIVE;
+      try {
+        for (const [k] of savedPathEntries) delete process.env[k];
+        delete process.env.GIT_TERMINAL_PROMPT;
+        delete process.env.GCM_INTERACTIVE;
+        process.env.PATH = minimalDir;
+        process.env.HOME = fakeHome;
+        process.env.USERPROFILE = fakeHome;
+        resetEnrichedPathCache();
+
+        const guiGitEnv = withNonInteractiveGitEnv();
+        assert.equal(guiGitEnv.GIT_TERMINAL_PROMPT, "0");
+        assert.equal(guiGitEnv.GCM_INTERACTIVE, "never");
+        const delim = process.platform === "win32" ? ";" : ":";
+        const guiPathParts = (guiGitEnv.PATH || guiGitEnv.Path || "").split(delim);
+        assert.ok(
+          guiPathParts.includes(path.dirname(process.execPath)),
+          "Expected no-arg withNonInteractiveGitEnv() to enrich stripped GUI PATH via buildSpawnEnv",
+        );
+        if (process.platform !== "win32") {
+          assert.ok(
+            guiPathParts.includes(localBin),
+            "Expected no-arg withNonInteractiveGitEnv() to include HOME/.local/bin",
+          );
+        }
+
+        const isolatedEmptyEnv = withNonInteractiveGitEnv({ PATH: "" });
+        assert.equal(isolatedEmptyEnv.PATH, "");
+        assert.equal(isolatedEmptyEnv.GIT_TERMINAL_PROMPT, "0");
+        assert.equal(isolatedEmptyEnv.GCM_INTERACTIVE, "never");
+
+        const isolatedCustomEnv = withNonInteractiveGitEnv({
+          PATH: minimalDir,
+          HOME: fakeHome,
+          USERPROFILE: fakeHome,
+        });
+        assert.equal(isolatedCustomEnv.PATH, minimalDir);
+      } finally {
+        for (const k of Object.keys(process.env)) {
+          if (k.toUpperCase() === "PATH") delete process.env[k];
+        }
+        for (const [k, v] of savedPathEntries) {
+          if (v !== undefined) process.env[k] = v;
+        }
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+        if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = prevUserProfile;
+        if (prevGitPrompt === undefined) delete process.env.GIT_TERMINAL_PROMPT;
+        else process.env.GIT_TERMINAL_PROMPT = prevGitPrompt;
+        if (prevGcmInteractive === undefined) delete process.env.GCM_INTERACTIVE;
+        else process.env.GCM_INTERACTIVE = prevGcmInteractive;
+        resetEnrichedPathCache();
+      }
+    } finally {
+      resetRipgrepCache();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("does not let Windows .cmd/.bat shims shadow rg.exe on PATH (shell: false safety)", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-win-rg-shim-"));
+    try {
+      const shimDir = path.join(tmp, "shim-first");
+      const exeDir = path.join(tmp, "exe-second");
+      const comDir = path.join(tmp, "com-third");
+      await fs.mkdir(shimDir, { recursive: true });
+      await fs.mkdir(exeDir, { recursive: true });
+      await fs.mkdir(comDir, { recursive: true });
+
+      const rgCmd = path.join(shimDir, "rg.cmd");
+      const rgBat = path.join(shimDir, "rg.bat");
+      const rgExe = path.join(exeDir, "rg.exe");
+      const rgCom = path.join(comDir, "rg.com");
+      await fs.writeFile(rgCmd, "@echo off\r\n", "utf8");
+      await fs.writeFile(rgBat, "@echo off\r\n", "utf8");
+      await fs.writeFile(rgExe, "fake-exe", "utf8");
+      await fs.writeFile(rgCom, "fake-com", "utf8");
+
+      resetRipgrepCache();
+      resetEnrichedPathCache();
+
+      // Earlier rg.cmd / rg.bat MUST be skipped in favor of rg.exe later on PATH
+      assert.equal(findBinaryInPathSync("rg", `${shimDir};${exeDir}`, "win32"), rgExe);
+      assert.equal(
+        resolveRipgrepBinary(
+          {
+            PATH: `${shimDir};${exeDir}`,
+            AGY_FAST_DISABLE_BUNDLED_RG: "1",
+            HOME: tmp,
+            USERPROFILE: tmp,
+          },
+          "win32",
+        ),
+        rgExe,
+      );
+
+      // A directory containing only rg.cmd / rg.bat MUST NOT match under win32 shell:false lookup
+      assert.equal(findBinaryInPathSync("rg", shimDir, "win32"), null);
+
+      // Native .com executables remain allowed when no .exe precedes them
+      assert.equal(findBinaryInPathSync("rg", `${shimDir};${comDir}`, "win32"), rgCom);
+    } finally {
+      resetRipgrepCache();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers the last mixed-case PATH key and deduplicates Path/PATH in buildSpawnEnv on win32", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-mixed-path-win32-"));
+    try {
+      const staleDir = path.join(tmp, "stale-bin");
+      const activeDir = path.join(tmp, "active-bin");
+      await fs.mkdir(staleDir, { recursive: true });
+      await fs.mkdir(activeDir, { recursive: true });
+
+      const staleRgExe = path.join(staleDir, "rg.exe");
+      await fs.writeFile(staleRgExe, "fake-exe", "utf8");
+
+      resetRipgrepCache();
+      resetEnrichedPathCache();
+
+      // On win32, single mixed-case "Path" is honored
+      assert.equal(
+        resolveRipgrepBinary(
+          { Path: staleDir, AGY_FAST_DISABLE_BUNDLED_RG: "1", HOME: tmp, USERPROFILE: tmp },
+          "win32",
+        ),
+        staleRgExe,
+      );
+
+      // Simulates `{ ...process.env, PATH: "" }` on Windows where `"Path"` precedes `"PATH"`
+      const emptyOverrideEnv: NodeJS.ProcessEnv = {
+        Path: staleDir,
+        PATH: "",
+        HOME: tmp,
+        USERPROFILE: tmp,
+      };
+      assert.equal(buildEnrichedPath(emptyOverrideEnv, "win32"), "");
+      assert.equal(resolveRipgrepBinary(emptyOverrideEnv, "win32"), null);
+
+      const dedupedEmpty = buildSpawnEnv(emptyOverrideEnv, "win32");
+      assert.deepEqual(
+        Object.keys(dedupedEmpty).filter((k) => k.toUpperCase() === "PATH"),
+        ["PATH"],
+      );
+      assert.equal(dedupedEmpty.PATH, "");
+      assert.equal(dedupedEmpty.Path, undefined);
+
+      // Non-empty later override drops stale earlier mixed-case key and enriches from the later value
+      const activeOverrideEnv: NodeJS.ProcessEnv = {
+        Path: staleDir,
+        PATH: activeDir,
+        HOME: tmp,
+        USERPROFILE: tmp,
+      };
+      const dedupedActive = buildSpawnEnv(activeOverrideEnv, "win32");
+      assert.deepEqual(
+        Object.keys(dedupedActive).filter((k) => k.toUpperCase() === "PATH"),
+        ["PATH"],
+      );
+      assert.equal(dedupedActive.Path, undefined);
+      const activeParts = (dedupedActive.PATH ?? "").split(";");
+      assert.equal(activeParts[0], activeDir);
+      assert.ok(!activeParts.includes(staleDir), "Stale earlier Path entry must not survive deduplication");
+    } finally {
+      resetRipgrepCache();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps exact PATH semantics and preserves unrelated Path/path keys on POSIX", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-posix-path-"));
+    try {
+      const fakeHome = path.join(tmp, "home");
+      const localBin = path.join(fakeHome, ".local", "bin");
+      const customBin = path.join(tmp, "custom-rg-bin");
+      await fs.mkdir(localBin, { recursive: true });
+      await fs.mkdir(customBin, { recursive: true });
+
+      const customRg = path.join(customBin, "rg");
+      await fs.writeFile(customRg, "#!/bin/sh\necho 'ripgrep 14.0.0'\n", { mode: 0o755 });
+
+      resetRipgrepCache();
+      resetEnrichedPathCache();
+
+      for (const posixPlatform of ["linux", "darwin"] as const) {
+        // { PATH: "/usr/bin:/bin", Path: "/custom/app" } MUST keep "Path" intact and enrich "PATH" (not "Path")
+        const mixedPosixEnv: NodeJS.ProcessEnv = {
+          PATH: "/usr/bin:/bin",
+          Path: "/custom/app",
+          path: "/lower/app",
+          HOME: fakeHome,
+        };
+        const spawned = buildSpawnEnv(mixedPosixEnv, posixPlatform);
+        assert.equal(spawned.Path, "/custom/app", `POSIX (${posixPlatform}) must preserve unrelated Path key`);
+        assert.equal(spawned.path, "/lower/app", `POSIX (${posixPlatform}) must preserve unrelated path key`);
+        const pathParts = (spawned.PATH ?? "").split(":");
+        assert.equal(pathParts[0], "/usr/bin");
+        assert.equal(pathParts[1], "/bin");
+        assert.ok(
+          pathParts.includes(localBin),
+          `POSIX (${posixPlatform}) must enrich exact PATH with HOME/.local/bin`,
+        );
+        assert.ok(
+          !pathParts.includes("/custom/app"),
+          `POSIX (${posixPlatform}) must not fold Path into PATH`,
+        );
+
+        // Explicit empty PATH="" with unrelated Path=/dir/with/rg keeps both intact and returns null for rg
+        const emptyPosixEnv: NodeJS.ProcessEnv = {
+          PATH: "",
+          Path: customBin,
+          AGY_FAST_DISABLE_BUNDLED_RG: "1",
+          HOME: fakeHome,
+        };
+        assert.equal(buildEnrichedPath(emptyPosixEnv, posixPlatform), "");
+        assert.equal(resolveRipgrepBinary(emptyPosixEnv, posixPlatform), null);
+        const spawnedEmpty = buildSpawnEnv(emptyPosixEnv, posixPlatform);
+        assert.equal(spawnedEmpty.PATH, "");
+        assert.equal(spawnedEmpty.Path, customBin);
+
+        // Env with only "Path" and no "PATH" must not read "Path" as PATH or inject PATH
+        const onlyPathEnv: NodeJS.ProcessEnv = {
+          Path: customBin,
+          AGY_FAST_DISABLE_BUNDLED_RG: "1",
+          HOME: fakeHome,
+        };
+        assert.equal(buildEnrichedPath(onlyPathEnv, posixPlatform), "");
+        assert.equal(resolveRipgrepBinary(onlyPathEnv, posixPlatform), null);
+        const spawnedOnlyPath = buildSpawnEnv(onlyPathEnv, posixPlatform);
+        assert.equal(spawnedOnlyPath, onlyPathEnv);
+        assert.equal(spawnedOnlyPath.Path, customBin);
+        assert.equal(spawnedOnlyPath.PATH, undefined);
+      }
+    } finally {
+      resetRipgrepCache();
+      await fs.rm(tmp, { recursive: true, force: true });
     }
   });
 });
