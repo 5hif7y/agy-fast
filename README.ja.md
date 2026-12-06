@@ -75,6 +75,25 @@ npx -y agy-fast install
 >
 > *（すべてのツール権限リクエストをプロンプトなしで自動承認する `agy` の公式フラグです。信頼できるリポジトリでのみ使用するか、`--sandbox` と併用してください。）*
 
+### アップデート（デフォルトは手動更新）
+
+> [!IMPORTANT]
+> **デフォルトは手動更新（`notify` 通知のみ）モードです：** `agy-fast` はバックグラウンドで新しいリリースを確認し、更新がある場合に一度だけ通知を表示します。明示的に有効化しない限り、ローカルファイルを無言で上書きすることはありません。
+
+- **手動で今すぐ更新する：**
+  ```bash
+  node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update
+  # または npx 経由：
+  npx -y agy-fast update
+  ```
+- **バックグラウンド自動更新を有効にする：**
+  ```bash
+  node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update auto
+  # または npx 経由：
+  npx -y agy-fast config --auto-update auto
+  ```
+  *（自動更新でも、ファイルの原子的な入れ替え前に `SHA256SUMS.txt` の検証とライブ MCP スモークテストを実行します。`--auto-update notify` で通知のみに戻す、`--auto-update off` でチェック自体を無効化できます。）*
+
 <details>
 <summary>その他のインストール方法（<code>npx</code> 経由のスタンドアロン MCP、ローカルクローン、直接 git clone、<code>agy</code> CLI、リポジトリ単位のチームインストール、Antigravity に頼む）</summary>
 
@@ -309,7 +328,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | **更新の確認** *（読み取り専用）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --check` |
 | **今すぐ更新** *（ステージングし、入れ替え前に MCP スモークテストを実行）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update` |
 | **対話的な更新／バージョンのスキップ** *（`[y]es/[n]o/[s]kip`、または解除するには `none`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --prompt` *（または `update --skip-version <ver\|none>`）* |
-| **自動更新の設定** *（`auto` \| `notify` \| `off`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update notify --interval 24` |
+| **自動更新の有効化／設定** *（`auto` \| `notify` [デフォルト] \| `off`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update auto` *（または `--auto-update notify --interval 24`）* |
 | **MCP ツールの読み込み方法／編集形式の切り替え** *（`--tool-loading eager\|lazy`、`--edits-format auto\|array\|string`。更新後も保持される）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --tool-loading lazy` *（または `config --edits-format array`）* |
 | **直接 CLI モード** *（Swarm ワーカーや非 MCP スクリプト向け）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **スタンドアロン MCP stdio サーバー** *（標準 MCP ホスト。`--tools`、`--schema-compat=minimal`、`--cli` を転送）* | `npx -y agy-fast mcp` *（または `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
