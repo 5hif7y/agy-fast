@@ -41,7 +41,7 @@ const CTRL_KW_RE = /^(?:if|for|while|switch|catch|with)$/;
 const bLen = (s: string): number => Buffer.byteLength(s, "utf8");
 export const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 export const buildSymbolRegexPattern = (sym: string): string =>
-  /^[A-Za-z0-9_]+$/.test(sym) ? `\\b${escapeRegExp(sym)}\\b` : escapeRegExp(sym);
+  `${/^[A-Za-z0-9_]/.test(sym) ? "\\b" : ""}${escapeRegExp(sym)}${/[A-Za-z0-9_]$/.test(sym) ? "\\b" : ""}`;
 export const isTestFilePath = (rel: string): boolean => TEST_PATH_RE.test(rel);
 export const isCommentLine = (t: string): boolean =>
   t.startsWith("//") || t.startsWith("/*") || t.startsWith("*") || t.startsWith("#");
@@ -66,7 +66,7 @@ async function runWithConcurrency<T>(
 
 export function createSymbolClassifier(symbol: string, caseSensitive = true): (relPath: string, lineText: string) => SymbolBucket {
   const fl = caseSensitive ? "" : "i";
-  const s = `${/^[A-Za-z0-9_]/.test(symbol) ? "\\b" : ""}${escapeRegExp(symbol)}${/[A-Za-z0-9_]$/.test(symbol) ? "\\b" : ""}`;
+  const s = buildSymbolRegexPattern(symbol);
   const mod = "(?:public|private|protected|internal|static|final|abstract|sealed|partial|readonly|virtual|override|async|synchronized|inline|constexpr|explicit|extern|friend|get|set)";
   const impExpRe = new RegExp(`^(?:import\\b|export\\s+(?:type\\s+)?\\{|export\\s+\\*|export\\s+default\\s+${s}(?![A-Za-z0-9_$])|from\\s+\\S+\\s+import\\b|(?:pub(?:\\([^)]*\\))?\\s+)?use\\s+|(?:module\\.)?exports(?:\\.[A-Za-z0-9_$]+)?\\s*=)|\\brequire\\s*\\(`, fl);
   const defRes = [

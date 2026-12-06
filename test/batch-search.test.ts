@@ -2237,10 +2237,18 @@ describe("batch_search", () => {
       await fs.writeFile(path.join(symDir, "src", "z_go.go"), "func calcScore(n int) int { return n }\n", "utf8");
       await fs.writeFile(path.join(symDir, "src", "z_rs.rs"), "pub fn calcScore(n: i32) -> i32 { n }\n", "utf8");
       await fs.writeFile(path.join(symDir, "src", "ZJava.java"), "public static int calcScore(int n) { return n; }\n", "utf8");
-      // Non-word symbol literal fallback
+      // Non-word symbol literal fallback with side-aware word boundaries (rg + Node parity)
       await fs.writeFile(
         path.join(symDir, "src", "store.ts"),
-        "export const $store = { ok: true };\nconst x = $store.ok;\n",
+        [
+          "export const $store = { ok: true };",
+          "export const $storeFront = { ok: false };",
+          "const x = $store.ok;",
+          "const y = $storeFront.ok;",
+          "export const foo$bar = 1;",
+          "export const xfoo$bary = 2;",
+          "const z = foo$bar + xfoo$bary;",
+        ].join("\n") + "\n",
         "utf8",
       );
 
@@ -2267,6 +2275,7 @@ describe("batch_search", () => {
               { type: "symbol", pattern: "calcScore" },
               { type: "symbol", pattern: "calcScore", outputMode: "count", fileType: "ts" },
               { type: "symbol", pattern: "$store", path: "src/store.ts" },
+              { type: "symbol", pattern: "foo$bar", path: "src/store.ts" },
               { type: "symbol", pattern: "   " },
             ],
           },
@@ -2291,8 +2300,14 @@ describe("batch_search", () => {
         assert.doesNotMatch(s0, /200-match cap reached/);
         assert.match(sections[1]!, /src\/z_core\.ts: 1 matching lines/);
         assert.match(sections[2]!, /\[definitions\]/);
-        assert.match(sections[2]!, /1: export const \$store/);
-        assert.match(sections[3]!, /ERROR:.*non-empty identifier/);
+        assert.match(sections[2]!, /1: export const \$store = \{ ok: true \};/);
+        assert.match(sections[2]!, /3: const x = \$store\.ok;/);
+        assert.doesNotMatch(sections[2]!, /\$storeFront/);
+        assert.match(sections[3]!, /\[definitions\]/);
+        assert.match(sections[3]!, /5: export const foo\$bar = 1;/);
+        assert.match(sections[3]!, /7: const z = foo\$bar \+ xfoo\$bary;/);
+        assert.doesNotMatch(sections[3]!, /6: export const xfoo\$bary/);
+        assert.match(sections[4]!, /ERROR:.*non-empty identifier/);
 
         // Tight maxChars: definitions STILL rank first while 15+ test/comment hits fold cleanly
         const tightRes = await runBatchSearch(

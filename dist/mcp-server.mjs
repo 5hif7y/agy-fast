@@ -5404,7 +5404,7 @@ var STMT_KW_RE = /^(?:return|throw|await|yield|new|delete|typeof|case|else|raise
 var CTRL_KW_RE = /^(?:if|for|while|switch|catch|with)$/;
 var bLen = (s) => Buffer.byteLength(s, "utf8");
 var escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-var buildSymbolRegexPattern = (sym) => /^[A-Za-z0-9_]+$/.test(sym) ? `\\b${escapeRegExp(sym)}\\b` : escapeRegExp(sym);
+var buildSymbolRegexPattern = (sym) => `${/^[A-Za-z0-9_]/.test(sym) ? "\\b" : ""}${escapeRegExp(sym)}${/[A-Za-z0-9_]$/.test(sym) ? "\\b" : ""}`;
 var isTestFilePath = (rel) => TEST_PATH_RE.test(rel);
 var isCommentLine = (t) => t.startsWith("//") || t.startsWith("/*") || t.startsWith("*") || t.startsWith("#");
 async function runWithConcurrency(items, concurrency, worker) {
@@ -5422,7 +5422,7 @@ async function runWithConcurrency(items, concurrency, worker) {
 }
 function createSymbolClassifier(symbol, caseSensitive = true) {
   const fl = caseSensitive ? "" : "i";
-  const s = `${/^[A-Za-z0-9_]/.test(symbol) ? "\\b" : ""}${escapeRegExp(symbol)}${/[A-Za-z0-9_]$/.test(symbol) ? "\\b" : ""}`;
+  const s = buildSymbolRegexPattern(symbol);
   const mod = "(?:public|private|protected|internal|static|final|abstract|sealed|partial|readonly|virtual|override|async|synchronized|inline|constexpr|explicit|extern|friend|get|set)";
   const impExpRe = new RegExp(`^(?:import\\b|export\\s+(?:type\\s+)?\\{|export\\s+\\*|export\\s+default\\s+${s}(?![A-Za-z0-9_$])|from\\s+\\S+\\s+import\\b|(?:pub(?:\\([^)]*\\))?\\s+)?use\\s+|(?:module\\.)?exports(?:\\.[A-Za-z0-9_$]+)?\\s*=)|\\brequire\\s*\\(`, fl);
   const defRes = [
@@ -18624,7 +18624,7 @@ var PROJECT_ROOT_MANIFESTS = [
 ];
 function inferProjectRootSync(targetPath, env) {
   const startDir = nearestExistingDirSync(targetPath);
-  if (!startDir) return null;
+  if (!startDir || detectNonWorkspaceCwd(env, startDir) !== null) return null;
   let cur = startDir;
   let nearestManifestDir = null;
   for (let depth = 0; depth < 32; depth++) {
@@ -18735,7 +18735,6 @@ function inferCwdFromExplicitAbsoluteTargets(toolName, args, env) {
         const pat = qObj.pattern;
         if (typeof pat !== "string" || !isFullAbsolutePath(pat.trim())) return null;
         relatedRootTargets.push(pat.trim());
-        absTargets.push(pat.trim());
       } else {
         return null;
       }
@@ -18750,9 +18749,14 @@ function inferCwdFromExplicitAbsoluteTargets(toolName, args, env) {
       absTargets.push(cCwd.trim());
     }
   }
-  for (const target of relatedRootTargets) {
-    const root = inferProjectRootSync(target, env);
-    if (root) return root;
+  if (relatedRootTargets.length > 0) {
+    let inferredRoot = null;
+    for (const target of relatedRootTargets) {
+      const root = inferProjectRootSync(target, env);
+      if (!root) return null;
+      if (!inferredRoot) inferredRoot = root;
+    }
+    return inferredRoot;
   }
   if (absTargets.length === 0) return null;
   for (const target of absTargets) {

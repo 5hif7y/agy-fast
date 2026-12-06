@@ -1777,11 +1777,14 @@ describe("MCP Stdio Server end-to-end", () => {
   it("infers repo/project root cwd for explicit absolute related.pattern without roots/list (Audit fix #4)", async () => {
     const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rel-infer-"));
     try {
-      // Seed a stray package.json and decoy file in fakeHome to verify upward walk NEVER climbs into $HOME
+      // Seed a stray package.json, decoy file, and direct $HOME target to verify upward walk
+      // NEVER climbs into $HOME and direct $HOME related targets fail fast instead of scanning $HOME
       await fs.writeFile(path.join(fakeHome, "package.json"), '{"name":"home-decoy"}\n', "utf8");
+      const strayHomeFile = path.join(fakeHome, "stray.ts");
+      await fs.writeFile(strayHomeFile, "export const strayVal = 1;\n", "utf8");
       await fs.writeFile(
         path.join(fakeHome, "home_decoy.ts"),
-        'import { leafFn } from "./loose/sub/leaf.js";\nexport const d = leafFn;\n',
+        'import { leafFn } from "./loose/sub/leaf.js";\nimport { strayVal } from "./stray.js";\nexport const d = [leafFn, strayVal];\n',
         "utf8",
       );
 
@@ -1884,6 +1887,10 @@ describe("MCP Stdio Server end-to-end", () => {
         { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "related", pattern: "src/core/engine.ts" }] } } },
         // 5. Mixed absolute related + unscoped sibling text query -> fails fast
         { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "related", pattern: gitEngine }, { type: "text", pattern: "runGitEngine" }] } } },
+        // 6. Explicit absolute related.pattern directly inside $HOME -> fails fast (must NOT scan $HOME)
+        { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "related", pattern: strayHomeFile }] } } },
+        // 7. Mixed explicit absolute workspace text query + direct $HOME related.pattern -> fails fast (no absTargets fallback)
+        { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "text", pattern: "runGitEngine", path: gitEngine }, { type: "related", pattern: strayHomeFile }] } } },
       ]);
       assert.equal(res.code, 0, res.stderr);
       const lines = res.stdout.trim().split("\n").map((l) => JSON.parse(l) as { id?: number; result?: { isError?: boolean; content?: Array<{ text?: string }> } });
@@ -1912,8 +1919,8 @@ describe("MCP Stdio Server end-to-end", () => {
       assert.match(tLoose, /Imports:\n  peer\.ts/);
       assert.doesNotMatch(tLoose, /home_decoy\.ts/);
 
-      // Verify fail-fast on relative related.pattern and mixed unscoped sibling query
-      for (const id of [5, 6]) {
+      // Verify fail-fast on relative related.pattern, mixed unscoped sibling query, and direct $HOME related targets
+      for (const id of [5, 6, 7, 8]) {
         const rErr = lines.find((l) => l.id === id);
         assert.equal(rErr?.result?.isError, true, `Expected call id=${id} to fail fast`);
         assert.match(rErr?.result?.content?.[0]?.text ?? "", /'cwd' is required/i);

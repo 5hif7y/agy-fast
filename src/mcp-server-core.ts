@@ -413,7 +413,7 @@ function inferProjectRootSync(
   env: NodeJS.ProcessEnv,
 ): string | null {
   const startDir = nearestExistingDirSync(targetPath);
-  if (!startDir) return null;
+  if (!startDir || detectNonWorkspaceCwd(env, startDir) !== null) return null;
 
   let cur = startDir;
   let nearestManifestDir: string | null = null;
@@ -555,7 +555,6 @@ function inferCwdFromExplicitAbsoluteTargets(
         const pat = qObj.pattern;
         if (typeof pat !== "string" || !isFullAbsolutePath(pat.trim())) return null;
         relatedRootTargets.push(pat.trim());
-        absTargets.push(pat.trim());
       } else {
         return null;
       }
@@ -571,9 +570,14 @@ function inferCwdFromExplicitAbsoluteTargets(
     }
   }
 
-  for (const target of relatedRootTargets) {
-    const root = inferProjectRootSync(target, env);
-    if (root) return root;
+  if (relatedRootTargets.length > 0) {
+    let inferredRoot: string | null = null;
+    for (const target of relatedRootTargets) {
+      const root = inferProjectRootSync(target, env);
+      if (!root) return null;
+      if (!inferredRoot) inferredRoot = root;
+    }
+    return inferredRoot;
   }
   if (absTargets.length === 0) return null;
   for (const target of absTargets) {
