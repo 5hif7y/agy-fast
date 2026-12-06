@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { execBinaryAsync } from "../src/utils/exec-utils.js";
 import {
   buildWorkspaceSnapshot,
   isHomeOrSystemRoot,
@@ -1322,6 +1323,551 @@ describe("session-start hook", () => {
       assert.match(warnMsg, /\(\+1 more\)/);
     } finally {
       await fs.rm(tmpRuleWs, { recursive: true, force: true });
+    }
+  });
+
+  it("emits compact Env anchor for pnpm/ESM/vitest and uv/pytest, deduplicates subdir reads, and respects scanTimeoutMs strictly", async () => {
+    const pnpmDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-env-pnpm-"));
+    const pnpmOverflowDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-env-pnpm-many-"));
+    const uvDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-env-uv-"));
+    const plainNoManifestDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-env-plain-"));
+
+    try {
+      // 1a. pnpm-lock.yaml + ESM + vitest + typecheck/lint already shown on Project: line (no duplicate scripts:)
+      await fs.writeFile(path.join(pnpmDir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
+      await fs.writeFile(
+        path.join(pnpmDir, "package.json"),
+        JSON.stringify({
+          name: "pnpm-esm-app",
+          type: "module",
+          scripts: { typecheck: "tsc --noEmit", test: "vitest run", lint: "eslint ." },
+          devDependencies: { vitest: "^3.0.0" },
+        }),
+        "utf8",
+      );
+      await fs.mkdir(path.join(pnpmDir, "src"), { recursive: true });
+      await fs.writeFile(path.join(pnpmDir, "src", "index.ts"), "export const ok = true;\n", "utf8");
+
+      const pnpmSnap = await buildWorkspaceSnapshot(pnpmDir);
+      assert.ok(pnpmSnap);
+      assert.ok(Buffer.byteLength(pnpmSnap, "utf8") <= 1500);
+      assert.match(
+        pnpmSnap,
+        /Project:\n  - package\.json \(pnpm-esm-app\) scripts: typecheck, test, lint\nEnv: pnpm \| ESM \| test: vitest(?:\n|$)/,
+      );
+      const pnpmEnvLine = pnpmSnap.split("\n").find((l) => l.startsWith("Env:")) ?? "";
+      assert.ok(pnpmEnvLine.length <= 96, `Env line exceeded 96 chars: ${pnpmEnvLine}`);
+
+      // 1b. When >12 scripts hide typecheck/test/lint from Project:, Env surfaces up to 3 verify scripts <= 96 chars
+      await fs.writeFile(path.join(pnpmOverflowDir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
+      await fs.writeFile(
+        path.join(pnpmOverflowDir, "package.json"),
+        JSON.stringify({
+          name: "pnpm-many-scripts",
+          type: "module",
+          scripts: {
+            dev: "vite",
+            start: "node dist/index.js",
+            clean: "rm -rf dist",
+            format: "prettier -w .",
+            preview: "vite preview",
+            codegen: "graphql-codegen",
+            docs: "typedoc",
+            seed: "node scripts/seed.js",
+            migrate: "prisma migrate dev",
+            release: "changeset publish",
+            analyze: "vite-bundle-visualizer",
+            storybook: "storybook dev",
+            typecheck: "tsc --noEmit",
+            test: "vitest run",
+            lint: "eslint .",
+            build: "vite build",
+          },
+          devDependencies: { vitest: "^3.0.0" },
+        }),
+        "utf8",
+      );
+      const overflowSnap = await buildWorkspaceSnapshot(pnpmOverflowDir);
+      assert.ok(overflowSnap);
+      assert.ok(Buffer.byteLength(overflowSnap, "utf8") <= 1500);
+      assert.match(
+        overflowSnap,
+        /^Env: pnpm \| ESM \| test: vitest \| scripts: typecheck, test, lint$/m,
+      );
+      const overflowEnvLine = overflowSnap.split("\n").find((l) => l.startsWith("Env:")) ?? "";
+      assert.ok(overflowEnvLine.length <= 96, `Env line exceeded 96 chars: ${overflowEnvLine}`);
+
+      // Even under tight byte capping (simulating huge repo), Env: anchor is preserved right after Project:
+      const cappedSnap = await buildWorkspaceSnapshot(pnpmOverflowDir, { maxChars: 360, maxBytes: 360 });
+      assert.ok(cappedSnap);
+      assert.ok(Buffer.byteLength(cappedSnap, "utf8") <= 360);
+      assert.match(cappedSnap, /^Env: pnpm \| ESM \| test: vitest \| scripts: typecheck, test, lint$/m);
+
+      // 2. uv.lock + pyproject.toml (pytest) renders Env: uv | test: pytest
+      await fs.writeFile(path.join(uvDir, "uv.lock"), "version = 1\n", "utf8");
+      await fs.writeFile(
+        path.join(uvDir, "pyproject.toml"),
+        "[project]\nname = 'demo-py'\n\n[tool.pytest.ini_options]\ntestpaths = ['tests']\n",
+        "utf8",
+      );
+      const uvSnap = await buildWorkspaceSnapshot(uvDir);
+      assert.ok(uvSnap);
+      assert.ok(Buffer.byteLength(uvSnap, "utf8") <= 1500);
+      assert.match(uvSnap, /^Env: uv \| test: pytest$/m);
+
+      // 3. Plain directory without manifests/lockfiles emits NO Env: line (0 B overhead)
+      await fs.writeFile(path.join(plainNoManifestDir, "README.md"), "# Notes\n", "utf8");
+      await fs.writeFile(path.join(plainNoManifestDir, "notes.txt"), "hello\n", "utf8");
+      const plainSnap = await buildWorkspaceSnapshot(plainNoManifestDir);
+      assert.ok(plainSnap);
+      assert.doesNotMatch(plainSnap, /^Env:/m);
+
+      // 4. Monorepo without root lockfile surfaces 1-level subproject Env cues (e.g. v2(pnpm, vitest))
+      const monoDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-env-mono-"));
+      try {
+        await fs.mkdir(path.join(monoDir, "v2"), { recursive: true });
+        await fs.mkdir(path.join(monoDir, "web"), { recursive: true });
+        await fs.writeFile(path.join(monoDir, "v2", "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
+        await fs.writeFile(path.join(monoDir, "v2", "vitest.config.ts"), "export default {};\n", "utf8");
+        await fs.writeFile(
+          path.join(monoDir, "web", "package.json"),
+          JSON.stringify({ name: "demo-web", scripts: { test: "node --test" } }),
+          "utf8",
+        );
+        await fs.writeFile(path.join(monoDir, "web", "package-lock.json"), "{}\n", "utf8");
+        const monoSnap = await buildWorkspaceSnapshot(monoDir);
+        assert.ok(monoSnap);
+        assert.ok(Buffer.byteLength(monoSnap, "utf8") <= 1500);
+        assert.match(monoSnap, /^Env: v2\(pnpm, vitest\) \| web\(npm, node:test\)$/m);
+
+        // 4b. Deduplicate 1-level subdir readdir across Layout and Project/Env inspection
+        const origReaddirDedup = fs.readdir as (...args: unknown[]) => Promise<unknown>;
+        const readdirCounts = new Map<string, number>();
+        (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = (
+          p: unknown,
+          ...rest: unknown[]
+        ) => {
+          const key = path.resolve(String(p));
+          readdirCounts.set(key, (readdirCounts.get(key) ?? 0) + 1);
+          return origReaddirDedup(p, ...rest);
+        };
+        try {
+          const dedupSnap = await buildWorkspaceSnapshot(monoDir);
+          assert.ok(dedupSnap);
+          assert.match(dedupSnap, /^Env: v2\(pnpm, vitest\) \| web\(npm, node:test\)$/m);
+          assert.equal(readdirCounts.get(path.resolve(monoDir, "v2")), 1);
+          assert.equal(readdirCounts.get(path.resolve(monoDir, "web")), 1);
+        } finally {
+          (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = origReaddirDedup;
+        }
+      } finally {
+        await fs.rm(monoDir, { recursive: true, force: true });
+      }
+
+      // 5. Root Project/Env survives slow isHomeOrSystemRoot realpath while staying strictly within scanTimeoutMs (no +150ms overrun)
+      const origRealpath = fs.realpath as (...args: unknown[]) => Promise<unknown>;
+      const pendingRealpathTimers: NodeJS.Timeout[] = [];
+      (fs as unknown as { realpath: (...args: unknown[]) => Promise<unknown> }).realpath = (
+        p: unknown,
+        ...rest: unknown[]
+      ) => {
+        return new Promise<unknown>((resolve, reject) => {
+          const t = setTimeout(() => {
+            origRealpath(p, ...rest).then(resolve, reject);
+          }, 200);
+          t.unref();
+          pendingRealpathTimers.push(t);
+        });
+      };
+      try {
+        const start = Date.now();
+        const graceSnap = await buildWorkspaceSnapshot(pnpmDir, { scanTimeoutMs: 40 });
+        const elapsed = Date.now() - start;
+        assert.ok(graceSnap);
+        assert.ok(elapsed < 150, `Expected scan to stay strictly bounded by scanTimeoutMs, got ${elapsed}ms`);
+        assert.match(graceSnap, /Project:\n  - package\.json \(pnpm-esm-app\)/);
+        assert.match(graceSnap, /^Env: pnpm \| ESM \| test: vitest$/m);
+      } finally {
+        for (const t of pendingRealpathTimers) clearTimeout(t);
+        (fs as unknown as { realpath: (...args: unknown[]) => Promise<unknown> }).realpath = origRealpath;
+      }
+
+      // 6. Slow root manifest readFile must NOT get an extra +150ms overrun past scanTimeoutMs
+      const origReadFileSlow = fs.readFile as (...args: unknown[]) => Promise<unknown>;
+      const slowPkgPath = path.resolve(pnpmDir, "package.json");
+      const pendingReadTimers: NodeJS.Timeout[] = [];
+      (fs as unknown as { readFile: (...args: unknown[]) => Promise<unknown> }).readFile = (
+        p: unknown,
+        ...rest: unknown[]
+      ) => {
+        if (path.resolve(String(p)) === slowPkgPath) {
+          return new Promise<unknown>((resolve, reject) => {
+            const t = setTimeout(() => {
+              origReadFileSlow(p, ...rest).then(resolve, reject);
+            }, 300);
+            t.unref();
+            pendingReadTimers.push(t);
+          });
+        }
+        return origReadFileSlow(p, ...rest);
+      };
+      try {
+        const start = Date.now();
+        const slowManifestSnap = await buildWorkspaceSnapshot(pnpmDir, { scanTimeoutMs: 40 });
+        const elapsed = Date.now() - start;
+        assert.ok(slowManifestSnap);
+        assert.ok(
+          elapsed < 150,
+          `Expected slow root manifest read to respect scanTimeoutMs without +150ms overrun, got ${elapsed}ms`,
+        );
+      } finally {
+        for (const t of pendingReadTimers) clearTimeout(t);
+        (fs as unknown as { readFile: (...args: unknown[]) => Promise<unknown> }).readFile = origReadFileSlow;
+      }
+    } finally {
+      await fs.rm(pnpmDir, { recursive: true, force: true });
+      await fs.rm(pnpmOverflowDir, { recursive: true, force: true });
+      await fs.rm(uvDir, { recursive: true, force: true });
+      await fs.rm(plainNoManifestDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips doomed manifest probes on EACCES/EPERM/ENOENT unreadable subdirs", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-eacces-sub-"));
+    const lockedDir = path.join(tmpDir, "locked-svc");
+    const vanishedDir = path.join(tmpDir, "vanished-svc");
+    const okDir = path.join(tmpDir, "web");
+    try {
+      await fs.mkdir(lockedDir, { recursive: true });
+      await fs.mkdir(vanishedDir, { recursive: true });
+      await fs.mkdir(okDir, { recursive: true });
+      await fs.writeFile(
+        path.join(okDir, "package.json"),
+        JSON.stringify({ name: "healthy-web", scripts: { test: "vitest run" } }),
+        "utf8",
+      );
+      await fs.writeFile(path.join(okDir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
+
+      // 1. Cross-platform mocked EACCES + ENOENT on subdir readdir: 0 readFile/access probes against unreadable subdirs
+      const origReaddir = fs.readdir as (...args: unknown[]) => Promise<unknown>;
+      const origReadFile = fs.readFile as (...args: unknown[]) => Promise<unknown>;
+      const origAccess = fs.access as (...args: unknown[]) => Promise<unknown>;
+      const probedPaths: string[] = [];
+      const readdirCounts = new Map<string, number>();
+
+      (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = (
+        p: unknown,
+        ...rest: unknown[]
+      ) => {
+        const resolved = path.resolve(String(p));
+        readdirCounts.set(resolved, (readdirCounts.get(resolved) ?? 0) + 1);
+        if (resolved === path.resolve(lockedDir)) {
+          const err = Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+          return Promise.reject(err);
+        }
+        if (resolved === path.resolve(vanishedDir)) {
+          const err = Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" });
+          return Promise.reject(err);
+        }
+        return origReaddir(p, ...rest);
+      };
+      (fs as unknown as { readFile: (...args: unknown[]) => Promise<unknown> }).readFile = (
+        p: unknown,
+        ...rest: unknown[]
+      ) => {
+        probedPaths.push(path.resolve(String(p)));
+        return origReadFile(p, ...rest);
+      };
+      (fs as unknown as { access: (...args: unknown[]) => Promise<unknown> }).access = (
+        p: unknown,
+        ...rest: unknown[]
+      ) => {
+        probedPaths.push(path.resolve(String(p)));
+        return origAccess(p, ...rest);
+      };
+
+      try {
+        const snap = await buildWorkspaceSnapshot(tmpDir);
+        assert.ok(snap);
+        assert.doesNotMatch(snap, /scan timed out/);
+        assert.match(snap, /web\/package\.json \(healthy-web\)/);
+        assert.match(snap, /^Env: web\(pnpm, vitest\)$/m);
+        assert.equal(readdirCounts.get(path.resolve(lockedDir)), 1);
+        assert.equal(readdirCounts.get(path.resolve(vanishedDir)), 1);
+        const doomedProbes = probedPaths.filter(
+          (p) =>
+            p.startsWith(path.resolve(lockedDir) + path.sep) ||
+            p.startsWith(path.resolve(vanishedDir) + path.sep),
+        );
+        assert.deepEqual(
+          doomedProbes,
+          [],
+          `Expected 0 manifest probes against unreadable subdirs, got: ${doomedProbes.join(", ")}`,
+        );
+      } finally {
+        (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = origReaddir;
+        (fs as unknown as { readFile: (...args: unknown[]) => Promise<unknown> }).readFile = origReadFile;
+        (fs as unknown as { access: (...args: unknown[]) => Promise<unknown> }).access = origAccess;
+      }
+
+      // 2. Real POSIX chmod 0o000 verification (skipped on Windows or root uid 0)
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        const posixProbes: string[] = [];
+        await fs.chmod(lockedDir, 0o000);
+        try {
+          (fs as unknown as { readFile: (...args: unknown[]) => Promise<unknown> }).readFile = (
+            p: unknown,
+            ...rest: unknown[]
+          ) => {
+            posixProbes.push(path.resolve(String(p)));
+            return origReadFile(p, ...rest);
+          };
+          (fs as unknown as { access: (...args: unknown[]) => Promise<unknown> }).access = (
+            p: unknown,
+            ...rest: unknown[]
+          ) => {
+            posixProbes.push(path.resolve(String(p)));
+            return origAccess(p, ...rest);
+          };
+          const posixSnap = await buildWorkspaceSnapshot(tmpDir);
+          assert.ok(posixSnap);
+          assert.doesNotMatch(posixSnap, /scan timed out/);
+          assert.match(posixSnap, /web\/package\.json \(healthy-web\)/);
+          const lockedProbes = posixProbes.filter((p) =>
+            p.startsWith(path.resolve(lockedDir) + path.sep),
+          );
+          assert.deepEqual(
+            lockedProbes,
+            [],
+            `Expected 0 manifest probes against chmod 000 dir, got: ${lockedProbes.join(", ")}`,
+          );
+        } finally {
+          (fs as unknown as { readFile: (...args: unknown[]) => Promise<unknown> }).readFile = origReadFile;
+          (fs as unknown as { access: (...args: unknown[]) => Promise<unknown> }).access = origAccess;
+          await fs.chmod(lockedDir, 0o755);
+        }
+      }
+    } finally {
+      await fs.chmod(lockedDir, 0o755).catch(() => {});
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to bounded hardened git status -uno on timeout and enforces <=1500 UTF-8 bytes", async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-git-uno-"));
+    try {
+      await fs.mkdir(path.join(repoDir, "packages", "app", "src"), { recursive: true });
+      await fs.writeFile(
+        path.join(repoDir, "package.json"),
+        JSON.stringify({ name: "large-repo", type: "module", scripts: { test: "vitest run" } }),
+        "utf8",
+      );
+      await fs.writeFile(path.join(repoDir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
+      await fs.writeFile(path.join(repoDir, "packages", "app", "src", "main.ts"), "export const v = 1;\n", "utf8");
+
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      execFileSync("git", ["add", "."], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "feat: initial baseline"], { cwd: repoDir });
+
+      // Modify a tracked file and add a new untracked file
+      await fs.writeFile(path.join(repoDir, "packages", "app", "src", "main.ts"), "export const v = 2;\n", "utf8");
+      await fs.writeFile(path.join(repoDir, "untracked-noise.txt"), "noise\n", "utf8");
+
+      // 1. Primary git status times out -> real git status -uno fallback runs with hardened flags & tight timeout
+      const capturedFallbackCalls: Array<{ args: string[]; timeoutMs?: number }> = [];
+      const fallbackSnap = await buildWorkspaceSnapshot(repoDir, {
+        gitTimeoutMs: 800,
+        gitExec: async (bin, args, opts) => {
+          if (args.includes("status") && !args.includes("-uno")) {
+            return {
+              exitCode: null,
+              signal: "SIGTERM",
+              timedOut: true,
+              durationMs: 800,
+              stdout: "",
+              stderr: "",
+              truncated: false,
+            };
+          }
+          if (args.includes("status") && args.includes("-uno")) {
+            capturedFallbackCalls.push({ args: [...args], timeoutMs: opts?.timeoutMs });
+          }
+          return execBinaryAsync(bin, args, opts);
+        },
+      });
+      assert.ok(fallbackSnap);
+      assert.ok(Buffer.byteLength(fallbackSnap, "utf8") <= 1500);
+      assert.equal(capturedFallbackCalls.length, 1);
+      const fb = capturedFallbackCalls[0]!;
+      assert.ok(fb.args.includes("--no-optional-locks"));
+      assert.ok(fb.args.includes("core.fsmonitor=false"));
+      assert.ok(fb.args.includes("core.quotePath=false"));
+      assert.ok(fb.args.includes("diff.external="));
+      assert.ok(fb.args.includes("gpg.program=false"));
+      assert.ok(fb.args.includes("--porcelain=v1"));
+      assert.ok(fb.args.includes("--branch"));
+      assert.ok(fb.args.includes("-uno"));
+      assert.ok(
+        typeof fb.timeoutMs === "number" && fb.timeoutMs > 0 && fb.timeoutMs <= 350,
+        `Expected tight bounded -uno timeout <=350ms, got ${String(fb.timeoutMs)}`,
+      );
+      assert.match(fallbackSnap, /Git: branch `main`/);
+      assert.match(
+        fallbackSnap,
+        /Modified \(1, untracked omitted on timeout\): M packages\/app\/src\/main\.ts/,
+      );
+      assert.doesNotMatch(fallbackSnap, /untracked-noise\.txt\b.*Modified/);
+      assert.match(fallbackSnap, /feat: initial baseline/);
+
+      // 2. Nested workspace also runs real `git status --porcelain=v1 --branch -uno -- .` cleanly
+      const nestedDir = path.join(repoDir, "packages", "app");
+      const nestedFallbackSnap = await buildWorkspaceSnapshot(nestedDir, {
+        gitTimeoutMs: 800,
+        gitExec: async (bin, args, opts) => {
+          if (args.includes("status") && !args.includes("-uno")) {
+            return {
+              exitCode: null,
+              signal: "SIGTERM",
+              timedOut: true,
+              durationMs: 800,
+              stdout: "",
+              stderr: "",
+              truncated: false,
+            };
+          }
+          return execBinaryAsync(bin, args, opts);
+        },
+      });
+      assert.ok(nestedFallbackSnap);
+      assert.match(nestedFallbackSnap, /Git: branch `main` \(repo root: \.\.\/\.\.\)/);
+      assert.match(
+        nestedFallbackSnap,
+        /Modified \(1, untracked omitted on timeout\): M src\/main\.ts/,
+      );
+
+      // 3. Clean tracked tree on -uno fallback annotates clean line cleanly
+      const cleanFallbackSnap = await buildWorkspaceSnapshot(repoDir, {
+        gitTimeoutMs: 800,
+        gitExec: async (_bin, args) => {
+          if (args.includes("status") && !args.includes("-uno")) {
+            return {
+              exitCode: null,
+              signal: "SIGTERM",
+              timedOut: true,
+              durationMs: 800,
+              stdout: "",
+              stderr: "",
+              truncated: false,
+            };
+          }
+          if (args.includes("status") && args.includes("-uno")) {
+            return {
+              exitCode: 0,
+              signal: null,
+              timedOut: false,
+              durationMs: 15,
+              stdout: "## main...origin/main\n",
+              stderr: "",
+              truncated: false,
+            };
+          }
+          return {
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            durationMs: 10,
+            stdout: "abc1234 feat: initial baseline\n",
+            stderr: "",
+            truncated: false,
+          };
+        },
+      });
+      assert.ok(cleanFallbackSnap);
+      assert.match(cleanFallbackSnap, /Git: branch `main`/);
+      assert.match(cleanFallbackSnap, /Working tree: clean \(untracked omitted on timeout\)/);
+
+      // 4. Non-timeout git status error must NOT trigger a -uno retry
+      let unoCalledOnError = false;
+      const errSnap = await buildWorkspaceSnapshot(repoDir, {
+        gitExec: async (_bin, args) => {
+          if (args.includes("-uno")) unoCalledOnError = true;
+          if (args.includes("status")) {
+            return {
+              exitCode: 128,
+              signal: null,
+              timedOut: false,
+              durationMs: 5,
+              stdout: "",
+              stderr: "fatal: index corrupt",
+              truncated: false,
+            };
+          }
+          return {
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            durationMs: 5,
+            stdout: "abc1234 feat: initial baseline\n",
+            stderr: "",
+            truncated: false,
+          };
+        },
+      });
+      assert.ok(errSnap);
+      assert.equal(unoCalledOnError, false);
+      assert.match(errSnap, /Working tree: unknown \(git status failed\)/);
+
+      // 5. Combined heavy workspace with Env + CJK filenames + -uno fallback stays strictly <= 1500 UTF-8 bytes
+      for (let i = 0; i < 16; i++) {
+        await fs.writeFile(
+          path.join(repoDir, `中文模块文件名称很长_${String(i).padStart(2, "0")}_🚀数据.ts`),
+          "export {};\n",
+          "utf8",
+        );
+      }
+      const heavySnap = await buildWorkspaceSnapshot(repoDir, {
+        maxChars: 1500,
+        maxBytes: 1500,
+        gitExec: async (bin, args, opts) => {
+          if (args.includes("status") && !args.includes("-uno")) {
+            return {
+              exitCode: null,
+              signal: "SIGTERM",
+              timedOut: true,
+              durationMs: 800,
+              stdout: "",
+              stderr: "",
+              truncated: false,
+            };
+          }
+          return execBinaryAsync(bin, args, opts);
+        },
+      });
+      assert.ok(heavySnap);
+      assert.ok(heavySnap.length <= 1500, `Expected <=1500 chars, got ${heavySnap.length}`);
+      assert.ok(
+        Buffer.byteLength(heavySnap, "utf8") <= 1500,
+        `Expected <=1500 UTF-8 bytes, got ${Buffer.byteLength(heavySnap, "utf8")}`,
+      );
+      assert.equal(
+        /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(heavySnap),
+        false,
+        "Snapshot must not contain unpaired UTF-16 surrogates",
+      );
+      assert.match(heavySnap, /^Env: pnpm \| ESM \| test: vitest$/m);
+      assert.match(heavySnap, /untracked omitted on timeout/);
+
+      // Also verify SessionStart hook subprocess keeps Env + Project + Layout strictly <= 1500 UTF-8 bytes
+      const hookRes = await runHook(JSON.stringify({ cwd: repoDir, workspacePaths: [repoDir] }));
+      assert.equal(hookRes.code, 0);
+      const hookMsg: string = JSON.parse(hookRes.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+      assert.ok(hookMsg);
+      assert.ok(Buffer.byteLength(hookMsg, "utf8") <= 1500);
+      assert.match(hookMsg, /^Env: pnpm \| ESM \| test: vitest$/m);
+    } finally {
+      await fs.rm(repoDir, { recursive: true, force: true });
     }
   });
 });
