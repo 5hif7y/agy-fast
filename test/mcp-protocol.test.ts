@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -433,6 +433,11 @@ describe("MCP Stdio Server end-to-end", () => {
       const readSlicesTool = tools.find((t) => t.name === "read_slices")!;
       assert.match(readSlicesTool.description, /5-8/);
       assert.doesNotMatch(readSlicesTool.description, /10-20/);
+      assert.deepEqual(batchQueryProps?.enclosing, { type: "boolean" });
+      assert.deepEqual(
+        (batchQueryProps?.type as { enum?: string[] } | undefined)?.enum,
+        ["text", "regex", "glob", "fuzzy", "git", "symbol", "related"],
+      );
     }
   });
 
@@ -1515,6 +1520,11 @@ describe("MCP Stdio Server end-to-end", () => {
       ).items as Record<string, unknown>
     ).properties as Record<string, unknown>;
     assert.deepEqual(queryItemProps.pattern, { type: "string" });
+    assert.deepEqual(queryItemProps.enclosing, { type: "boolean" });
+    assert.deepEqual(
+      (queryItemProps.type as { enum?: string[] }).enum,
+      ["text", "regex", "glob", "fuzzy", "git", "symbol", "related"],
+    );
 
     // Runtime validation remains intact even when minItems/minimum are stripped from schema
     const runtimeCheck = await sendMessagesToServer(
@@ -1781,6 +1791,162 @@ describe("MCP Stdio Server end-to-end", () => {
     }
   });
 
+  it("infers repo/project root cwd for explicit absolute related.pattern without roots/list (Audit fix #4)", async () => {
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rel-infer-"));
+    try {
+      // Seed a stray package.json, decoy file, and direct $HOME target to verify upward walk
+      // NEVER climbs into $HOME and direct $HOME related targets fail fast instead of scanning $HOME
+      await fs.writeFile(path.join(fakeHome, "package.json"), '{"name":"home-decoy"}\n', "utf8");
+      const strayHomeFile = path.join(fakeHome, "stray.ts");
+      await fs.writeFile(strayHomeFile, "export const strayVal = 1;\n", "utf8");
+      await fs.writeFile(
+        path.join(fakeHome, "home_decoy.ts"),
+        'import { leafFn } from "./loose/sub/leaf.js";\nimport { strayVal } from "./stray.js";\nexport const d = [leafFn, strayVal];\n',
+        "utf8",
+      );
+
+      // 1. Git repository with nested target, ../ relative import, root test/, reverse importer, and git co-change
+      const gitRepo = path.join(fakeHome, "git-repo");
+      await fs.mkdir(path.join(gitRepo, "src", "core"), { recursive: true });
+      await fs.mkdir(path.join(gitRepo, "src", "sub"), { recursive: true });
+      await fs.mkdir(path.join(gitRepo, "test"), { recursive: true });
+      const gitEngine = path.join(gitRepo, "src", "core", "engine.ts");
+      await fs.writeFile(path.join(gitRepo, "src", "sub", "index.ts"), "export const s = 1;\n", "utf8");
+      await fs.writeFile(
+        gitEngine,
+        'import { s } from "../sub";\nexport function runGitEngine() { return s; }\n',
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(gitRepo, "src", "app.ts"),
+        'import { runGitEngine } from "./core/engine.js";\nexport const main = () => runGitEngine();\n',
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(gitRepo, "test", "engine.test.ts"),
+        'import { runGitEngine } from "../src/core/engine.js";\nconsole.log(runGitEngine());\n',
+        "utf8",
+      );
+      await fs.writeFile(path.join(gitRepo, "src", "config.ts"), "export const cfg = 1;\n", "utf8");
+      execFileSync("git", ["init", "-q"], { cwd: gitRepo });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: gitRepo });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: gitRepo });
+      execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: gitRepo });
+      execFileSync("git", ["add", "."], { cwd: gitRepo });
+      execFileSync("git", ["commit", "-q", "-m", "c1"], { cwd: gitRepo });
+      await fs.appendFile(gitEngine, "// v2\n");
+      await fs.appendFile(path.join(gitRepo, "src", "config.ts"), "// v2\n");
+      execFileSync("git", ["add", "src/core/engine.ts", "src/config.ts"], { cwd: gitRepo });
+      execFileSync("git", ["commit", "-q", "-m", "c2"], { cwd: gitRepo });
+
+      // 2. Non-git project with package.json manifest fallback
+      const pkgProj = path.join(fakeHome, "pkg-proj");
+      await fs.mkdir(path.join(pkgProj, "src", "core"), { recursive: true });
+      await fs.mkdir(path.join(pkgProj, "src", "sub"), { recursive: true });
+      await fs.mkdir(path.join(pkgProj, "test"), { recursive: true });
+      await fs.writeFile(path.join(pkgProj, "package.json"), '{"name":"pkg-proj"}\n', "utf8");
+      const pkgEngine = path.join(pkgProj, "src", "core", "engine.ts");
+      await fs.writeFile(path.join(pkgProj, "src", "sub", "index.ts"), "export const s = 2;\n", "utf8");
+      await fs.writeFile(pkgEngine, 'import { s } from "../sub";\nexport const p = s;\n', "utf8");
+      await fs.writeFile(path.join(pkgProj, "test", "engine.test.ts"), "export const t = true;\n", "utf8");
+
+      // 3. Manifest-less nested folder inside fakeHome (must stop before fakeHome's stray package.json)
+      const looseSub = path.join(fakeHome, "loose", "sub");
+      await fs.mkdir(looseSub, { recursive: true });
+      const leafFile = path.join(looseSub, "leaf.ts");
+      await fs.writeFile(path.join(looseSub, "peer.ts"), "export const peer = 1;\n", "utf8");
+      await fs.writeFile(leafFile, 'import { peer } from "./peer.js";\nexport function leafFn() { return peer; }\n', "utf8");
+
+      const runInHome = (msgs: unknown[]): Promise<{ code: number | null; stdout: string; stderr: string }> =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [MCP_SERVER_SCRIPT], {
+            cwd: fakeHome,
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            env: buildCleanServerEnv({ HOME: fakeHome, USERPROFILE: fakeHome }),
+          });
+          let stdout = "";
+          let stderr = "";
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            reject(new Error("MCP server test timed out"));
+          }, 10_000);
+          timer.unref();
+          child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+          child.on("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          child.on("close", (code) => {
+            clearTimeout(timer);
+            resolve({ code, stdout, stderr });
+          });
+          for (const m of msgs) child.stdin.write(`${JSON.stringify(m)}\n`);
+          child.stdin.end();
+        });
+
+      const res = await runInHome([
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "no-roots-host", version: "1.0.0" } },
+        },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        // 1. Absolute related.pattern inside git repo -> walks up to gitRepo root
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "related", pattern: gitEngine }] } } },
+        // 2. Absolute related.pattern inside non-git package.json project -> walks up to pkgProj root
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "related", pattern: pkgEngine }] } } },
+        // 3. Manifest-less folder inside $HOME (which has stray package.json) -> stays in loose/sub, never scans $HOME
+        { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "related", pattern: leafFile }] } } },
+        // 4. Relative related.pattern without cwd -> fails fast
+        { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "related", pattern: "src/core/engine.ts" }] } } },
+        // 5. Mixed absolute related + unscoped sibling text query -> fails fast
+        { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "related", pattern: gitEngine }, { type: "text", pattern: "runGitEngine" }] } } },
+        // 6. Explicit absolute related.pattern directly inside $HOME -> fails fast (must NOT scan $HOME)
+        { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "related", pattern: strayHomeFile }] } } },
+        // 7. Mixed explicit absolute workspace text query + direct $HOME related.pattern -> fails fast (no absTargets fallback)
+        { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "text", pattern: "runGitEngine", path: gitEngine }, { type: "related", pattern: strayHomeFile }] } } },
+      ]);
+      assert.equal(res.code, 0, res.stderr);
+      const lines = res.stdout.trim().split("\n").map((l) => JSON.parse(l) as { id?: number; result?: { isError?: boolean; content?: Array<{ text?: string }> } });
+
+      // Verify git repo root inference
+      const rGit = lines.find((l) => l.id === 2);
+      assert.equal(rGit?.result?.isError, false, rGit?.result?.content?.[0]?.text);
+      const tGit = rGit?.result?.content?.[0]?.text ?? "";
+      assert.match(tGit, /Imports:\n  src\/sub\/index\.ts/);
+      assert.match(tGit, /Imported by:\n[\s\S]*src\/app\.ts/);
+      assert.match(tGit, /Imported by:\n[\s\S]*test\/engine\.test\.ts/);
+      assert.match(tGit, /Tests:\n  test\/engine\.test\.ts/);
+      assert.match(tGit, /Git co-change:\n[\s\S]*src\/config\.ts \(2\/2\)/);
+
+      // Verify non-git manifest fallback root inference
+      const rPkg = lines.find((l) => l.id === 3);
+      assert.equal(rPkg?.result?.isError, false, rPkg?.result?.content?.[0]?.text);
+      const tPkg = rPkg?.result?.content?.[0]?.text ?? "";
+      assert.match(tPkg, /Imports:\n  src\/sub\/index\.ts/);
+      assert.match(tPkg, /Tests:\n  test\/engine\.test\.ts/);
+
+      // Verify upward walk stops before $HOME (does not pick up home_decoy.ts)
+      const rLoose = lines.find((l) => l.id === 4);
+      assert.equal(rLoose?.result?.isError, false, rLoose?.result?.content?.[0]?.text);
+      const tLoose = rLoose?.result?.content?.[0]?.text ?? "";
+      assert.match(tLoose, /Imports:\n  peer\.ts/);
+      assert.doesNotMatch(tLoose, /home_decoy\.ts/);
+
+      // Verify fail-fast on relative related.pattern, mixed unscoped sibling query, and direct $HOME related targets
+      for (const id of [5, 6, 7, 8]) {
+        const rErr = lines.find((l) => l.id === id);
+        assert.equal(rErr?.result?.isError, true, `Expected call id=${id} to fail fast`);
+        assert.match(rErr?.result?.content?.[0]?.text ?? "", /'cwd' is required/i);
+      }
+    } finally {
+      await fs.rm(fakeHome, { recursive: true, force: true });
+    }
+  });
+
   it("terminates active detached run_checks child process groups on SIGTERM and documents failFast in rules/AGENTS.md", async () => {
     const agentsMd = await fs.readFile(path.resolve(process.cwd(), "rules", "AGENTS.md"), "utf8");
     assert.match(agentsMd, /- `run_checks`:[^\n]*failFast\?: boolean/);
@@ -1788,6 +1954,7 @@ describe("MCP Stdio Server end-to-end", () => {
     assert.match(agentsMd, /- `read_slices`:[^\n]*symbols\?: string\[\]/);
     assert.match(agentsMd, /5–8 medium\/large/);
     assert.doesNotMatch(agentsMd, /10[-–]20/);
+    assert.match(agentsMd, /- `batch_search`:[^\n]*"symbol"\|"related"[^\n]*enclosing\?/);
 
     if (process.platform === "win32") return;
 

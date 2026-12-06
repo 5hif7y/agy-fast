@@ -6,7 +6,7 @@ Built-in `read_file` is locally allowlisted by `agy_tool_safety` (**0** cloud re
 | :--- | :--- |
 | `1–2` unknown files `<=800` lines OR any known ranges (even 4–8 scattered) | Built-in `read_file` (parallel, `StartLine`/`EndLine` `<=200` lines/call) |
 | Single unknown file `>800` lines OR `>=3` unknown `>300`-line files (prefer `5–8` medium/large, more for small/`skeleton`, max 40; TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML) | `quick_outline` (`mode: "skeleton"` for signatures without bodies; `read_slices` for `symbols` bodies or 1–2 tiny `<=120`-line slices) |
-| `>=2` `text`/`regex`/`glob`/`fuzzy`/read-only `git` queries (cross-repo via `path`) | `batch_search` (pack ALL same-turn queries in 1 call; `<=8.8 KB`) |
+| `>=2` `text`/`regex`/`symbol`/`related`/`glob`/`fuzzy`/read-only `git` queries (cross-repo via `path`) | `batch_search` (pack ALL same-turn queries; `symbol`=def-first, `related`=imports/tests/co-change, `enclosing: true` over high `contextLines`; `<=8.8 KB`) |
 | `>=2` hunks in one file, `>=2` files, OR any edit + inline `verify` | `apply_edits` (`bestEffort: true` for `>=3` files; omit bounds on unique blocks) |
 | `>=2` non-interactive shell commands (or 1 command emitting `>10 KB` noisy logs) | `run_checks` (`outputMode: "compact"` default; single short cmds stay on `run_command`) |
 
@@ -21,7 +21,7 @@ Built-in `read_file` is locally allowlisted by `agy_tool_safety` (**0** cloud re
 
 ## Quick Schemas (`ServerName: "agy-fast_fast"`)
 
-- `batch_search`: `{ cwd?, queries: [{ type: "text"|"regex"|"glob"|"fuzzy"|"git", pattern, path?, glob?, fileType?, multiline?, outputMode?: "content"|"files_with_matches"|"count", sortBy?: "path"|"mtime", caseSensitive?, contextLines?: 0..20, maxResults?: 1..200 }], maxChars?: 500..8800 }` (1–20; `pattern` required, e.g. `"*"` for `glob`; `*`/`{a,b}`, no `|`; read-only git; `text`/`regex` skip lockfiles, `*.min.{js,css,mjs,cjs}`, `*.map` unless targeted by `path`/`glob`)
+- `batch_search`: `{ cwd?, queries: [{ type: "text"|"regex"|"symbol"|"related"|"glob"|"fuzzy"|"git", pattern, path?, glob?, fileType?, multiline?, enclosing?, outputMode?: "content"|"files_with_matches"|"count", sortBy?: "path"|"mtime", caseSensitive?, contextLines?: 0..20, maxResults?: 1..200 }], maxChars?: 500..8800 }` (1–20; `pattern` required, e.g. `"*"` for `glob`; `*`/`{a,b}`, no `|`; `symbol`=def-first, `related`=imports/tests/co-change; read-only git; `text`/`regex` skip lockfiles, `*.min.{js,css,mjs,cjs}`, `*.map` unless targeted by `path`/`glob`)
 - `apply_edits`: `{ cwd?, edits: [{ path, hunks?: [{ target, replacement, startLine?, endLine?, replaceAll? }], create?: string, overwrite?: boolean }], dryRun?, bestEffort?, diff?, verify?: string, verifyTimeoutSec?, maxVerifyChars?: 300..7500 }` (1–50; `create` XOR `hunks`; lazy mode accepts JSON string `edits`—follow `[agy-fast compat]` notice)
 - `quick_outline`: `{ cwd?, paths: string[], mode?: "outline"|"skeleton", maxChars?: 1000..8800 }` (prefer 5–8 medium/large, more for small/`skeleton`, max 40)
 - `read_slices`: `{ cwd?, outlines?: string[], symbols?: string[], slices?: [{ path, ranges: [[startLine, endLine], ...] }], lineRanges?: string[], maxChars?: 1000..8800 }` (`outlines` prefer 5–8 medium/large, max 40; `symbols`/`slices`/`lineRanges` max 30; `symbols`: `"path::sym1,Cls.m"`; `lineRanges`: `"path:s-e,s2-e2"`)
