@@ -1491,6 +1491,7 @@ describe("installer", () => {
       assert.match(sliceRulesOut, /`read_slices`/);
       assert.match(sliceRulesOut, /Pass explicit `cwd`/);
       assert.match(sliceRulesOut, /lineRanges/);
+      assert.match(sliceRulesOut, /5–8/);
       assert.match(sliceRulesOut, /<=150/);
       assert.match(sliceRulesOut, /--cli <slice>/);
       assert.ok(sliceRulesOut.includes('\\"\\$plugin\\"'));
@@ -1509,7 +1510,11 @@ describe("installer", () => {
         { env, encoding: "utf8" },
       );
       assert.match(subsetRulesOut, /`batch_search`/);
-      assert.match(subsetRulesOut, /contextLines.*0\.\.10/);
+      assert.match(subsetRulesOut, /5–8/);
+      assert.match(subsetRulesOut, /mode: "skeleton"/);
+      assert.match(subsetRulesOut, /symbol.*related.*enclosing/);
+      assert.match(subsetRulesOut, /contextLines.*0\.\.20/);
+      assert.match(subsetRulesOut, /failFast/);
       assert.match(subsetRulesOut, /150/);
       assert.match(subsetRulesOut, /--cli <search\|outline\|check>/);
       assert.doesNotMatch(subsetRulesOut, /`apply_edits`/);
