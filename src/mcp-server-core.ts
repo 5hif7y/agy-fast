@@ -1,9 +1,13 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpStdioServer, type McpToolDefinition } from "./protocol/mcp.js";
 import { MCP_CALL_BUDGET_SEC } from "./utils/exec-utils.js";
+import {
+  detectNonWorkspaceCwd,
+  inferCwdFromAllAbsoluteToolArgs,
+  isExplicitAbsoluteOrHomePath,
+} from "./utils/mcp-cwd.js";
 import {
   readSavedEditsFormatSync,
   resolveHostCompat,
@@ -15,16 +19,11 @@ import { runBatchSearch, type BatchSearchInput } from "./tools/batch-search.js";
 import {
   runQuickOutline,
   runReadSlices,
-  splitSymbolShorthandSpec,
   type QuickOutlineInput,
   type ReadSlicesInput,
 } from "./tools/read-slices.js";
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
-import {
-  canonicalizeDirSync,
-  detectPluginInstallDir,
-  isFullAbsolutePath,
-} from "./utils/session-workspace.js";
+import { detectPluginInstallDir } from "./utils/session-workspace.js";
 
 const SERVER_VERSION = "0.3.4";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
@@ -293,298 +292,12 @@ export function printMcpServerHelp(): void {
   );
 }
 
-function isSameDir(a: string, b: string): boolean {
-  const caseInsensitive =
-    process.platform === "win32" || process.platform === "darwin";
-  return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
-// A host that reports no MCP roots may start the server somewhere that is never a workspace:
-// the filesystem root or the user's home directory itself. Resolving an omitted or relative
-// `cwd` there writes files and runs commands outside any project, so ask for `cwd` instead.
-function detectNonWorkspaceCwd(
-  env: NodeJS.ProcessEnv,
-  currentCwd: string,
-): { dir: string; place: string } | null {
-  const canonCwd = canonicalizeDirSync(currentCwd);
-  if (path.parse(canonCwd).root === canonCwd) {
-    return { dir: canonCwd, place: "the filesystem root" };
-  }
-  const driveHome =
-    process.platform === "win32" &&
-    typeof env.HOMEDRIVE === "string" &&
-    typeof env.HOMEPATH === "string" &&
-    env.HOMEDRIVE.trim() &&
-    env.HOMEPATH.trim()
-      ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}`
-      : "";
-  const homes = [env.HOME, env.USERPROFILE, driveHome]
-    .map((h) => (typeof h === "string" ? h.trim() : ""))
-    .filter((h) => h && isFullAbsolutePath(h));
-  if (homes.length === 0 && env === process.env) {
-    try {
-      const osHome = os.homedir();
-      if (isFullAbsolutePath(osHome)) homes.push(osHome);
-    } catch {
-      // No home directory to compare against
-    }
-  }
-  for (const home of homes) {
-    if (home && isSameDir(canonCwd, canonicalizeDirSync(home))) {
-      return { dir: canonCwd, place: "the home directory" };
-    }
-  }
-  return null;
-}
-
 function detectPluginInstallCwd(
   env: NodeJS.ProcessEnv,
   currentCwd: string,
   scriptPluginRoot: string,
 ): string | null {
   return detectPluginInstallDir(currentCwd, scriptPluginRoot, env);
-}
-
-function parseMaybeArrayForCwdCheck(raw: unknown, allowBareString = false): unknown[] | null {
-  if (Array.isArray(raw)) return raw;
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    if (trimmed.startsWith("[")) {
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        return Array.isArray(parsed) ? parsed : null;
-      } catch {
-        return null;
-      }
-    }
-    if (allowBareString) return [trimmed];
-  }
-  return null;
-}
-
-function extractLineRangePathPrefix(spec: string): string {
-  const trimmed = spec.trim();
-  const colonIdx = trimmed.lastIndexOf(":");
-  if (colonIdx <= 0) return "";
-  // Preserve Windows drive prefixes (e.g. C:\file.ts:1-10) by only stripping trailing line ranges
-  const suffix = trimmed.slice(colonIdx + 1);
-  if (!/^\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*$/.test(suffix)) return "";
-  return trimmed.slice(0, colonIdx).trim();
-}
-
-function nearestExistingDirSync(targetPath: string): string | null {
-  let cur = path.resolve(targetPath);
-  for (let depth = 0; depth < 32; depth++) {
-    try {
-      const st = fs.statSync(cur);
-      if (st.isDirectory()) return cur;
-      const parent = path.dirname(cur);
-      if (parent === cur) return null;
-      cur = parent;
-    } catch {
-      const parent = path.dirname(cur);
-      if (parent === cur) return null;
-      cur = parent;
-    }
-  }
-  return null;
-}
-
-const PROJECT_ROOT_MANIFESTS = [
-  "package.json",
-  "pyproject.toml",
-  "Cargo.toml",
-  "go.mod",
-  "pom.xml",
-  "build.gradle",
-  "build.gradle.kts",
-  "composer.json",
-  "Gemfile",
-  "Package.swift",
-  "CMakeLists.txt",
-  "Makefile",
-  ".hg",
-  ".svn",
-];
-
-function inferProjectRootSync(
-  targetPath: string,
-  env: NodeJS.ProcessEnv,
-): string | null {
-  const startDir = nearestExistingDirSync(targetPath);
-  if (!startDir || detectNonWorkspaceCwd(env, startDir) !== null) return null;
-
-  let cur = startDir;
-  let nearestManifestDir: string | null = null;
-  for (let depth = 0; depth < 32; depth++) {
-    if (detectNonWorkspaceCwd(env, cur) !== null) break;
-    try {
-      if (fs.existsSync(path.join(cur, ".git"))) {
-        return cur;
-      }
-      if (!nearestManifestDir) {
-        for (const manifest of PROJECT_ROOT_MANIFESTS) {
-          if (fs.existsSync(path.join(cur, manifest))) {
-            nearestManifestDir = cur;
-            break;
-          }
-        }
-      }
-    } catch {
-      // Ignore inaccessible ancestor directories
-    }
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
-
-  return nearestManifestDir ?? startDir;
-}
-
-/**
- * When a host omits MCP roots/list and starts the server in a non-workspace directory
- * (plugin dir / $HOME / root), allow omitting `cwd` ONLY if every target path in the call
- * is already an explicit full absolute path and no implicit workspace scan/command exists.
- */
-function inferCwdFromExplicitAbsoluteTargets(
-  toolName: AgyFastToolName,
-  args: Record<string, unknown>,
-  env: NodeJS.ProcessEnv,
-): string | null {
-  const absTargets: string[] = [];
-  const relatedRootTargets: string[] = [];
-  if (toolName === "quick_outline") {
-    const rawPaths =
-      args.paths !== undefined
-        ? args.paths
-        : args.outlines !== undefined
-          ? args.outlines
-          : args.files;
-    const paths = parseMaybeArrayForCwdCheck(rawPaths, true);
-    if (!paths || paths.length === 0) return null;
-    for (const item of paths) {
-      if (typeof item !== "string" || !isFullAbsolutePath(item.trim())) return null;
-      absTargets.push(item.trim());
-    }
-  } else if (toolName === "read_slices") {
-    const outlines = args.outlines !== undefined ? parseMaybeArrayForCwdCheck(args.outlines, true) : [];
-    const slices = args.slices !== undefined ? parseMaybeArrayForCwdCheck(args.slices, false) : [];
-    const lineRanges = args.lineRanges !== undefined ? parseMaybeArrayForCwdCheck(args.lineRanges, true) : [];
-    const symbols = args.symbols !== undefined ? parseMaybeArrayForCwdCheck(args.symbols, true) : [];
-    if (!outlines || !slices || !lineRanges || !symbols) return null;
-    if (
-      outlines.length === 0 &&
-      slices.length === 0 &&
-      lineRanges.length === 0 &&
-      symbols.length === 0
-    ) {
-      return null;
-    }
-    for (const o of outlines) {
-      if (typeof o !== "string" || !isFullAbsolutePath(o.trim())) return null;
-      absTargets.push(o.trim());
-    }
-    for (const s of slices) {
-      if (typeof s === "string") {
-        const p = extractLineRangePathPrefix(s);
-        if (!p || !isFullAbsolutePath(p)) return null;
-        absTargets.push(p);
-        continue;
-      }
-      if (!s || typeof s !== "object" || Array.isArray(s)) return null;
-      const p = (s as Record<string, unknown>).path;
-      if (typeof p !== "string" || !isFullAbsolutePath(p.trim())) return null;
-      absTargets.push(p.trim());
-    }
-    for (const lr of lineRanges) {
-      if (typeof lr !== "string") return null;
-      const p = extractLineRangePathPrefix(lr);
-      if (!p || !isFullAbsolutePath(p)) return null;
-      absTargets.push(p);
-    }
-    for (const sym of symbols) {
-      if (typeof sym === "string") {
-        const split = splitSymbolShorthandSpec(sym);
-        if (!split || !isFullAbsolutePath(split.filePath)) return null;
-        absTargets.push(split.filePath);
-        continue;
-      }
-      if (!sym || typeof sym !== "object" || Array.isArray(sym)) return null;
-      const p = (sym as Record<string, unknown>).path;
-      if (typeof p !== "string" || !isFullAbsolutePath(p.trim())) return null;
-      absTargets.push(p.trim());
-    }
-  } else if (toolName === "apply_edits") {
-    const hasVerify =
-      args.verify !== undefined &&
-      args.verify !== null &&
-      (typeof args.verify !== "string" || args.verify.trim() !== "");
-    if (hasVerify) {
-      if (
-        typeof args.verify === "object" &&
-        !Array.isArray(args.verify) &&
-        typeof (args.verify as Record<string, unknown>).cwd === "string" &&
-        isFullAbsolutePath(((args.verify as Record<string, unknown>).cwd as string).trim())
-      ) {
-        absTargets.push(((args.verify as Record<string, unknown>).cwd as string).trim());
-      } else {
-        return null;
-      }
-    }
-    const edits = parseMaybeArrayForCwdCheck(args.edits, false);
-    if (!edits || edits.length === 0) return null;
-    for (const e of edits) {
-      if (!e || typeof e !== "object" || Array.isArray(e)) return null;
-      const p = (e as Record<string, unknown>).path;
-      if (typeof p !== "string" || !isFullAbsolutePath(p.trim())) return null;
-      absTargets.push(p.trim());
-    }
-  } else if (toolName === "batch_search") {
-    const queries = parseMaybeArrayForCwdCheck(args.queries, false);
-    if (!queries || queries.length === 0) return null;
-    for (const q of queries) {
-      if (!q || typeof q !== "object" || Array.isArray(q)) return null;
-      const qObj = q as Record<string, unknown>;
-      const hasExplicitPath = typeof qObj.path === "string" && qObj.path.trim().length > 0;
-      if (hasExplicitPath) {
-        const p = (qObj.path as string).trim();
-        if (!isFullAbsolutePath(p)) return null;
-        absTargets.push(p);
-      } else if (qObj.type === "related") {
-        const pat = qObj.pattern;
-        if (typeof pat !== "string" || !isFullAbsolutePath(pat.trim())) return null;
-        relatedRootTargets.push(pat.trim());
-      } else {
-        return null;
-      }
-    }
-  } else if (toolName === "run_checks") {
-    const commands = parseMaybeArrayForCwdCheck(args.commands, false);
-    if (!commands || commands.length === 0) return null;
-    for (const c of commands) {
-      if (!c || typeof c !== "object" || Array.isArray(c)) return null;
-      const cCwd = (c as Record<string, unknown>).cwd;
-      if (typeof cCwd !== "string" || !isFullAbsolutePath(cCwd.trim())) return null;
-      absTargets.push(cCwd.trim());
-    }
-  }
-
-  if (relatedRootTargets.length > 0) {
-    let inferredRoot: string | null = null;
-    for (const target of relatedRootTargets) {
-      const root = inferProjectRootSync(target, env);
-      if (!root) return null;
-      if (!inferredRoot) inferredRoot = root;
-    }
-    return inferredRoot;
-  }
-  if (absTargets.length === 0) return null;
-  for (const target of absTargets) {
-    const dir = nearestExistingDirSync(target);
-    if (dir) return dir;
-  }
-  return null;
 }
 
 function buildApplyEditsToolDefinition(
@@ -700,8 +413,6 @@ export function createAgyFastServer(
       };
     }
     const rawCwd = typeof args.cwd === "string" ? args.cwd.trim() : "";
-    const isHomePath =
-      rawCwd === "~" || rawCwd.startsWith("~/") || rawCwd.startsWith("~\\");
     if (!rawCwd) {
       if (defaultCwd) {
         return {
@@ -715,7 +426,12 @@ export function createAgyFastServer(
         scriptPluginRoot,
       );
       if (pluginFallbackDir) {
-        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args, env);
+        const inferred = inferCwdFromAllAbsoluteToolArgs(
+          toolName,
+          args,
+          process.platform,
+          env,
+        );
         if (inferred) {
           return {
             ok: true,
@@ -729,7 +445,12 @@ export function createAgyFastServer(
       }
       const nonWorkspace = detectNonWorkspaceCwd(env, getProcessCwd());
       if (nonWorkspace) {
-        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args, env);
+        const inferred = inferCwdFromAllAbsoluteToolArgs(
+          toolName,
+          args,
+          process.platform,
+          env,
+        );
         if (inferred) {
           return {
             ok: true,
@@ -746,7 +467,7 @@ export function createAgyFastServer(
         value: { ...args, cwd: undefined } as unknown as T,
       };
     }
-    if (!path.isAbsolute(rawCwd) && !isHomePath) {
+    if (!isExplicitAbsoluteOrHomePath(rawCwd)) {
       if (defaultCwd) {
         return {
           ok: true,
@@ -791,12 +512,10 @@ export function createAgyFastServer(
         return false;
       }
       if (typeof rawCwd !== "string" || !rawCwd.trim()) return true;
-      const trimmed = rawCwd.trim();
-      const isHome =
-        trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\");
-      return !path.isAbsolute(trimmed) && !isHome;
+      return !isExplicitAbsoluteOrHomePath(rawCwd);
     },
     onWorkspaceRoots: (paths) => {
+      defaultCwd = undefined;
       for (const candidate of paths) {
         try {
           if (fs.statSync(candidate).isDirectory()) {
