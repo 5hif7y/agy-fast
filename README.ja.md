@@ -257,7 +257,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 - **インライン `verify`：** 書き込み直後にビルド／型チェック／テストコマンドを任意で実行し、ノイズの多いログ（例：Pino/Bunyan の info JSON、Maven のフッター）を除去して、根本原因を予算内に収めます。
 
 ### 3. `quick_outline` — フラットな多言語シンボルアウトライン
-- **1回の呼び出しで最大40ファイル** *（1バッチあたり10–20件を推奨）*：フラットな `paths: string[]` 配列を受け取り、正確な `[startLine, endLine]` のシンボル／セクションマップを抽出します。対象は **TypeScript / JavaScript** *（Fastify/Express のルートやテストブロックを含む）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript (`.gd`)**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown**、**JSON / YAML** です。組み込み `read_file` の並列実行の前に、アウトライン優先の探索が容易になります。*（依存関係ゼロの正規表現／字句ヒューリスティクスによるインデックスであり、完全な AST/LSP ではありません。複雑なマクロや動的構文ではシンボルを取りこぼす場合があるため、完全な文脈には `read_file` と併用する高速な地図として使ってください。）*
+- **1回の呼び出しで最大40ファイル** *（中〜大規模ファイルは1バッチあたり5–8件を推奨。小規模ファイルや `mode: "skeleton"` ではより多く可）*：フラットな `paths: string[]` 配列（および本体なしのシグネチャ骨格を返す任意の `mode: "outline" | "skeleton"`）を受け取り、正確な `[startLine, endLine]` のシンボル／セクションマップを抽出します。対象は **TypeScript / JavaScript** *（Fastify/Express のルートやテストブロックを含む）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript (`.gd`)**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown**、**JSON / YAML** です。組み込み `read_file` の並列実行の前に、アウトライン優先の探索が容易になります。*（依存関係ゼロの正規表現／字句ヒューリスティクスによるインデックスであり、完全な AST/LSP ではありません。複雑なマクロや動的構文ではシンボルを取りこぼす場合があるため、完全な文脈には `read_file` と併用する高速な地図として使ってください。）*
 
 ### 4. `read_slices` — シンボルアウトライン＋対象行スライス
 - **アウトライン＋便乗スライス：** 同じ15形式のアウトライン（ファイルごとに幅優先のウォーターフィリング）に対応し、さらに任意の小さな `[startLine, endLine]` スライスを、`≤8.8 KB` UTF-8 予算の範囲内で1回の呼び出しに含められます。一方で、大きな範囲の読み取り（`>150` 行）は組み込み `read_file` の並列実行へ誘導します。

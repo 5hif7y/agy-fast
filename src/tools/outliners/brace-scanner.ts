@@ -213,6 +213,7 @@ export function scanBracesOnLine(
   closeBracket: number;
   endsWithSemi: boolean;
   lastCodeChar: string;
+  lastTopOpenIdx: number;
 } {
   let open = 0;
   let close = 0;
@@ -226,6 +227,7 @@ export function scanBracesOnLine(
   let inDouble = false;
   let escape = false;
   let lastCodeChar = "";
+  let lastTopOpenIdx = -1;
   let regexCache: LineRegexCache | undefined;
 
   for (let i = 0; i < line.length; i++) {
@@ -373,6 +375,7 @@ export function scanBracesOnLine(
       if (state.templateExprStack.length > 0) {
         state.templateExprStack[state.templateExprStack.length - 1]! += 1;
       } else if (!(ignoreBracesInParensBeforeOpen && !seenOpen && parenDepth > 0)) {
+        if (open === close && parenDepth === 0) lastTopOpenIdx = i;
         open++;
         seenOpen = true;
       }
@@ -420,6 +423,7 @@ export function scanBracesOnLine(
     closeBracket,
     endsWithSemi: lastCodeChar === ";",
     lastCodeChar,
+    lastTopOpenIdx,
   };
 }
 

@@ -8383,7 +8383,7 @@ function clampInt(val, min, max, fallback = min) {
 }
 
 // src/tools/read-slices.ts
-import path8 from "node:path";
+import path9 from "node:path";
 
 // src/utils/symbol-shorthand.ts
 function splitSymbolShorthandSpec(raw) {
@@ -8432,7 +8432,7 @@ function splitSymbolShorthandSpec(raw) {
 }
 
 // src/tools/outliners/index.ts
-import path7 from "node:path";
+import path8 from "node:path";
 
 // src/tools/outliners/c-like.ts
 function isSpaceCode(code) {
@@ -9446,6 +9446,7 @@ function scanBracesOnLine(line, state, lang, ignoreBracesInParensBeforeOpen = fa
   let inDouble = false;
   let escape = false;
   let lastCodeChar = "";
+  let lastTopOpenIdx = -1;
   let regexCache;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
@@ -9559,6 +9560,7 @@ function scanBracesOnLine(line, state, lang, ignoreBracesInParensBeforeOpen = fa
       if (state.templateExprStack.length > 0) {
         state.templateExprStack[state.templateExprStack.length - 1] += 1;
       } else if (!(ignoreBracesInParensBeforeOpen && !seenOpen && parenDepth > 0)) {
+        if (open === close && parenDepth === 0) lastTopOpenIdx = i;
         open++;
         seenOpen = true;
       }
@@ -9603,7 +9605,8 @@ function scanBracesOnLine(line, state, lang, ignoreBracesInParensBeforeOpen = fa
     openBracket,
     closeBracket,
     endsWithSemi: lastCodeChar === ";",
-    lastCodeChar
+    lastCodeChar,
+    lastTopOpenIdx
   };
 }
 function findBraceBlockEnd(lines, startIdx, lang = "c") {
@@ -13282,6 +13285,1066 @@ function extractPythonSymbols(lines) {
   return symbols;
 }
 
+// src/tools/outliners/skeleton.ts
+import path7 from "node:path";
+var SKELETON_EXT_MAP = {
+  ".ts": "ts",
+  ".tsx": "ts",
+  ".mts": "ts",
+  ".cts": "ts",
+  ".js": "ts",
+  ".jsx": "ts",
+  ".mjs": "ts",
+  ".cjs": "ts",
+  ".py": "py",
+  ".pyi": "py",
+  ".go": "go",
+  ".rs": "rust",
+  ".java": "clike",
+  ".kt": "clike",
+  ".kts": "clike",
+  ".cs": "clike",
+  ".swift": "clike",
+  ".c": "clike",
+  ".cc": "clike",
+  ".cpp": "clike",
+  ".cxx": "clike",
+  ".h": "clike",
+  ".hpp": "clike",
+  ".hh": "clike",
+  ".hxx": "clike"
+};
+var SKELETON_TYPE_KINDS = /* @__PURE__ */ new Set([
+  "interface",
+  "type",
+  "enum",
+  "struct",
+  "trait",
+  "record",
+  "protocol",
+  "union"
+]);
+var SKELETON_CONTAINER_KINDS = /* @__PURE__ */ new Set(["class", "impl", "namespace", "mod"]);
+function skeletonBraceLang(lang) {
+  return lang === "ts" ? "js" : lang === "go" ? "go" : lang === "rust" ? "rust" : "c";
+}
+function capSkeletonLine(line, maxLen = 140) {
+  return line.length <= maxLen ? line : `${sliceSafeChars(line, maxLen - 3)}...`;
+}
+function formatSymbolLine(s) {
+  const indent = "  ".repeat(s.depth);
+  const span = s.endLine > s.startLine ? `L${s.startLine}-L${s.endLine}` : `L${s.startLine}`;
+  const detail = s.detail ? ` ${s.detail}` : "";
+  return `${indent}${span} [${s.kind}] ${s.name}${detail}`;
+}
+function formatStandardOutlineSection(relPath, lines, symbols, headerSuffix = "") {
+  const header = `## Outline: ${relPath} (${lines.length} lines)${headerSuffix}`;
+  if (symbols.length === 0) {
+    return {
+      kind: "static",
+      fullText: `${header}
+(no top-level symbols detected)`
+    };
+  }
+  return {
+    kind: "outline",
+    header,
+    symbols,
+    fullText: `${header}
+${symbols.map(formatSymbolLine).join("\n")}`
+  };
+}
+function advancePythonTripleQuote(line, activeTriple) {
+  let active = activeTriple;
+  let j = 0;
+  while (j < line.length) {
+    if (active) {
+      if (line[j] === "\\") {
+        j += 2;
+        continue;
+      }
+      if (line.startsWith(active, j)) {
+        active = null;
+        j += 3;
+        continue;
+      }
+      j++;
+    } else {
+      const ch = line[j];
+      if (ch === "#") break;
+      if (line.startsWith('"""', j) || line.startsWith("'''", j)) {
+        active = line.startsWith('"""', j) ? '"""' : "'''";
+        j += 3;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        j++;
+        while (j < line.length && line[j] !== ch) {
+          if (line[j] === "\\") j += 2;
+          else j++;
+        }
+        if (j < line.length) j++;
+        continue;
+      }
+      j++;
+    }
+  }
+  return active;
+}
+function extractSkeletonImports(lines, lang) {
+  const imports = [];
+  const state = {
+    inBlockComment: false,
+    templateExprStack: [],
+    inBacktick: false
+  };
+  const bLang = lang === "py" ? "c" : skeletonBraceLang(lang);
+  let pyTriple = null;
+  const collapseUntil = (start, maxSpan, done) => {
+    const parts = [lines[start].trim()];
+    let j = start + 1;
+    const lim = Math.min(lines.length, start + maxSpan);
+    while (j < lim) {
+      const t = lines[j].trim();
+      if (t && !(lang === "py" && t.startsWith("#"))) parts.push(t);
+      if (done(t)) break;
+      j++;
+    }
+    imports.push(capSkeletonLine(parts.join(" ").replace(/\s+/g, " ")));
+    return Math.min(j, lines.length - 1);
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (lang === "py") {
+      const wasInTriple = pyTriple !== null;
+      pyTriple = advancePythonTripleQuote(line, pyTriple);
+      if (wasInTriple) continue;
+    } else {
+      const skip = state.inBlockComment || state.inBacktick || (state.rustRawHashes ?? -1) >= 0;
+      scanBracesOnLine(line, state, bLang);
+      if (skip) continue;
+    }
+    const t = line.trim();
+    if (!t) continue;
+    const indented = line.startsWith(" ") || line.startsWith("	");
+    if (lang === "ts" && !indented) {
+      if (/^import\b(?!\s*\()/.test(t)) {
+        if (t.includes("{") && !t.includes("}") && !/;\s*$/.test(t)) {
+          i = collapseUntil(i, 30, (s) => /\bfrom\s+['"`]/.test(s) || s.endsWith(";"));
+        } else {
+          imports.push(capSkeletonLine(t));
+        }
+      } else if (/^(?:const|let|var)\s+[^=]+=\s*require\s*\(/.test(t)) {
+        imports.push(capSkeletonLine(t));
+      }
+    } else if (lang === "py" && !indented && /^(?:import\s+\S|from\s+\S+\s+import\b)/.test(t)) {
+      if (t.includes("(") && !t.includes(")")) {
+        i = collapseUntil(i, 20, (s) => s.includes(")"));
+      } else {
+        imports.push(capSkeletonLine(t));
+      }
+    } else if (lang === "go") {
+      if (/^import\s*\(/.test(t)) {
+        let j = i + 1;
+        while (j < lines.length && !lines[j].trim().startsWith(")")) {
+          const spec = lines[j].trim().replace(/\/\/.*$/, "").trim();
+          if (spec.includes('"')) imports.push(capSkeletonLine(`import ${spec}`));
+          j++;
+        }
+        i = Math.min(j, lines.length - 1);
+      } else if (/^import\s+(?:[A-Za-z_.]\w*\s+)?"/.test(t)) {
+        imports.push(capSkeletonLine(t));
+      }
+    } else if (lang === "rust" && !indented && /^(?:pub(?:\([^)]*\))?\s+)?(?:use|extern\s+crate)\s+/.test(t)) {
+      if (!t.endsWith(";")) i = collapseUntil(i, 20, (s) => s.endsWith(";"));
+      else imports.push(capSkeletonLine(t));
+    } else if (lang === "clike" && /^(?:import\s+|using\s+(?!\()|#include\s+[<"])/.test(t)) {
+      imports.push(capSkeletonLine(t));
+    }
+  }
+  if (imports.length <= 6) return imports;
+  const cmt = lang === "py" ? "#" : "//";
+  return [...imports.slice(0, 6), `${cmt} ... (+${imports.length - 6} more imports)`];
+}
+function extractPrecedingDoc(lines, startIdx, minIdx, lang) {
+  const prevIdx = startIdx - 1;
+  if (prevIdx < minIdx || prevIdx < 0) return [];
+  const prevTrim = lines[prevIdx].trim();
+  if (!prevTrim) return [];
+  const linePrefix = lang === "py" ? "#" : "//";
+  if (prevTrim.startsWith(linePrefix)) {
+    const block = [];
+    for (let k = prevIdx; k >= minIdx && prevIdx - k < 12; k--) {
+      const t = lines[k].trim();
+      if (!t.startsWith(linePrefix)) break;
+      const body = t.replace(lang === "py" ? /^#+\s*/ : /^\/+\s*/, "").replace(/^[-=*_]+$/, "");
+      if (body.length > 0) block.unshift(lines[k]);
+    }
+    return block.slice(0, 2);
+  }
+  if (lang !== "py" && prevTrim.endsWith("*/")) {
+    let openIdx = prevIdx;
+    while (openIdx >= minIdx && prevIdx - openIdx < 20 && !lines[openIdx].includes("/*")) {
+      openIdx--;
+    }
+    if (openIdx < minIdx) return [];
+    const openTrim = lines[openIdx].trim();
+    if (!openTrim.startsWith("/*")) return [];
+    if (openIdx === prevIdx) {
+      if (openTrim.indexOf("*/") !== openTrim.length - 2) return [];
+    } else if (openTrim.includes("*/")) {
+      return [];
+    }
+    if (prevIdx - openIdx + 1 <= 2) return lines.slice(openIdx, prevIdx + 1);
+    const ind = /^[ \t]*/.exec(lines[startIdx])?.[0] ?? "";
+    const summary = [];
+    for (let k = openIdx; k <= prevIdx && summary.length < 2; k++) {
+      const c = lines[k].trim().replace(/^\/\*+\s?/, "").replace(/\*+\/$/, "").replace(/^\*\s?/, "").trim();
+      if (c && !c.startsWith("@") && !/^[-=*_]+$/.test(c)) summary.push(c);
+    }
+    if (summary.length === 1) return [`${ind}/** ${summary[0]} */`];
+    if (summary.length === 2) {
+      return [`${ind}/** ${summary[0]}`, `${ind} * ${summary[1]} */`];
+    }
+  }
+  return [];
+}
+function collapseBraceCallable(lines, startLine, endLine, lang, isContainer = false) {
+  const startIdx = startLine - 1;
+  const endIdx = Math.min(lines.length - 1, endLine - 1);
+  const bLang = skeletonBraceLang(lang);
+  const state = {
+    inBlockComment: false,
+    templateExprStack: [],
+    inBacktick: false,
+    parenDepth: 0
+  };
+  const sigLines = [];
+  const maxIdx = Math.min(endIdx, startIdx + 5);
+  for (let i = startIdx; i <= maxIdx; i++) {
+    const line = lines[i];
+    const scan = scanBracesOnLine(line, state, bLang, true, false);
+    if (scan.open > scan.close && scan.lastTopOpenIdx >= 0) {
+      const before = line.slice(0, scan.lastTopOpenIdx).trimEnd();
+      const suffix = isContainer ? "{" : `{ ... } // L${startLine}-L${endLine}`;
+      if (before.trim()) {
+        sigLines.push(`${before} ${suffix}`);
+      } else if (sigLines.length > 0) {
+        sigLines[sigLines.length - 1] = `${sigLines[sigLines.length - 1].trimEnd()} ${suffix}`;
+      } else {
+        sigLines.push(
+          isContainer ? line.trimEnd() : `${/^[ \t]*/.exec(line)?.[0] ?? ""}${suffix}`
+        );
+      }
+      return { outLines: sigLines, headerEndLine: i + 1 };
+    }
+    sigLines.push(line);
+    if (i === endIdx || scan.endsWithSemi && (state.parenDepth ?? 0) === 0 && scan.open === scan.close) {
+      return { outLines: sigLines, headerEndLine: i + 1 };
+    }
+  }
+  if (sigLines.length > 0) {
+    const last = sigLines[sigLines.length - 1].trimEnd();
+    if (isContainer) {
+      if (!last.endsWith("{")) sigLines[sigLines.length - 1] = `${last} ... {`;
+    } else if (endLine > startLine) {
+      sigLines[sigLines.length - 1] = `${last}${maxIdx < endIdx ? ` ... { ... } // L${startLine}-L${endLine}` : ` // L${startLine}-L${endLine}`}`;
+    }
+  }
+  return { outLines: sigLines, headerEndLine: maxIdx + 1 };
+}
+function collapsePythonCallable(lines, startLine, endLine, isClass = false) {
+  const startIdx = startLine - 1;
+  const endIdx = Math.min(lines.length - 1, endLine - 1);
+  let defIdx = startIdx;
+  for (let k = startIdx; k <= Math.min(endIdx, startIdx + 12); k++) {
+    if (/^[ \t]*(?:async\s+def|def|class)\b/.test(lines[k])) {
+      defIdx = k;
+      break;
+    }
+  }
+  const outLines = [];
+  for (let k = startIdx; k < defIdx && outLines.length < 2; k++) {
+    if (lines[k].trim().startsWith("@")) outLines.push(lines[k]);
+  }
+  let bracketDepth = 0;
+  let quote = null;
+  const maxIdx = Math.min(endIdx, defIdx + 5);
+  for (let i = defIdx; i <= maxIdx; i++) {
+    const line = lines[i];
+    let colonPos = -1;
+    for (let j = 0; j < line.length; ) {
+      if (quote) {
+        if (line[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (line.startsWith(quote, j)) {
+          j += quote.length;
+          quote = null;
+          continue;
+        }
+        j++;
+      } else {
+        const ch = line[j];
+        if (ch === "#") break;
+        if (line.startsWith('"""', j) || line.startsWith("'''", j)) {
+          quote = line.slice(j, j + 3);
+          j += 3;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          j++;
+          continue;
+        }
+        if ("([{".includes(ch)) bracketDepth++;
+        else if (")]}".includes(ch)) bracketDepth = Math.max(0, bracketDepth - 1);
+        else if (ch === ":" && bracketDepth === 0) {
+          colonPos = j;
+          break;
+        }
+        j++;
+      }
+    }
+    if (quote && quote.length === 1) quote = null;
+    if (colonPos >= 0) {
+      const prefix = line.slice(0, colonPos + 1).trimEnd();
+      outLines.push(
+        isClass ? prefix : endLine === startLine && line.length <= 120 ? line : `${prefix} ... # L${startLine}-L${endLine}`
+      );
+      return { outLines, headerEndLine: i + 1 };
+    }
+    outLines.push(line);
+  }
+  if (outLines.length > 0) {
+    outLines[outLines.length - 1] = `${outLines[outLines.length - 1].trimEnd()}${isClass ? " ...:" : ` ... # L${startLine}-L${endLine}`}`;
+  }
+  return { outLines, headerEndLine: maxIdx + 1 };
+}
+function renderTypeBlock(lines, sym, lang) {
+  const s = sym.startLine - 1;
+  const e = Math.min(lines.length - 1, sym.endLine - 1);
+  if (e - s + 1 <= 15) return lines.slice(s, e + 1);
+  const cmt = lang === "py" ? "#" : "//";
+  const lastTrim = lines[e].trim();
+  if (lastTrim === "}" || lastTrim === "};") {
+    return [
+      ...lines.slice(s, s + 13),
+      `  ${cmt} ... (L${sym.startLine + 13}-L${sym.endLine - 1})`,
+      lines[e]
+    ];
+  }
+  return [
+    ...lines.slice(s, s + 14),
+    `  ${cmt} ... (L${sym.startLine + 14}-L${sym.endLine})`
+  ];
+}
+function buildTypeSkeletonBlock(docLines, lines, sym, lang) {
+  const rendered = renderTypeBlock(lines, sym, lang);
+  const fullText = [...docLines, ...rendered].join("\n");
+  const s = sym.startLine - 1;
+  const e = Math.min(lines.length - 1, sym.endLine - 1);
+  if (e <= s) {
+    return { text: fullText };
+  }
+  const lastTrim = lines[e].trim();
+  const hasClosing = lastTrim === "}" || lastTrim === "};";
+  const interiorEndExclusive = hasClosing ? e : e + 1;
+  const totalInterior = Math.max(0, interiorEndExclusive - (s + 1));
+  if (totalInterior === 0) {
+    return { text: fullText };
+  }
+  const maxStored = hasClosing ? 12 : 13;
+  const memberChunks = lines.slice(
+    s + 1,
+    Math.min(interiorEndExclusive, s + 1 + maxStored)
+  );
+  const extraOmittedCount = Math.max(0, totalInterior - memberChunks.length);
+  const firstMemberIndent = /^[ \t]*/.exec(memberChunks[0] ?? "")?.[0];
+  const baseIndent = /^[ \t]*/.exec(lines[s] ?? "")?.[0] ?? "";
+  const memberIndent = firstMemberIndent || `${baseIndent}  `;
+  const unitLabel = hasClosing || sym.kind === "interface" || sym.kind === "struct" || sym.kind === "enum" || sym.kind === "trait" || sym.kind === "record" || sym.kind === "protocol" || sym.kind === "union" ? "members" : "lines";
+  return {
+    text: fullText,
+    partial: {
+      docLines,
+      declLines: [lines[s]],
+      memberChunks,
+      extraOmittedCount,
+      closingLine: hasClosing ? lines[e] : void 0,
+      memberIndent,
+      unitLabel
+    }
+  };
+}
+var CLASS_FIELD_MODIFIERS = /* @__PURE__ */ new Set([
+  "public",
+  "private",
+  "protected",
+  "internal",
+  "static",
+  "readonly",
+  "final",
+  "volatile",
+  "const",
+  "override",
+  "declare",
+  "abstract",
+  "lateinit",
+  "val",
+  "var"
+]);
+function isPythonClassFieldLine(t) {
+  if (t.length === 0 || t.length > 300) return false;
+  if (/^(?:pass|return|raise|if|for|while|with|try|except|else|elif|assert)\b/.test(t)) {
+    return false;
+  }
+  let eqIdx = -1;
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] === "=" && t[i - 1] !== "=" && t[i - 1] !== "!" && t[i - 1] !== "<" && t[i - 1] !== ">" && t[i + 1] !== "=") {
+      eqIdx = i;
+      break;
+    }
+  }
+  const lhs = eqIdx >= 0 ? t.slice(0, eqIdx).trimEnd() : t;
+  if (!lhs) return false;
+  const colonIdx = lhs.indexOf(":");
+  if (colonIdx >= 0 && !lhs.slice(colonIdx + 1).trim()) return false;
+  const ident = colonIdx >= 0 ? lhs.slice(0, colonIdx).trimEnd() : lhs;
+  return /^[A-Za-z_]\w*$/.test(ident);
+}
+function isClassMemberFieldLine(t) {
+  if (t.length === 0 || t.length > 300) return false;
+  const core = t.endsWith(";") ? t.slice(0, -1).trimEnd() : t;
+  if (!core) return false;
+  let eqIdx = -1;
+  for (let i = 0; i < core.length; i++) {
+    if (core[i] === "=" && core[i - 1] !== "=" && core[i - 1] !== "!" && core[i - 1] !== "<" && core[i - 1] !== ">" && core[i + 1] !== "=" && core[i + 1] !== ">") {
+      eqIdx = i;
+      break;
+    }
+  }
+  let lhs = core;
+  if (eqIdx >= 0) {
+    if (!core.slice(eqIdx + 1).trim()) return false;
+    lhs = core.slice(0, eqIdx).trimEnd();
+    if (!lhs) return false;
+  }
+  let colonIdx = -1;
+  for (let i = 0; i < lhs.length; i++) {
+    if (lhs[i] === ":" && lhs[i - 1] !== ":" && lhs[i + 1] !== ":") {
+      colonIdx = i;
+      break;
+    }
+  }
+  let declHead = lhs;
+  if (colonIdx >= 0) {
+    const typeAnn = lhs.slice(colonIdx + 1).trim();
+    if (!typeAnn || typeAnn.includes("=")) return false;
+    declHead = lhs.slice(0, colonIdx).trimEnd();
+    if (!declHead) return false;
+  }
+  let pos = 0;
+  while (pos < declHead.length) {
+    let wordEnd = pos;
+    while (wordEnd < declHead.length && /[a-z]/.test(declHead[wordEnd])) {
+      wordEnd++;
+    }
+    if (wordEnd === pos || wordEnd >= declHead.length) break;
+    const sep = declHead[wordEnd];
+    if (sep !== " " && sep !== "	") break;
+    const word = declHead.slice(pos, wordEnd);
+    if (!CLASS_FIELD_MODIFIERS.has(word)) break;
+    pos = wordEnd;
+    while (pos < declHead.length && (declHead[pos] === " " || declHead[pos] === "	")) {
+      pos++;
+    }
+  }
+  const rest = declHead.slice(pos);
+  return /^[A-Za-z_#$][\w:<>,[\]?*& ]*$/.test(rest);
+}
+function scanClassMemberFields(lines, headerEndLine, classEndLine, children, lang, classIndent) {
+  const fields = [];
+  const inChild = (ln) => children.some((c) => ln >= c.startLine && ln <= c.endLine);
+  if (lang === "py") {
+    let memberInd = -1;
+    for (let ln = headerEndLine + 1; ln <= classEndLine && fields.length < 12; ln++) {
+      if (inChild(ln)) continue;
+      const raw = lines[ln - 1];
+      const t = raw.trim();
+      if (!t || t.length > 300 || t.startsWith("#") || t.startsWith('"""') || t.startsWith("'''")) {
+        continue;
+      }
+      const ind = (/^[ \t]*/.exec(raw)?.[0] ?? "").replace(/\t/g, "    ").length;
+      if (ind <= classIndent) continue;
+      if (memberInd === -1) memberInd = ind;
+      if (ind === memberInd && isPythonClassFieldLine(t)) {
+        fields.push({ line: ln, text: capSkeletonLine(raw) });
+      }
+    }
+    return fields;
+  }
+  const state = {
+    inBlockComment: false,
+    templateExprStack: [],
+    inBacktick: false
+  };
+  const bLang = skeletonBraceLang(lang);
+  let depth = 0;
+  for (let ln = headerEndLine + 1; ln < classEndLine && fields.length < 12; ln++) {
+    const raw = lines[ln - 1];
+    if (inChild(ln)) {
+      depth = 0;
+      state.inBlockComment = false;
+      state.inBacktick = false;
+      state.rustRawHashes = -1;
+      continue;
+    }
+    const skip = state.inBlockComment || state.inBacktick || (state.rustRawHashes ?? -1) >= 0 || depth > 0;
+    const scan = scanBracesOnLine(raw, state, bLang);
+    depth = Math.max(0, depth + scan.open - scan.close);
+    if (skip || scan.open > scan.close) continue;
+    const t = raw.trim();
+    if (!t || t.length > 300 || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*") || t.includes("(")) {
+      continue;
+    }
+    if (/^(?:if|for|while|switch|case|default|return|throw|try|catch|finally|else|break|continue|super|this\.|\{|\})/.test(
+      t
+    )) {
+      continue;
+    }
+    if (isClassMemberFieldLine(t)) {
+      fields.push({ line: ln, text: capSkeletonLine(raw) });
+    }
+  }
+  return fields;
+}
+function findBalancedConstEnd(lines, startIdx) {
+  const state = {
+    inBlockComment: false,
+    templateExprStack: [],
+    inBacktick: false,
+    parenDepth: 0
+  };
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  const maxScan = Math.min(lines.length, startIdx + 2e3);
+  for (let j = startIdx; j < maxScan; j++) {
+    const scan = scanBracesOnLine(lines[j], state, "js");
+    braceDepth += scan.open - scan.close;
+    bracketDepth += scan.openBracket - scan.closeBracket;
+    parenDepth += scan.openParen - scan.closeParen;
+    if (braceDepth <= 0 && bracketDepth <= 0 && parenDepth <= 0 && !state.inBacktick && !state.inBlockComment && state.templateExprStack.length === 0) {
+      if (j === startIdx && scan.lastCodeChar === "=" && j + 1 < maxScan) {
+        continue;
+      }
+      return j + 1;
+    }
+  }
+  return startIdx + 1;
+}
+function scanTopLevelExportedConsts(lines, existing) {
+  const extras = [];
+  const state = {
+    inBlockComment: false,
+    templateExprStack: [],
+    inBacktick: false
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const skip = state.inBlockComment || state.inBacktick;
+    scanBracesOnLine(line, state, "js");
+    if (skip || line.startsWith(" ") || line.startsWith("	")) continue;
+    const m = /^export\s+const\s+([A-Za-z_$][\w$]*)\b/.exec(line);
+    if (!m?.[1] || /^export\s+const\s+enum\b/.test(line)) continue;
+    const startLine = i + 1;
+    if (existing.some((s) => startLine >= s.startLine && startLine <= s.endLine)) {
+      continue;
+    }
+    const endLine = findBalancedConstEnd(lines, i);
+    extras.push({ kind: "const", name: m[1], startLine, endLine, depth: 0 });
+  }
+  return extras;
+}
+function findConstRhsDelimiter(line) {
+  let angle = 0;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
+  let quote = null;
+  let inBlock = false;
+  let eqIdx = -1;
+  for (let k = 0; k < line.length; k++) {
+    const ch = line[k];
+    const next = line[k + 1];
+    if (inBlock) {
+      if (ch === "*" && next === "/") {
+        inBlock = false;
+        k++;
+      }
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\") {
+        k++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "/" && next === "/") break;
+    if (ch === "/" && next === "*") {
+      inBlock = true;
+      k++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    const prev = k > 0 ? line[k - 1] : "";
+    if (eqIdx < 0) {
+      if (ch === "(") paren++;
+      else if (ch === ")") paren = Math.max(0, paren - 1);
+      else if (ch === "{") brace++;
+      else if (ch === "}") brace = Math.max(0, brace - 1);
+      else if (ch === "[") bracket++;
+      else if (ch === "]") bracket = Math.max(0, bracket - 1);
+      else if (ch === "<") angle++;
+      else if (ch === ">" && prev !== "=" && angle > 0) angle--;
+      else if (ch === "=" && prev !== "=" && prev !== "!" && next !== "=" && next !== ">" && angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
+        eqIdx = k;
+      }
+    } else {
+      if (ch === "(") paren++;
+      else if (ch === ")") paren = Math.max(0, paren - 1);
+      else if (ch === "<") angle++;
+      else if (ch === ">" && prev !== "=" && angle > 0) angle--;
+      else if (paren === 0 && angle === 0 && (ch === "{" || ch === "[")) {
+        return { kind: ch, idx: k };
+      }
+    }
+  }
+  return null;
+}
+function buildSkeletonSection(relPath, extPath, lines, symbols, headerSuffix = "") {
+  const lang = SKELETON_EXT_MAP[path7.extname(extPath).toLowerCase()] ?? null;
+  if (!lang) return formatStandardOutlineSection(relPath, lines, symbols, headerSuffix);
+  const extraConsts = lang === "ts" ? scanTopLevelExportedConsts(lines, symbols) : [];
+  if (symbols.length === 0 && extraConsts.length === 0) {
+    return formatStandardOutlineSection(relPath, lines, symbols, headerSuffix);
+  }
+  const all = [...symbols, ...extraConsts].sort(
+    (a, b) => a.startLine - b.startLine || a.depth - b.depth || b.endLine - a.endLine
+  );
+  const tops = [];
+  let covered = 0;
+  for (const sym of all) {
+    if (sym.startLine <= covered) continue;
+    tops.push(sym);
+    covered = Math.max(covered, sym.endLine);
+  }
+  const header = `## Skeleton: ${relPath} (${lines.length} lines)${headerSuffix}`;
+  const blocks = [];
+  const imports = extractSkeletonImports(lines, lang);
+  if (imports.length > 0) {
+    blocks.push({
+      text: imports.join("\n"),
+      ...imports.length > 1 ? {
+        partial: {
+          docLines: [],
+          declLines: [imports[0]],
+          memberChunks: imports.slice(1),
+          memberIndent: "",
+          unitLabel: "lines"
+        }
+      } : {}
+    });
+  }
+  let prevEnd = 0;
+  for (const sym of tops) {
+    const docLines = extractPrecedingDoc(lines, sym.startLine - 1, prevEnd, lang);
+    if (SKELETON_TYPE_KINDS.has(sym.kind)) {
+      blocks.push(buildTypeSkeletonBlock(docLines, lines, sym, lang));
+    } else if (SKELETON_CONTAINER_KINDS.has(sym.kind)) {
+      const children = [];
+      let cEnd = sym.startLine;
+      for (const c of all) {
+        if (c !== sym && c.startLine > sym.startLine && c.endLine <= sym.endLine && c.startLine > cEnd) {
+          children.push(c);
+          cEnd = Math.max(cEnd, c.endLine);
+        }
+      }
+      const hdr = lang === "py" ? collapsePythonCallable(lines, sym.startLine, sym.endLine, true) : collapseBraceCallable(lines, sym.startLine, sym.endLine, lang, true);
+      const ind = /^[ \t]*/.exec(lines[sym.startLine - 1])?.[0] ?? "";
+      const fields = scanClassMemberFields(
+        lines,
+        hdr.headerEndLine,
+        sym.endLine,
+        children,
+        lang,
+        ind.replace(/\t/g, "    ").length
+      );
+      const members = [
+        ...fields.map((f) => ({
+          line: f.line,
+          text: f.text,
+          sym: null
+        })),
+        ...children.map((c) => ({ line: c.startLine, text: "", sym: c }))
+      ].sort((a, b) => a.line - b.line);
+      const hasClosing = lang !== "py" && sym.endLine > hdr.headerEndLine;
+      const closingLine = hasClosing ? `${ind}}` : void 0;
+      if (members.length === 0 && sym.endLine > hdr.headerEndLine) {
+        const bodyLines = lang === "py" ? [`${ind}    ... # L${sym.startLine}-L${sym.endLine}`] : [`${ind}  // ... (L${sym.startLine}-L${sym.endLine})`, `${ind}}`];
+        blocks.push({
+          text: [...docLines, ...hdr.outLines, ...bodyLines].join("\n")
+        });
+      } else {
+        const memberChunks = [];
+        let mPrev = hdr.headerEndLine;
+        for (const item of members) {
+          if (!item.sym) {
+            memberChunks.push(item.text);
+            mPrev = Math.max(mPrev, item.line);
+          } else {
+            const c = item.sym;
+            const cDoc = extractPrecedingDoc(lines, c.startLine - 1, mPrev, lang);
+            const cBody = SKELETON_TYPE_KINDS.has(c.kind) ? renderTypeBlock(lines, c, lang) : lang === "py" ? collapsePythonCallable(lines, c.startLine, c.endLine).outLines : collapseBraceCallable(lines, c.startLine, c.endLine, lang).outLines;
+            memberChunks.push([...cDoc, ...cBody].join("\n"));
+            mPrev = Math.max(mPrev, c.endLine);
+          }
+        }
+        const chunkLines = [
+          ...docLines,
+          ...hdr.outLines,
+          ...memberChunks,
+          ...closingLine ? [closingLine] : []
+        ];
+        const firstMemberLine = memberChunks[0]?.split("\n")[0] ?? "";
+        const detectedIndent = /^[ \t]*/.exec(firstMemberLine)?.[0];
+        const memberIndent = detectedIndent && detectedIndent.length > ind.length ? detectedIndent : lang === "py" ? `${ind}    ` : `${ind}  `;
+        blocks.push({
+          text: chunkLines.join("\n"),
+          ...memberChunks.length > 0 ? {
+            partial: {
+              docLines,
+              declLines: hdr.outLines,
+              memberChunks,
+              closingLine,
+              memberIndent,
+              unitLabel: "members"
+            }
+          } : {}
+        });
+      }
+    } else if (sym.kind === "const") {
+      const chunk = [...docLines];
+      const first = lines[sym.startLine - 1];
+      if (sym.endLine <= sym.startLine) {
+        chunk.push(capSkeletonLine(first, 160));
+      } else {
+        const delim = findConstRhsDelimiter(first);
+        if (delim?.kind === "{") {
+          chunk.push(
+            `${first.slice(0, delim.idx).trimEnd()} { ... } // L${sym.startLine}-L${sym.endLine}`
+          );
+        } else if (delim?.kind === "[") {
+          chunk.push(
+            `${first.slice(0, delim.idx).trimEnd()} [ ... ] // L${sym.startLine}-L${sym.endLine}`
+          );
+        } else {
+          chunk.push(
+            `${capSkeletonLine(first.trimEnd(), 120)} ... // L${sym.startLine}-L${sym.endLine}`
+          );
+        }
+      }
+      blocks.push({ text: chunk.join("\n") });
+    } else if (lang === "py") {
+      blocks.push({
+        text: [
+          ...docLines,
+          ...collapsePythonCallable(lines, sym.startLine, sym.endLine).outLines
+        ].join("\n")
+      });
+    } else {
+      blocks.push({
+        text: [
+          ...docLines,
+          ...collapseBraceCallable(lines, sym.startLine, sym.endLine, lang).outLines
+        ].join("\n")
+      });
+    }
+    prevEnd = Math.max(prevEnd, sym.endLine);
+  }
+  return {
+    kind: "skeleton",
+    header,
+    blocks,
+    fullText: `${header}
+${blocks.map((b) => b.text).join("\n\n")}`
+  };
+}
+function pickSkeletonOuterFooter(omitted, availChars, availBytes) {
+  if (availChars < 0 || availBytes < 0) return null;
+  if (omitted <= 0) return "";
+  const candidates = [
+    `
+... (+${omitted} more skeleton items omitted; use read_file)`,
+    `
+... (+${omitted} more items omitted)`,
+    `
+... (+${omitted} omitted)`
+  ];
+  for (const cand of candidates) {
+    if (cand.length <= availChars && Buffer.byteLength(cand, "utf8") <= availBytes) {
+      return cand;
+    }
+  }
+  return null;
+}
+function pickMemberOmissionLine(omitted, memberIndent, unitLabel, availChars, availBytes) {
+  const candidates = [
+    `
+${memberIndent}... (+${omitted} more ${unitLabel} omitted)`,
+    `
+... (+${omitted} ${unitLabel} omitted)`,
+    `
+... (+${omitted} omitted)`
+  ];
+  for (const cand of candidates) {
+    if (cand.length <= availChars && Buffer.byteLength(cand, "utf8") <= availBytes) {
+      return cand;
+    }
+  }
+  return null;
+}
+function packPartialSkeletonBlock(block, availChars, availBytes, requireMember) {
+  if (availChars <= 0 || availBytes <= 0) return null;
+  if (block.partial) {
+    const {
+      docLines,
+      declLines,
+      memberChunks,
+      extraOmittedCount = 0,
+      closingLine,
+      memberIndent,
+      unitLabel
+    } = block.partial;
+    const closeStr = closingLine ? `
+${closingLine}` : "";
+    const closeChars = closeStr.length;
+    const closeBytes = Buffer.byteLength(closeStr, "utf8");
+    const attempt = (headerLines) => {
+      const hdrText = headerLines.join("\n");
+      const hdrChars = hdrText.length;
+      const hdrBytes = Buffer.byteLength(hdrText, "utf8");
+      if (hdrChars > availChars || hdrBytes > availBytes) return null;
+      let usedChars2 = hdrChars;
+      let usedBytes2 = hdrBytes;
+      const pickedMembers = [];
+      let chosenOmit = "";
+      let includeClose = closeStr.length > 0;
+      for (let k = 0; k < memberChunks.length; k++) {
+        const chunk = memberChunks[k];
+        const cChars = 1 + chunk.length;
+        const cBytes = 1 + Buffer.byteLength(chunk, "utf8");
+        const remOmitted = memberChunks.length - (k + 1) + extraOmittedCount;
+        const nextChars = usedChars2 + cChars;
+        const nextBytes = usedBytes2 + cBytes;
+        if (remOmitted === 0) {
+          if (nextChars + closeChars <= availChars && nextBytes + closeBytes <= availBytes) {
+            pickedMembers.push(chunk);
+            usedChars2 = nextChars;
+            usedBytes2 = nextBytes;
+            chosenOmit = "";
+            includeClose = closeStr.length > 0;
+          }
+          break;
+        }
+        const omitWithClose = pickMemberOmissionLine(
+          remOmitted,
+          memberIndent,
+          unitLabel,
+          availChars - nextChars - closeChars,
+          availBytes - nextBytes - closeBytes
+        );
+        if (omitWithClose !== null) {
+          pickedMembers.push(chunk);
+          usedChars2 = nextChars;
+          usedBytes2 = nextBytes;
+          chosenOmit = omitWithClose;
+          includeClose = closeStr.length > 0;
+          continue;
+        }
+        break;
+      }
+      if (pickedMembers.length > 0) {
+        const tail = `${chosenOmit}${includeClose ? closeStr : ""}`;
+        const text = `${hdrText}
+${pickedMembers.join("\n")}${tail}`;
+        if (text.length <= availChars && Buffer.byteLength(text, "utf8") <= availBytes) {
+          return { text, memberCount: pickedMembers.length };
+        }
+      }
+      if (requireMember) return null;
+      const totalOmitted = memberChunks.length + extraOmittedCount;
+      const zeroOmitWithClose = pickMemberOmissionLine(
+        totalOmitted,
+        memberIndent,
+        unitLabel,
+        availChars - hdrChars - closeChars,
+        availBytes - hdrBytes - closeBytes
+      );
+      if (zeroOmitWithClose !== null) {
+        return {
+          text: `${hdrText}${zeroOmitWithClose}${closeStr}`,
+          memberCount: 0
+        };
+      }
+      const zeroOmitNoClose = pickMemberOmissionLine(
+        totalOmitted,
+        memberIndent,
+        unitLabel,
+        availChars - hdrChars,
+        availBytes - hdrBytes
+      );
+      if (zeroOmitNoClose !== null) {
+        return { text: `${hdrText}${zeroOmitNoClose}`, memberCount: 0 };
+      }
+      return null;
+    };
+    if (docLines.length > 0) {
+      const withDoc = attempt([...docLines, ...declLines]);
+      if (withDoc && withDoc.memberCount > 0) return withDoc.text;
+      const noDoc = attempt(declLines);
+      if (noDoc && (noDoc.memberCount > 0 || !withDoc)) return noDoc.text;
+      return withDoc?.text ?? null;
+    }
+    return attempt(declLines)?.text ?? null;
+  }
+  if (requireMember) return null;
+  const rawLines = block.text.split("\n");
+  if (rawLines.length <= 1) return null;
+  const suffix = "\n... (truncated)";
+  const suffixChars = suffix.length;
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const kept = [];
+  let usedChars = 0;
+  let usedBytes = 0;
+  for (const line of rawLines) {
+    const sep = kept.length === 0 ? 0 : 1;
+    const nChars = usedChars + sep + line.length;
+    const nBytes = usedBytes + sep + Buffer.byteLength(line, "utf8");
+    if (nChars + suffixChars <= availChars && nBytes + suffixBytes <= availBytes) {
+      kept.push(line);
+      usedChars = nChars;
+      usedBytes = nBytes;
+    } else {
+      break;
+    }
+  }
+  return kept.length > 0 ? `${kept.join("\n")}${suffix}` : null;
+}
+function packSkeletonToBudget(header, blocks, charBudget, byteBudget) {
+  const fullText = blocks.length > 0 ? `${header}
+${blocks.map((b) => b.text).join("\n\n")}` : header;
+  if (fullText.length <= charBudget && Buffer.byteLength(fullText, "utf8") <= byteBudget) {
+    return { text: fullText, truncated: false };
+  }
+  const picked = [];
+  let usedChars = header.length;
+  let usedBytes = Buffer.byteLength(header, "utf8");
+  let outerFooter = "";
+  let emittedPartial = false;
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    const sep = picked.length === 0 ? 1 : 2;
+    const remAfter = blocks.length - (i + 1);
+    const nChars = usedChars + sep + block.text.length;
+    const nBytes = usedBytes + sep + Buffer.byteLength(block.text, "utf8");
+    const candFooter = pickSkeletonOuterFooter(
+      remAfter,
+      charBudget - nChars,
+      byteBudget - nBytes
+    );
+    if (candFooter !== null) {
+      picked.push(block.text);
+      usedChars = nChars;
+      usedBytes = nBytes;
+      outerFooter = candFooter;
+      continue;
+    }
+    let chosenPartial = null;
+    let chosenFooter = "";
+    if (remAfter === 0) {
+      chosenPartial = packPartialSkeletonBlock(
+        block,
+        charBudget - (usedChars + sep),
+        byteBudget - (usedBytes + sep),
+        picked.length > 0
+      );
+      chosenFooter = "";
+    } else {
+      const footerCands = [
+        `
+... (+${remAfter} more skeleton items omitted; use read_file)`,
+        `
+... (+${remAfter} more items omitted)`,
+        `
+... (+${remAfter} omitted)`
+      ];
+      for (const fc of footerCands) {
+        const remC = charBudget - (usedChars + sep + fc.length);
+        const remB = byteBudget - (usedBytes + sep + Buffer.byteLength(fc, "utf8"));
+        if (remC <= 0 || remB <= 0) continue;
+        const partial = packPartialSkeletonBlock(block, remC, remB, picked.length > 0);
+        if (partial !== null) {
+          chosenPartial = partial;
+          chosenFooter = fc;
+          break;
+        }
+      }
+    }
+    if (chosenPartial !== null) {
+      picked.push(chosenPartial);
+      usedChars += sep + chosenPartial.length;
+      usedBytes += sep + Buffer.byteLength(chosenPartial, "utf8");
+      outerFooter = chosenFooter;
+      emittedPartial = true;
+    } else if (picked.length > 0) {
+      const totalOmitted = blocks.length - i;
+      const recomputed = pickSkeletonOuterFooter(
+        totalOmitted,
+        charBudget - usedChars,
+        byteBudget - usedBytes
+      );
+      if (recomputed !== null) {
+        outerFooter = recomputed;
+      }
+    }
+    break;
+  }
+  if (picked.length > 0) {
+    return {
+      text: `${header}
+${picked.join("\n\n")}${outerFooter}`,
+      truncated: emittedPartial || outerFooter.length > 0 || picked.length < blocks.length
+    };
+  }
+  const fallbackFooter = pickSkeletonOuterFooter(
+    blocks.length,
+    charBudget - header.length,
+    byteBudget - Buffer.byteLength(header, "utf8")
+  );
+  return {
+    text: fallbackFooter ? `${header}${fallbackFooter}` : header,
+    truncated: true
+  };
+}
+
 // src/tools/outliners/sql.ts
 var MAX_SQL_HEADER_LINE_CHARS = 512;
 function isSqlIdentCharCode(code) {
@@ -14102,8 +15165,8 @@ function cLikeDialectForExt(ext) {
   }
 }
 function extractSymbolsFromLines(filePath, lines) {
-  const base = path7.basename(filePath).toLowerCase();
-  const ext = path7.extname(filePath).toLowerCase();
+  const base = path8.basename(filePath).toLowerCase();
+  const ext = path8.extname(filePath).toLowerCase();
   if (base === "dockerfile" || base.startsWith("dockerfile.") || base === "containerfile" || base.startsWith("containerfile.") || ext === ".dockerfile" || ext === ".containerfile") {
     return extractDockerfileSymbols(lines);
   }
@@ -14187,12 +15250,16 @@ function extractSymbolsFromLines(filePath, lines) {
 var MAX_OUTLINES = 40;
 var MAX_SLICE_FILES = 30;
 var SLICE_TRUNCATION_TIP = "\n[tip: MCP responses are hard-capped <=8.8KB inline; for >150 lines across files, use parallel read_file(StartLine, EndLine) (46KB/call, 0 remote check)]";
-var OUTLINE_BATCH_TIP = "\n[tip: outlining >20 files splits the 8.8KB cap thinly; batch 10-20 files per call for fuller outlines]";
-function formatSymbolLine(s) {
-  const indent = "  ".repeat(s.depth);
-  const span = s.endLine > s.startLine ? `L${s.startLine}-L${s.endLine}` : `L${s.startLine}`;
-  const detail = s.detail ? ` ${s.detail}` : "";
-  return `${indent}${span} [${s.kind}] ${s.name}${detail}`;
+var OUTLINE_BATCH_TIP = 'batch <=5-8 files or use mode="skeleton"';
+var SKELETON_BATCH_TIP = "batch <=5-8 files or use read_file/batch_search";
+function formatOutlineTruncationFooter(omittedFiles, totalFiles, outlineMode, compact = false) {
+  if (compact) {
+    return `
+[truncated: ${omittedFiles}/${totalFiles} files omitted symbols; budget reached]`;
+  }
+  const tip = outlineMode === "skeleton" ? SKELETON_BATCH_TIP : OUTLINE_BATCH_TIP;
+  return `
+[truncated: ${omittedFiles}/${totalFiles} files omitted symbols; budget reached \u2014 ${tip}]`;
 }
 function formatNestedOmissionFooter(omittedNested, compact = false) {
   return compact ? `
@@ -14235,8 +15302,11 @@ function packOutlineToBudget(header, symbols, charBudget, byteBudget) {
     fullBytes += item.bytes;
   }
   if (fullChars <= charBudget && fullBytes <= byteBudget) {
-    return `${header}
-${items.map((it) => it.line).join("\n")}`;
+    return {
+      text: `${header}
+${items.map((it) => it.line).join("\n")}`,
+      truncated: false
+    };
   }
   const byDepth = /* @__PURE__ */ new Map();
   for (let idx = 0; idx < symbols.length; idx++) {
@@ -14292,10 +15362,13 @@ ${items.map((it) => it.line).join("\n")}`;
       const ordered = [...selected].sort((a, b) => a - b);
       const footer = omittedNested > 0 ? formatNestedOmissionFooter(omittedNested, useCompact) : "";
       if (ordered.length === 0) {
-        return `${header}${footer}`;
+        return { text: `${header}${footer}`, truncated: omittedNested > 0 };
       }
-      return `${header}
-${ordered.map((idx) => items[idx].line).join("\n")}${footer}`;
+      return {
+        text: `${header}
+${ordered.map((idx) => items[idx].line).join("\n")}${footer}`,
+        truncated: omittedNested > 0
+      };
     }
   }
   const m = topIndices.length;
@@ -14358,8 +15431,11 @@ ${ordered.map((idx) => items[idx].line).join("\n")}${footer}`;
   }
   if (packed.pickedCount > 0) {
     const pickedLines = topIndices.slice(0, packed.pickedCount).map((idx) => items[idx].line);
-    return `${header}
-${pickedLines.join("\n")}${packed.footer}`;
+    return {
+      text: `${header}
+${pickedLines.join("\n")}${packed.footer}`,
+      truncated: packed.pickedCount < m || nestedTotalCount > 0
+    };
   }
   const fallbackFooter = m > 0 ? pickTopLevelOmissionFooter(
     m,
@@ -14369,9 +15445,12 @@ ${pickedLines.join("\n")}${packed.footer}`;
     charBudget - headerChars,
     byteBudget - headerBytes
   ) : null;
-  return fallbackFooter ? `${header}${fallbackFooter}` : header;
+  return {
+    text: fallbackFooter ? `${header}${fallbackFooter}` : header,
+    truncated: true
+  };
 }
-async function runReadSlices(input) {
+async function runReadSlices(input, outlineMode = "outline") {
   const corruptedItems = [];
   let outlines = [];
   let sliceFormatError = null;
@@ -14754,30 +15833,20 @@ async function runReadSlices(input) {
     const outlineResults = await Promise.all(
       outlines.map(async (rawPath) => {
         const absPath = resolvePath(rawPath, baseCwd);
-        const relPath = toPosixPath(path8.relative(baseCwd, absPath)) || path8.basename(absPath);
+        const relPath = toPosixPath(path9.relative(baseCwd, absPath)) || path9.basename(absPath);
         try {
           const { lines, encoding } = await loadLines(absPath);
           const symbols = extractSymbolsFromLines(absPath, lines);
-          const header = `## Outline: ${relPath} (${lines.length} lines)${formatEncodingTag(encoding)}`;
-          if (symbols.length === 0) {
-            return {
-              kind: "static",
-              fullText: `${header}
-(no top-level symbols detected)`
-            };
+          const encodingTag = formatEncodingTag(encoding);
+          if (outlineMode === "skeleton") {
+            return buildSkeletonSection(relPath, absPath, lines, symbols, encodingTag);
           }
-          const formatted = symbols.map(formatSymbolLine);
-          return {
-            kind: "outline",
-            header,
-            symbols,
-            fullText: `${header}
-${formatted.join("\n")}`
-          };
+          return formatStandardOutlineSection(relPath, lines, symbols, encodingTag);
         } catch (err) {
+          const heading = outlineMode === "skeleton" ? "Skeleton" : "Outline";
           return {
             kind: "static",
-            fullText: `## Outline: ${relPath}
+            fullText: `## ${heading}: ${relPath}
 ERROR: ${err instanceof Error ? err.message : String(err)}`
           };
         }
@@ -14795,7 +15864,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
           };
         }
         const absPath = resolvePath(req.path, baseCwd);
-        const relPath = toPosixPath(path8.relative(baseCwd, absPath)) || path8.basename(absPath);
+        const relPath = toPosixPath(path9.relative(baseCwd, absPath)) || path9.basename(absPath);
         if (!Array.isArray(req.ranges) || req.ranges.length === 0) {
           return {
             kind: "static",
@@ -14900,7 +15969,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
     const symbolResults = await Promise.all(
       symbolRequests.map(async (req) => {
         const absPath = resolvePath(req.path, baseCwd);
-        const relPath = toPosixPath(path8.relative(baseCwd, absPath)) || path8.basename(absPath);
+        const relPath = toPosixPath(path9.relative(baseCwd, absPath)) || path9.basename(absPath);
         try {
           const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
@@ -15015,24 +16084,48 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
       isError: false
     };
   }
-  const activeTip = slices.length > 0 || symbolRequests.length > 0 ? SLICE_TRUNCATION_TIP : outlines.length > 20 ? OUTLINE_BATCH_TIP : null;
-  const applyTip = activeTip !== null && maxChars > activeTip.length + 200;
-  const tipChars = applyTip ? activeTip.length : 0;
-  const tipBytes = applyTip ? Buffer.byteLength(activeTip, "utf8") : 0;
-  const bodyMaxChars = maxChars - tipChars;
-  const bodyMaxBytes = maxBytes - tipBytes;
+  const hasSlicesOrSymbols = slices.length > 0 || symbolRequests.length > 0;
+  const isMultiFileOutline = outlines.length > 1;
+  const maxPossibleFooter = hasSlicesOrSymbols ? isMultiFileOutline ? `${formatOutlineTruncationFooter(outlines.length, outlines.length, outlineMode, true)}${SLICE_TRUNCATION_TIP}` : SLICE_TRUNCATION_TIP : isMultiFileOutline ? formatOutlineTruncationFooter(outlines.length, outlines.length, outlineMode) : null;
+  const canReserveFooter = maxPossibleFooter !== null && maxChars > maxPossibleFooter.length + 200 && maxBytes > Buffer.byteLength(maxPossibleFooter, "utf8") + 200;
+  const reservedChars = canReserveFooter ? maxPossibleFooter.length : 0;
+  const reservedBytes = canReserveFooter ? Buffer.byteLength(maxPossibleFooter, "utf8") : 0;
+  const bodyMaxChars = maxChars - reservedChars;
+  const bodyMaxBytes = maxBytes - reservedBytes;
   const availChars = Math.max(0, bodyMaxChars - sepChars);
   const availBytes = Math.max(0, bodyMaxBytes - sepBytes);
   const charBudgets = computeWaterFillBudgets(charSizes, availChars);
   const byteBudgets = computeWaterFillBudgets(byteSizes, availBytes);
+  let truncatedOutlineCount = 0;
   const sections = sectionEntries.map((entry, idx) => {
-    if (entry.kind === "outline" && (charSizes[idx] > charBudgets[idx] || byteSizes[idx] > byteBudgets[idx])) {
-      return packOutlineToBudget(
+    const isOutlineSection = idx < outlines.length;
+    const exceedsBudget = charSizes[idx] > charBudgets[idx] || byteSizes[idx] > byteBudgets[idx];
+    if (entry.kind === "outline" && exceedsBudget) {
+      const packed = packOutlineToBudget(
         entry.header,
         entry.symbols,
         charBudgets[idx],
         byteBudgets[idx]
       );
+      if (isOutlineSection && (packed.truncated || packed.text.length > charBudgets[idx] || Buffer.byteLength(packed.text, "utf8") > byteBudgets[idx])) {
+        truncatedOutlineCount++;
+      }
+      return packed.text;
+    }
+    if (entry.kind === "skeleton" && exceedsBudget) {
+      const packed = packSkeletonToBudget(
+        entry.header,
+        entry.blocks,
+        charBudgets[idx],
+        byteBudgets[idx]
+      );
+      if (isOutlineSection && (packed.truncated || packed.text.length > charBudgets[idx] || Buffer.byteLength(packed.text, "utf8") > byteBudgets[idx])) {
+        truncatedOutlineCount++;
+      }
+      return packed.text;
+    }
+    if (isOutlineSection && exceedsBudget) {
+      truncatedOutlineCount++;
     }
     return entry.fullText;
   });
@@ -15042,10 +16135,22 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
     bodyMaxBytes,
     separator
   );
-  return {
-    text: applyTip ? `${body}${activeTip}` : body,
-    isError: false
-  };
+  let actualFooter = "";
+  if (canReserveFooter) {
+    if (hasSlicesOrSymbols) {
+      actualFooter = isMultiFileOutline && truncatedOutlineCount > 0 ? `${formatOutlineTruncationFooter(truncatedOutlineCount, outlines.length, outlineMode, true)}${SLICE_TRUNCATION_TIP}` : SLICE_TRUNCATION_TIP;
+    } else if (isMultiFileOutline && truncatedOutlineCount > 0) {
+      actualFooter = formatOutlineTruncationFooter(
+        truncatedOutlineCount,
+        outlines.length,
+        outlineMode
+      );
+    }
+  }
+  if (actualFooter && body.length + actualFooter.length <= maxChars && Buffer.byteLength(body, "utf8") + Buffer.byteLength(actualFooter, "utf8") <= maxBytes) {
+    return { text: `${body}${actualFooter}`, isError: false };
+  }
+  return { text: body, isError: false };
 }
 async function runQuickOutline(input) {
   const rawInput = input;
@@ -15124,11 +16229,28 @@ async function runQuickOutline(input) {
       isError: true
     };
   }
-  return runReadSlices({
-    cwd: input?.cwd,
-    outlines: paths,
-    maxChars: input?.maxChars
-  });
+  const rawMode = rawInput?.mode;
+  let mode = "outline";
+  if (rawMode !== void 0) {
+    if (rawMode !== "outline" && rawMode !== "skeleton") {
+      return {
+        text: withValidationExample(
+          `Error: 'mode' must be "outline" or "skeleton" (got ${JSON.stringify(rawMode)}).`,
+          TOOL_VALIDATION_EXAMPLES.quick_outline
+        ),
+        isError: true
+      };
+    }
+    mode = rawMode;
+  }
+  return runReadSlices(
+    {
+      cwd: input?.cwd,
+      outlines: paths,
+      maxChars: input?.maxChars
+    },
+    mode
+  );
 }
 
 // src/tools/run-checks.ts
@@ -16133,7 +17255,7 @@ function formatCliUsage() {
     "  node <plugin>/dist/mcp-server.mjs --cli <command> [options] [args...]",
     "",
     "Commands (aliases):",
-    "  outline | quick_outline <file...> [--cwd <dir>] [--max-chars <N>]",
+    "  outline | quick_outline <file...> [--skeleton] [--mode outline|skeleton] [--cwd <dir>] [--max-chars <N>]",
     "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
     "  search  | batch_search  [--text <p>] [--regex <p>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
     "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
@@ -16318,6 +17440,7 @@ var VALUE_LONG_FLAGS = /* @__PURE__ */ new Set([
   "--max-results",
   "--outline",
   "--symbol",
+  "--mode",
   "--concurrency",
   "--timeout",
   "--verify",
@@ -16362,7 +17485,7 @@ function getMisusedFlagHint(tool, flag) {
 }
 var VALID_FLAGS_HINT = {
   batch_search: "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --max-chars --json --file --from-file --stdin",
-  quick_outline: "--cwd --max-chars --json --file --from-file --stdin",
+  quick_outline: "--cwd --skeleton --mode --max-chars --json --file --from-file --stdin",
   read_slices: "--cwd --outline -o --symbol -s --max-chars --json --file --from-file --stdin",
   apply_edits: "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
   run_checks: "--cwd --compact --full --output-mode --fail-fast --concurrency --timeout --max-chars --json --file --from-file --stdin"
@@ -16554,6 +17677,19 @@ function parseToolFlags(tool, rawArgs) {
       }
       if (arg === "--multiline") {
         pendingMods.multiline = true;
+        continue;
+      }
+    } else if (tool === "quick_outline") {
+      if (arg === "--skeleton") {
+        opts.outlineMode = "skeleton";
+        continue;
+      }
+      if (arg === "--mode") {
+        const rawMode = consumeValue().trim().toLowerCase();
+        if (rawMode !== "outline" && rawMode !== "skeleton") {
+          throw new Error(`Invalid --mode: ${rawMode} (expected outline or skeleton)`);
+        }
+        opts.outlineMode = rawMode;
         continue;
       }
     } else if (tool === "read_slices") {
@@ -16823,6 +17959,7 @@ async function runAgyFastCli(argv, io = {}) {
       payload = {
         ...jsonInput,
         cwd: effectiveCwd,
+        ...opts.outlineMode !== void 0 ? { mode: opts.outlineMode } : {},
         ...opts.maxChars !== void 0 ? { maxChars: opts.maxChars } : {}
       };
     } else {
@@ -16835,6 +17972,7 @@ async function runAgyFastCli(argv, io = {}) {
       payload = {
         cwd: effectiveCwd,
         paths: opts.positionals,
+        ...opts.outlineMode !== void 0 ? { mode: opts.outlineMode } : {},
         ...opts.maxChars !== void 0 ? { maxChars: opts.maxChars } : {}
       };
     }
@@ -16932,7 +18070,7 @@ async function runAgyFastCli(argv, io = {}) {
 var GIT_QUERY_ERROR_LINE_RE = /^## Query \d+ \[git\] [^\n]*\nERROR: (?:Path does not exist:|Query 'pattern' must be |multiline must be |Invalid |Unsupported |Unterminated quote in git query|Empty git query\.|Git (?:query must start with |subcommand ')|Shell operator '|Flag '|Expected commit ref |Positional (?:branch|tag) argument|Mutating |Remote target '|git (?:query timed out|execution error:|exited with code )|fatal:|error:|usage: git |致命错误：|错误：|用法：git )/;
 var SLICE_VALID_BLOCK_RE = /\n--- L\d+-L\d+ \((?:of \d+|out of bounds; file has \d+ lines)\) ---/;
 function isOutlineOrSliceErrorSection(sec) {
-  if (/^## Outline: [^\n]*\nERROR: /.test(sec)) {
+  if (/^## (?:Outline|Skeleton): [^\n]*\nERROR: /.test(sec)) {
     return true;
   }
   return /^## Slice: [^\n]*\nERROR: /.test(sec) && !SLICE_VALID_BLOCK_RE.test(sec);
@@ -16954,7 +18092,7 @@ function shouldCliExitNonZero(tool, result) {
     return /(?:^|\n)Verify \[(?:FAIL|TIMEOUT|ERROR)\b/.test(result.text);
   }
   if (tool === "quick_outline" || tool === "read_slices") {
-    const sections = result.text.split(/(?=(?:^|\n)## (?:Outline|Slice): )/).map((s) => s.replace(/^\n+/, "")).filter((s) => /^## (?:Outline|Slice): /.test(s));
+    const sections = result.text.split(/(?=(?:^|\n)## (?:Outline|Skeleton|Slice|Symbols): )/).map((s) => s.replace(/^\n+/, "")).filter((s) => /^## (?:Outline|Skeleton|Slice|Symbols): /.test(s));
     if (sections.length === 0) return false;
     return sections.every(isOutlineOrSliceErrorSection);
   }
@@ -16969,7 +18107,7 @@ function shouldCliExitNonZero(tool, result) {
 // src/mcp-server-core.ts
 import fs10 from "node:fs";
 import os5 from "node:os";
-import path11 from "node:path";
+import path12 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/protocol/mcp.ts
@@ -17615,7 +18753,7 @@ ${serialized}`);
 // src/utils/host-compat.ts
 import fs8 from "node:fs";
 import os4 from "node:os";
-import path9 from "node:path";
+import path10 from "node:path";
 var HOST_COMPAT_RULES = [
   {
     id: "agy-cli-1.5-call-mcp-tool-empty-edits",
@@ -17885,8 +19023,8 @@ function resolveHostCompat(signals = {}, rules = HOST_COMPAT_RULES) {
 function getConfigPath(env = process.env) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
   const home = process.platform === "win32" ? env.USERPROFILE || env.HOME || os4.homedir() : env.HOME || env.USERPROFILE || os4.homedir();
-  const cacheDir = custom ? path9.resolve(custom) : path9.join(home, ".gemini", "cache", "agy-fast");
-  return path9.join(cacheDir, "config.json");
+  const cacheDir = custom ? path10.resolve(custom) : path10.join(home, ".gemini", "cache", "agy-fast");
+  return path10.join(cacheDir, "config.json");
 }
 function readSavedEditsFormatSync(env = process.env) {
   try {
@@ -17900,7 +19038,7 @@ function readSavedEditsFormatSync(env = process.env) {
 
 // src/utils/session-workspace.ts
 import fs9 from "node:fs";
-import path10 from "node:path";
+import path11 from "node:path";
 
 // src/utils/snapshot.ts
 var SNAPSHOT_COLLAPSE_DIRS = /* @__PURE__ */ new Set([
@@ -17939,10 +19077,10 @@ var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
 
 // src/utils/session-workspace.ts
 function isFullAbsolutePath(dirPath) {
-  return process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(dirPath) : path10.isAbsolute(dirPath);
+  return process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(dirPath) : path11.isAbsolute(dirPath);
 }
 function canonicalizeDirSync(dirPath) {
-  const resolved = path10.resolve(dirPath);
+  const resolved = path11.resolve(dirPath);
   try {
     return typeof fs9.realpathSync.native === "function" ? fs9.realpathSync.native(resolved) : fs9.realpathSync(resolved);
   } catch {
@@ -17953,8 +19091,8 @@ function isSameOrSubdir(candidate, root) {
   const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
   const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
   const normRoot = caseInsensitive ? root.toLowerCase() : root;
-  const rel = path10.relative(normRoot, normCandidate);
-  return rel === "" || rel !== ".." && !rel.startsWith(`..${path10.sep}`) && !path10.isAbsolute(rel);
+  const rel = path11.relative(normRoot, normCandidate);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path11.sep}`) && !path11.isAbsolute(rel);
 }
 function isInstalledPluginPath(dirPath) {
   const posix = dirPath.replace(/\\/g, "/");
@@ -17964,19 +19102,19 @@ function isInstalledPluginPath(dirPath) {
 }
 function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.env, options = {}) {
   const allowLinkedDevCheckout = options.allowLinkedDevCheckout === true;
-  const resolvedCandidate = path10.resolve(candidateDir);
+  const resolvedCandidate = path11.resolve(candidateDir);
   const canonCandidate = canonicalizeDirSync(resolvedCandidate);
   for (const envRoot of [env.PLUGIN_ROOT, env.AGY_PLUGIN_ROOT]) {
     if (typeof envRoot === "string" && envRoot.trim()) {
       const trimmedEnvRoot = envRoot.trim();
-      const resolvedEnvRoot = path10.resolve(trimmedEnvRoot);
+      const resolvedEnvRoot = path11.resolve(trimmedEnvRoot);
       const canonEnvRoot = canonicalizeDirSync(resolvedEnvRoot);
       if (isSameOrSubdir(canonCandidate, canonEnvRoot)) {
         if (!allowLinkedDevCheckout) {
           return trimmedEnvRoot;
         }
         const isDevCheckout = fs9.existsSync(
-          path10.join(canonEnvRoot, "src", "mcp-server.ts")
+          path11.join(canonEnvRoot, "src", "mcp-server.ts")
         );
         if (!isDevCheckout || isSameOrSubdir(resolvedCandidate, resolvedEnvRoot) || isInstalledPluginPath(resolvedCandidate)) {
           return trimmedEnvRoot;
@@ -17984,10 +19122,10 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
       }
     }
   }
-  const resolvedScriptRoot = path10.resolve(scriptPluginRoot);
+  const resolvedScriptRoot = path11.resolve(scriptPluginRoot);
   const canonScriptRoot = canonicalizeDirSync(resolvedScriptRoot);
   if (isSameOrSubdir(canonCandidate, canonScriptRoot)) {
-    const isRuntimeOnlyInstall = fs9.existsSync(path10.join(canonScriptRoot, "plugin.json")) && !fs9.existsSync(path10.join(canonScriptRoot, "src", "mcp-server.ts"));
+    const isRuntimeOnlyInstall = fs9.existsSync(path11.join(canonScriptRoot, "plugin.json")) && !fs9.existsSync(path11.join(canonScriptRoot, "src", "mcp-server.ts"));
     if (isInstalledPluginPath(resolvedCandidate) || isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
       return scriptPluginRoot;
     }
@@ -17997,8 +19135,8 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
 
 // src/mcp-server-core.ts
 var SERVER_VERSION = "0.3.4";
-var DEFAULT_PLUGIN_ROOT = path11.resolve(
-  path11.dirname(fileURLToPath2(import.meta.url)),
+var DEFAULT_PLUGIN_ROOT = path12.resolve(
+  path12.dirname(fileURLToPath2(import.meta.url)),
   ".."
 );
 var ALL_MCP_TOOLS = [
@@ -18198,7 +19336,7 @@ function isSameDir(a, b) {
 }
 function detectNonWorkspaceCwd(env, currentCwd) {
   const canonCwd = canonicalizeDirSync(currentCwd);
-  if (path11.parse(canonCwd).root === canonCwd) {
+  if (path12.parse(canonCwd).root === canonCwd) {
     return { dir: canonCwd, place: "the filesystem root" };
   }
   const driveHome = process.platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
@@ -18246,16 +19384,16 @@ function extractLineRangePathPrefix(spec) {
   return trimmed.slice(0, colonIdx).trim();
 }
 function nearestExistingDirSync(targetPath) {
-  let cur = path11.resolve(targetPath);
+  let cur = path12.resolve(targetPath);
   for (let depth = 0; depth < 32; depth++) {
     try {
       const st = fs10.statSync(cur);
       if (st.isDirectory()) return cur;
-      const parent = path11.dirname(cur);
+      const parent = path12.dirname(cur);
       if (parent === cur) return null;
       cur = parent;
     } catch {
-      const parent = path11.dirname(cur);
+      const parent = path12.dirname(cur);
       if (parent === cur) return null;
       cur = parent;
     }
@@ -18486,11 +19624,11 @@ function createAgyFastServer(options = {}) {
         value: { ...args, cwd: void 0 }
       };
     }
-    if (!path11.isAbsolute(rawCwd) && !isHomePath) {
+    if (!path12.isAbsolute(rawCwd) && !isHomePath) {
       if (defaultCwd) {
         return {
           ok: true,
-          value: { ...args, cwd: path11.resolve(defaultCwd, rawCwd) }
+          value: { ...args, cwd: path12.resolve(defaultCwd, rawCwd) }
         };
       }
       const pluginFallbackDir = detectPluginInstallCwd(
@@ -18532,7 +19670,7 @@ function createAgyFastServer(options = {}) {
       if (typeof rawCwd !== "string" || !rawCwd.trim()) return true;
       const trimmed = rawCwd.trim();
       const isHome = trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\");
-      return !path11.isAbsolute(trimmed) && !isHome;
+      return !path12.isAbsolute(trimmed) && !isHome;
     },
     onWorkspaceRoots: (paths) => {
       for (const candidate of paths) {
@@ -18609,7 +19747,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "read_slices",
-        description: "Batch outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 10-20, max 40), symbol bodies, + tiny <=120-line slices. For >150 known lines total, prefer parallel read_file(StartLine, EndLine) if available (agy: 46KB/call, no remote check). Absolute cwd if no roots/list (Desktop 2.0 Hub). symbols: 'path::sym1,Cls.m'; lineRanges: 'path:start-end,s2-e2'; slices: 1-based [start,end]. maxChars 8500; 8800B cap.",
+        description: "Batch outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 5-8 medium/large, max 40), symbol bodies, + tiny <=120-line slices. For >150 known lines total, prefer parallel read_file(StartLine, EndLine) if available (agy: 46KB/call, no remote check). Absolute cwd if no roots/list (Desktop 2.0 Hub). symbols: 'path::sym1,Cls.m'; lineRanges: 'path:start-end,s2-e2'; slices: 1-based [start,end]. maxChars 8500; 8800B cap.",
         inputSchema: {
           type: "object",
           properties: {
@@ -18665,7 +19803,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "quick_outline",
-        description: "Fast symbol/section line-range outlines for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 10-20, max 40) before parallel ranged read_file(StartLine, EndLine). Flat paths-only schema. Absolute cwd if no roots/list (Desktop 2.0 Hub). maxChars default 8500; 8800 UTF-8 bytes total.",
+        description: "Fast symbol/section outlines or signatures-only skeleton (mode='skeleton') for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 5-8 medium/large, more for small/skeleton, max 40) before ranged read_file. Absolute cwd if no roots/list (Desktop 2.0 Hub). maxChars default 8500; 8800B UTF-8 max.",
         inputSchema: {
           type: "object",
           properties: {
@@ -18676,6 +19814,7 @@ function createAgyFastServer(options = {}) {
               maxItems: 40,
               items: { type: "string" }
             },
+            mode: { type: "string", enum: ["outline", "skeleton"] },
             maxChars: { type: "integer", minimum: 1e3, maximum: 8800 }
           },
           required: ["paths"]

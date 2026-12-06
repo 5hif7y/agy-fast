@@ -3,7 +3,12 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { extractSymbols, runQuickOutline, runReadSlices } from "../src/tools/read-slices.js";
+import {
+  extractSkeleton,
+  extractSymbols,
+  runQuickOutline,
+  runReadSlices,
+} from "../src/tools/read-slices.js";
 
 describe("read_slices", () => {
   let tmpDir: string;
@@ -567,7 +572,10 @@ describe("read_slices", () => {
     );
     assert.match(denseRes.text, /module_29\.ts/);
     assert.match(denseRes.text, /more top-level symbols in L\d+-L25 omitted; use batch_search or read_file/);
-    assert.match(denseRes.text, /batch 10-20 files per call/);
+    assert.match(
+      denseRes.text,
+      /\[truncated: 30\/30 files omitted symbols; budget reached — batch <=5-8 files or use mode="skeleton"\]/,
+    );
   });
 
   it("extracts Godot GDScript (.gd) outlines across comments, triple strings, nested inner classes, multiline enums, and Windows BOM/CRLF", async () => {
@@ -3322,6 +3330,627 @@ describe("read_slices", () => {
       );
     } finally {
       await fs.rm(gbkDir, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts signatures-only skeletons across TS, JS, Python, Go, Rust, Java/C++, and falls back cleanly on CSS/Markdown", () => {
+    const tsSrc = [
+      'import fs from "node:fs";',
+      'import os from "node:os";',
+      'import path from "node:path";',
+      'import url from "node:url";',
+      'import crypto from "node:crypto";',
+      'import http from "node:http";',
+      'import https from "node:https";',
+      'import net from "node:net";',
+      "",
+      "export interface SmallCfg {",
+      "  host: string;",
+      "  port: number;",
+      "}",
+      "",
+      "export interface BigCfg {",
+      ...Array.from({ length: 18 }, (_, i) => `  field${i}: string;`),
+      "}",
+      "",
+      'export const VERSION = "1.0.0";',
+      "",
+      "export const DEFAULTS = {",
+      "  retries: 3,",
+      "  timeout: 5000,",
+      "};",
+      "",
+      "export class WorkerPool {",
+      "  private readonly maxSize: number = 4;",
+      "",
+      "  /** Starts the pool. */",
+      "  async start(force: boolean): Promise<void> {",
+      "    if (force) {",
+      "      console.log('starting');",
+      "    }",
+      "  }",
+      "}",
+      "",
+      "// Computes a hash with multiline signature",
+      "// across two comment lines.",
+      "export async function computeHash(",
+      "  input: { data: string },",
+      "  algo: string,",
+      "): Promise<{ digest: string }> {",
+      "  const secret = 'hidden-body-impl';",
+      "  return { digest: input.data + algo + secret };",
+      "}",
+    ].join("\n");
+
+    const tsSkel = extractSkeleton("src/pool.ts", tsSrc);
+    assert.match(tsSkel, /^## Skeleton: src\/pool\.ts \(\d+ lines\)/);
+    assert.match(tsSkel, /import http from "node:http";/);
+    assert.match(tsSkel, /\/\/ \.\.\. \(\+2 more imports\)/);
+    assert.doesNotMatch(tsSkel, /import net from/);
+    assert.match(tsSkel, /export interface SmallCfg \{\n  host: string;\n  port: number;\n\}/);
+    assert.match(tsSkel, /export interface BigCfg \{/);
+    assert.match(tsSkel, /  \/\/ \.\.\. \(L\d+-L\d+\)/);
+    assert.doesNotMatch(tsSkel, /field17/);
+    assert.match(tsSkel, /export const VERSION = "1\.0\.0";/);
+    assert.match(tsSkel, /export const DEFAULTS = \{ \.\.\. \} \/\/ L\d+-L\d+/);
+    assert.match(tsSkel, /export class WorkerPool \{/);
+    assert.match(tsSkel, /private readonly maxSize: number = 4;/);
+    assert.match(tsSkel, /\/\*\* Starts the pool\. \*\//);
+    assert.match(tsSkel, /async start\(force: boolean\): Promise<void> \{ \.\.\. \} \/\/ L\d+-L\d+/);
+    assert.doesNotMatch(tsSkel, /console\.log\('starting'\)/);
+    assert.match(tsSkel, /\/\/ Computes a hash with multiline signature\n\/\/ across two comment lines\./);
+    assert.match(
+      tsSkel,
+      /export async function computeHash\(\n  input: \{ data: string \},\n  algo: string,\n\): Promise<\{ digest: string \}> \{ \.\.\. \} \/\/ L\d+-L\d+/,
+    );
+    assert.doesNotMatch(tsSkel, /hidden-body-impl/);
+
+    const jsSrc = [
+      'const fs = require("node:fs");',
+      "",
+      "function loadConfig(file) {",
+      "  const raw = fs.readFileSync(file, 'utf8');",
+      "  return JSON.parse(raw);",
+      "}",
+    ].join("\n");
+    const jsSkel = extractSkeleton("scripts/load.cjs", jsSrc);
+    assert.match(jsSkel, /^## Skeleton: scripts\/load\.cjs/);
+    assert.match(jsSkel, /const fs = require\("node:fs"\);/);
+    assert.match(jsSkel, /function loadConfig\(file\) \{ \.\.\. \} \/\/ L3-L6/);
+    assert.doesNotMatch(jsSkel, /readFileSync/);
+
+    const pySrc = [
+      '"""Module docstring',
+      "import fake_from_docstring",
+      '"""',
+      "import os",
+      "from typing import Optional",
+      "",
+      "type JobId = str",
+      "",
+      "@dataclass",
+      "class Job:",
+      "    name: str",
+      "    retries: int = 3",
+      "",
+      "    # Execute the job.",
+      "    def execute(",
+      "        self,",
+      "        timeout: Optional[int] = None,",
+      "    ) -> bool:",
+      "        secret_py = True",
+      "        return secret_py",
+      "",
+      "# Helper function",
+      "async def run_all(jobs: list[Job]) -> int:",
+      "    total = len(jobs)",
+      "    return total",
+    ].join("\n");
+    const pySkel = extractSkeleton("worker.py", pySrc);
+    assert.match(pySkel, /^## Skeleton: worker\.py \(\d+ lines\)/);
+    assert.match(pySkel, /import os\nfrom typing import Optional/);
+    assert.doesNotMatch(pySkel, /fake_from_docstring/);
+    assert.match(pySkel, /type JobId = str/);
+    assert.match(pySkel, /@dataclass\nclass Job:/);
+    assert.match(pySkel, /name: str/);
+    assert.match(pySkel, /# Execute the job\./);
+    assert.match(
+      pySkel,
+      /def execute\(\n        self,\n        timeout: Optional\[int\] = None,\n    \) -> bool: \.\.\. # L15-L20/,
+    );
+    assert.doesNotMatch(pySkel, /secret_py/);
+    assert.match(pySkel, /async def run_all\(jobs: list\[Job\]\) -> int: \.\.\. # L23-L25/);
+    assert.doesNotMatch(pySkel, /total = len/);
+
+    const goSrc = [
+      "package engine",
+      "",
+      "import (",
+      '  "context"',
+      '  "fmt"',
+      ")",
+      "",
+      "type Engine struct {",
+      "  Name string",
+      "}",
+      "",
+      "// Start boots the engine.",
+      "func (e *Engine) Start(ctx context.Context) error {",
+      '  fmt.Println("hidden-go-body", e.Name)',
+      "  return nil",
+      "}",
+    ].join("\n");
+    const goSkel = extractSkeleton("engine.go", goSrc);
+    assert.match(goSkel, /^## Skeleton: engine\.go \(\d+ lines\)/);
+    assert.match(goSkel, /import "context"\nimport "fmt"/);
+    assert.match(goSkel, /type Engine struct \{\n  Name string\n\}/);
+    assert.match(
+      goSkel,
+      /\/\/ Start boots the engine\.\nfunc \(e \*Engine\) Start\(ctx context\.Context\) error \{ \.\.\. \} \/\/ L13-L16/,
+    );
+    assert.doesNotMatch(goSkel, /hidden-go-body/);
+
+    const rsSrc = [
+      "use std::collections::HashMap;",
+      "",
+      "pub struct Cache {",
+      "  cap: usize,",
+      "}",
+      "",
+      "pub trait Store {",
+      "  fn get(&self, key: &str) -> Option<&str>;",
+      "}",
+      "",
+      "impl Cache {",
+      "  /// Creates a new cache.",
+      "  pub fn new(cap: usize) -> Self {",
+      '    let _raw = r#"use fake::inside_raw;"#;',
+      "    Self { cap }",
+      "  }",
+      "}",
+    ].join("\n");
+    const rsSkel = extractSkeleton("cache.rs", rsSrc);
+    assert.match(rsSkel, /^## Skeleton: cache\.rs/);
+    assert.match(rsSkel, /use std::collections::HashMap;/);
+    assert.doesNotMatch(rsSkel, /fake::inside_raw/);
+    assert.match(rsSkel, /pub struct Cache \{\n  cap: usize,\n\}/);
+    assert.match(rsSkel, /pub trait Store \{/);
+    assert.match(rsSkel, /impl Cache \{/);
+    assert.match(
+      rsSkel,
+      /\/\/\/ Creates a new cache\.\n  pub fn new\(cap: usize\) -> Self \{ \.\.\. \} \/\/ L13-L16/,
+    );
+    assert.doesNotMatch(rsSkel, /_raw/);
+
+    const javaSrc = [
+      "import java.util.List;",
+      "",
+      "public class BillingService {",
+      "  private final int rate = 5;",
+      "",
+      "  public int total(List<Integer> items) {",
+      "    int hiddenSum = 0;",
+      "    return hiddenSum;",
+      "  }",
+      "}",
+    ].join("\n");
+    const javaSkel = extractSkeleton("BillingService.java", javaSrc);
+    assert.match(javaSkel, /^## Skeleton: BillingService\.java/);
+    assert.match(javaSkel, /import java\.util\.List;/);
+    assert.match(javaSkel, /private final int rate = 5;/);
+    assert.match(javaSkel, /public int total\(List<Integer> items\) \{ \.\.\. \} \/\/ L6-L9/);
+    assert.doesNotMatch(javaSkel, /hiddenSum/);
+
+    const cppSrc = [
+      "#include <vector>",
+      "",
+      "namespace math {",
+      "  int sum(const std::vector<int>& xs) {",
+      "    int hiddenTotal = 0;",
+      "    return hiddenTotal;",
+      "  }",
+      "}",
+    ].join("\n");
+    const cppSkel = extractSkeleton("math.cpp", cppSrc);
+    assert.match(cppSkel, /^## Skeleton: math\.cpp/);
+    assert.match(cppSkel, /#include <vector>/);
+    assert.match(cppSkel, /namespace math \{/);
+    assert.match(cppSkel, /int sum\(const std::vector<int>& xs\) \{ \.\.\. \} \/\/ L4-L7/);
+    assert.doesNotMatch(cppSkel, /hiddenTotal/);
+
+    // Non-code files (CSS, Markdown) & 0-symbol code files fall back cleanly to standard outline
+    const cssFallback = extractSkeleton(
+      "styles/app.css",
+      [
+        "/* === Theme Tokens === */",
+        ":root {",
+        "  --accent: #3b82f6;",
+        "}",
+        "@media (max-width: 768px) {",
+        "  .nav { display: none; }",
+        "}",
+      ].join("\n"),
+    );
+    assert.match(cssFallback, /^## Outline: styles\/app\.css/);
+    assert.match(cssFallback, /\[section\] Theme Tokens/);
+    assert.match(cssFallback, /\[tokens\] :root/);
+    assert.match(cssFallback, /\[@media\] \(max-width: 768px\)/);
+
+    const mdFallback = extractSkeleton("README.md", "# Title\n\n## Usage\nBody text\n");
+    assert.match(mdFallback, /^## Outline: README\.md/);
+    assert.match(mdFallback, /\[h1\] Title/);
+
+    const emptyCodeFallback = extractSkeleton("empty.ts", "// only comments\nconst x = 1;\n");
+    assert.match(emptyCodeFallback, /^## Outline: empty\.ts/);
+    assert.match(emptyCodeFallback, /\(no top-level symbols detected\)/);
+  });
+
+  it("never emits low-outline-density noise on default outline mode (Audit fix #1)", async () => {
+    const sparseDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-no-low-density-"));
+    try {
+      const sparseLines =
+        [
+          "export const BIG_TABLE = [",
+          ...Array.from({ length: 260 }, (_, i) => `  { id: ${i}, key: "k_${i}" },`),
+          "];",
+        ].join("\n") + "\n";
+      await fs.writeFile(path.join(sparseDir, "sparse.ts"), sparseLines, "utf8");
+
+      const defaultRes = await runQuickOutline({ cwd: sparseDir, paths: ["sparse.ts"] });
+      assert.equal(defaultRes.isError, false);
+      assert.match(defaultRes.text, /^## Outline: sparse\.ts \(263 lines\)/);
+      assert.doesNotMatch(defaultRes.text, /low outline density/i);
+
+      const skelRes = await runQuickOutline({
+        cwd: sparseDir,
+        paths: ["sparse.ts"],
+        mode: "skeleton",
+      });
+      assert.equal(skelRes.isError, false);
+      assert.match(skelRes.text, /^## Skeleton: sparse\.ts/);
+      assert.match(skelRes.text, /export const BIG_TABLE = \[ \.\.\. \] \/\/ L1-L262/);
+      assert.doesNotMatch(skelRes.text, /low outline density/i);
+    } finally {
+      await fs.rm(sparseDir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores brackets in strings, comments, and regexes when scanning exported consts in skeleton mode (Audit fix #2)", () => {
+    const src = [
+      'export const OPEN_BRACKET_STR = "["',
+      "export const OPEN_BRACKET_SINGLE = '['",
+      "export const OPEN_BRACKET_TMPL = `[`",
+      "export const OPEN_BRACKET_COMMENT = 1 // [ unbalanced in line comment",
+      "export const OPEN_BRACKET_BLOCK = /* [ unbalanced in block comment */ 2",
+      "export const OPEN_BRACKET_REGEX = /\\[/g",
+      "export const CHAR_CLASS_REGEX = /[[]/g",
+      "",
+      "export const TOKEN_ARRAY = [",
+      '  "[",',
+      "  '[',",
+      "  `[`,",
+      "  // [ ignored in comment",
+      "  /* [ ignored in block comment */",
+      "  /\\[/,",
+      "  /[[]/,",
+      '  "]",',
+      '  "ok",',
+      "];",
+      "",
+      "export const TYPED_MAP: Record<string, string[]> = {",
+      '  brackets: ["["],',
+      "};",
+      "",
+      "export function survivedAfterConst(x: number): number {",
+      "  const hidden = x * 2;",
+      "  return hidden;",
+      "}",
+      "",
+      "export class SurvivedClass {",
+      "  ping(): string {",
+      '    return "pong";',
+      "  }",
+      "}",
+    ].join("\n");
+
+    const skel = extractSkeleton("src/tokens.ts", src);
+    assert.match(skel, /export const OPEN_BRACKET_STR = "\["/);
+    assert.match(skel, /export const TOKEN_ARRAY = \[ \.\.\. \] \/\/ L9-L19/);
+    assert.match(skel, /export const TYPED_MAP: Record<string, string\[\]> = \{ \.\.\. \} \/\/ L21-L23/);
+    assert.match(skel, /export function survivedAfterConst\(x: number\): number \{ \.\.\. \} \/\/ L25-L28/);
+    assert.match(skel, /export class SurvivedClass \{/);
+    assert.match(skel, /ping\(\): string \{ \.\.\. \} \/\/ L31-L33/);
+    assert.doesNotMatch(skel, /const hidden = x \* 2/);
+  });
+
+  it("avoids ReDoS in class field scanning, preserves generic RHS const calls, and ignores trailing inline block comments as docs", () => {
+    // (a) Pathological long field-like line with repeated modifiers/spaces must stay linear (< 50 ms)
+    const adversarial = [
+      "export class Adversarial {",
+      `  ${"public ".repeat(1000)}a${" ".repeat(1000)}=`,
+      `  ${"public ".repeat(35)}b${" ".repeat(35)}=`,
+      "  private readonly ok: number = 1;",
+      "  run(): void {",
+      "    return;",
+      "  }",
+      "}",
+    ].join("\n");
+    const t0 = performance.now();
+    const advSkel = extractSkeleton("src/adversarial.ts", adversarial);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 50, `Expected linear skeleton scan (< 50ms), took ${elapsedMs.toFixed(2)}ms`);
+    assert.match(advSkel, /export class Adversarial \{/);
+    assert.match(advSkel, /private readonly ok: number = 1;/);
+    assert.match(advSkel, /run\(\): void \{ \.\.\. \}/);
+
+    // (b) Generic call on RHS of exported const must NOT collapse inside `<{ a: number }>`
+    const genericConstSrc = [
+      "export const FOO = makeConfig<{ a: number }>({",
+      "  a: 1,",
+      "});",
+      "",
+      "export const CASTED = <Record<string, number>>{",
+      "  b: 2,",
+      "};",
+    ].join("\n");
+    const genericSkel = extractSkeleton("src/generic-const.ts", genericConstSrc);
+    assert.match(genericSkel, /export const FOO = makeConfig<\{ a: number \}>\(\{ \.\.\. \/\/ L1-L3/);
+    assert.doesNotMatch(genericSkel, /makeConfig<\s*\{ \.\.\. \}/);
+    assert.match(genericSkel, /export const CASTED = <Record<string, number>> \{ \.\.\. \} \/\/ L5-L7/);
+
+    // (c) Code lines with trailing `/* ... */` comments must NOT be attached as preceding docs
+    const trailingCommentSrc = [
+      "const unrelated = 1; /* trailing comment */",
+      "export function targetOne(): number {",
+      "  return 1;",
+      "}",
+      "",
+      "const alsoUnrelated = 2; /* trailing multiline",
+      " * still trailing */",
+      "export function targetTwo(): number {",
+      "  return 2;",
+      "}",
+      "",
+      "/* leading */ const middleCode = 3; /* trailing */",
+      "export function targetThree(): number {",
+      "  return 3;",
+      "}",
+      "",
+      "/** Genuine JSDoc comment. */",
+      "export function targetFour(): number {",
+      "  return 4;",
+      "}",
+    ].join("\n");
+    const docSkel = extractSkeleton("src/docs.ts", trailingCommentSrc);
+    assert.doesNotMatch(docSkel, /const unrelated/);
+    assert.doesNotMatch(docSkel, /const alsoUnrelated/);
+    assert.doesNotMatch(docSkel, /const middleCode/);
+    assert.match(docSkel, /export function targetOne\(\): number \{ \.\.\. \} \/\/ L2-L4/);
+    assert.match(docSkel, /export function targetTwo\(\): number \{ \.\.\. \} \/\/ L8-L10/);
+    assert.match(docSkel, /export function targetThree\(\): number \{ \.\.\. \} \/\/ L13-L15/);
+    assert.match(
+      docSkel,
+      /\/\*\* Genuine JSDoc comment\. \*\/\nexport function targetFour\(\): number \{ \.\.\. \} \/\/ L18-L20/,
+    );
+  });
+
+  it("degrades a single huge class or interface gracefully under tight maxChars instead of emitting 0 signatures (Audit fix #3)", async () => {
+    const hugeDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-huge-skel-"));
+    try {
+      const methods = Array.from(
+        { length: 40 },
+        (_, i) =>
+          `  async executeAction_${String(i).padStart(2, "0")}(payload: Record<string, unknown>, retry: number): Promise<boolean> {\n    const internal = ${i};\n    return retry > internal;\n  }`,
+      ).join("\n\n");
+      const hugeClassSrc = [
+        'import fs from "node:fs";',
+        "",
+        "/** Orchestrates many domain operations. */",
+        "export class MegaOrchestrator {",
+        "  private readonly version: number = 1;",
+        "",
+        methods,
+        "}",
+        "",
+        "export function trailingHelper(): void {",
+        "  console.log('tail');",
+        "}",
+      ].join("\n");
+      await fs.writeFile(path.join(hugeDir, "mega-class.ts"), hugeClassSrc + "\n", "utf8");
+
+      const singleClassOnlySrc = [
+        "export class SoloGiant {",
+        "  readonly tag: string = 'solo';",
+        "",
+        methods,
+        "}",
+      ].join("\n");
+      await fs.writeFile(path.join(hugeDir, "solo-class.ts"), singleClassOnlySrc + "\n", "utf8");
+
+      const hugeIfaceSrc = [
+        "export interface GiantOptions {",
+        ...Array.from(
+          { length: 45 },
+          (_, i) => `  optionField_${String(i).padStart(2, "0")}: Record<string, string | number | boolean>;`,
+        ),
+        "}",
+      ].join("\n");
+      await fs.writeFile(path.join(hugeDir, "giant-iface.ts"), hugeIfaceSrc + "\n", "utf8");
+
+      // 1. Single huge class under tight maxChars=1000 MUST emit class header + partial member signatures (NOT 0 signatures!)
+      const soloRes = await runQuickOutline({
+        cwd: hugeDir,
+        paths: ["solo-class.ts"],
+        mode: "skeleton",
+        maxChars: 1_000,
+      });
+      assert.equal(soloRes.isError, false);
+      assert.ok(soloRes.text.length <= 1_000, `Exceeded 1000 chars: ${soloRes.text.length}`);
+      assert.ok(Buffer.byteLength(soloRes.text, "utf8") <= 8_800);
+      assert.match(soloRes.text, /export class SoloGiant \{/);
+      assert.match(soloRes.text, /readonly tag: string = 'solo';/);
+      assert.match(soloRes.text, /async executeAction_00\(/);
+      assert.match(soloRes.text, /\.\.\. \(\+\d+ more members omitted\)/);
+      assert.doesNotMatch(soloRes.text, /\(\+1 items omitted\)/);
+      assert.doesNotMatch(soloRes.text, /\[truncated: showed \d+ of/);
+      assert.doesNotMatch(soloRes.text, /batch <=5-8 files/);
+
+      // 2. Imports + huge class + trailing function under maxChars=1000 emits imports, class header + partial methods, and outer omission footer
+      const megaRes = await runQuickOutline({
+        cwd: hugeDir,
+        paths: ["mega-class.ts"],
+        mode: "skeleton",
+        maxChars: 1_000,
+      });
+      assert.equal(megaRes.isError, false);
+      assert.ok(megaRes.text.length <= 1_000, `Exceeded 1000 chars: ${megaRes.text.length}`);
+      assert.match(megaRes.text, /import fs from "node:fs";/);
+      assert.match(megaRes.text, /export class MegaOrchestrator \{/);
+      assert.match(megaRes.text, /async executeAction_00\(/);
+      assert.match(megaRes.text, /\.\.\. \(\+\d+ more members omitted\)/);
+      assert.match(megaRes.text, /\.\.\. \(\+1 more (?:skeleton )?items omitted/);
+
+      // 3. Large interface under tight multi-file budget degrades to header + partial fields + accurate omitted count
+      const ifaceRes = await runQuickOutline({
+        cwd: hugeDir,
+        paths: ["giant-iface.ts", "solo-class.ts"],
+        mode: "skeleton",
+        maxChars: 1_000,
+      });
+      assert.equal(ifaceRes.isError, false);
+      assert.ok(ifaceRes.text.length <= 1_000, `Exceeded 1000 chars: ${ifaceRes.text.length}`);
+      assert.match(ifaceRes.text, /export interface GiantOptions \{/);
+      assert.match(ifaceRes.text, /optionField_00:/);
+      assert.match(ifaceRes.text, /\.\.\. \(\+\d+ more members omitted\)/);
+      assert.match(ifaceRes.text, /export class SoloGiant \{/);
+      assert.match(ifaceRes.text, /\[truncated: 2\/2 files omitted symbols; budget reached/);
+    } finally {
+      await fs.rm(hugeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits compact Issue #135 truncation summary footer across outline/skeleton/CJK batches within <= 8800 UTF-8 bytes", async () => {
+    const truncDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-trunc-135-"));
+    try {
+      // Invalid mode validation
+      const badMode = await runQuickOutline({
+        cwd: truncDir,
+        paths: ["small_0.ts"],
+        mode: "invalid" as unknown as "outline",
+      });
+      assert.equal(badMode.isError, true);
+      assert.match(badMode.text, /'mode' must be "outline" or "skeleton"/);
+
+      // 1. Partial truncation: 6 small files + 4 large files -> exactly 4/10 files omitted symbols!
+      const mixedPaths: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        const rel = `small_${i}.ts`;
+        mixedPaths.push(rel);
+        await fs.writeFile(
+          path.join(truncDir, rel),
+          `export function tiny_${i}() { return ${i}; }\n`,
+          "utf8",
+        );
+      }
+      for (let i = 0; i < 4; i++) {
+        const rel = `large_${i}.ts`;
+        mixedPaths.push(rel);
+        const body = Array.from(
+          { length: 80 },
+          (_, k) => `export function largeHandler_${i}_${k}_withDescriptiveIdentifier() { return ${k}; }`,
+        ).join("\n");
+        await fs.writeFile(path.join(truncDir, rel), body + "\n", "utf8");
+      }
+
+      const mixedRes = await runQuickOutline({ cwd: truncDir, paths: mixedPaths });
+      assert.equal(mixedRes.isError, false);
+      assert.ok(mixedRes.text.length <= 8_500);
+      assert.ok(Buffer.byteLength(mixedRes.text, "utf8") <= 8_800);
+      assert.match(
+        mixedRes.text,
+        /\[truncated: 4\/10 files omitted symbols; budget reached — batch <=5-8 files or use mode="skeleton"\]$/,
+      );
+
+      // Untruncated small batch must NOT emit [truncated: ...]
+      const fitRes = await runQuickOutline({ cwd: truncDir, paths: mixedPaths.slice(0, 5) });
+      assert.equal(fitRes.isError, false);
+      assert.doesNotMatch(fitRes.text, /\[truncated:/);
+
+      // 2. Heavy CJK + emoji filenames & symbol names stay strictly <= 8800 UTF-8 bytes with footer intact
+      const cjkPaths: string[] = [];
+      for (let i = 0; i < 15; i++) {
+        const rel = `模块_${i}_🚀.ts`;
+        cjkPaths.push(rel);
+        const body = Array.from(
+          { length: 30 },
+          (_, k) =>
+            `// 中文注释说明处理器函数功能_${i}_${k}_🎉\nexport function handler_${i}_${k}_中文标识(arg: string): string {\n  return arg + "🚀";\n}`,
+        ).join("\n");
+        await fs.writeFile(path.join(truncDir, rel), body + "\n", "utf8");
+      }
+
+      const cjkOutline = await runQuickOutline({
+        cwd: truncDir,
+        paths: cjkPaths,
+        maxChars: 8_800,
+      });
+      assert.equal(cjkOutline.isError, false);
+      assert.ok(cjkOutline.text.length <= 8_800, `Exceeded chars: ${cjkOutline.text.length}`);
+      assert.ok(
+        Buffer.byteLength(cjkOutline.text, "utf8") <= 8_800,
+        `Exceeded 8800 UTF-8 bytes: ${Buffer.byteLength(cjkOutline.text, "utf8")}`,
+      );
+      assert.match(
+        cjkOutline.text,
+        /\[truncated: \d+\/15 files omitted symbols; budget reached — batch <=5-8 files or use mode="skeleton"\]$/,
+      );
+
+      const cjkSkel = await runQuickOutline({
+        cwd: truncDir,
+        paths: cjkPaths,
+        mode: "skeleton",
+        maxChars: 8_800,
+      });
+      assert.equal(cjkSkel.isError, false);
+      assert.ok(cjkSkel.text.length <= 8_800, `Exceeded chars: ${cjkSkel.text.length}`);
+      assert.ok(
+        Buffer.byteLength(cjkSkel.text, "utf8") <= 8_800,
+        `Exceeded 8800 UTF-8 bytes: ${Buffer.byteLength(cjkSkel.text, "utf8")}`,
+      );
+      assert.match(
+        cjkSkel.text,
+        /\[truncated: \d+\/15 files omitted symbols; budget reached — batch <=5-8 files or use read_file\/batch_search\]$/,
+      );
+
+      // 3. read_slices with mixed outlines + slices reports outline truncation only when outlines actually truncated
+      await fs.writeFile(
+        path.join(truncDir, "big_slice.ts"),
+        Array.from({ length: 220 }, (_, i) => `export const line_${i} = "${"x".repeat(45)}";`).join("\n"),
+        "utf8",
+      );
+      const fitOutlineOverSlice = await runReadSlices({
+        cwd: truncDir,
+        outlines: ["small_0.ts"],
+        slices: [{ path: "big_slice.ts", ranges: [[1, 220]] }],
+      });
+      assert.equal(fitOutlineOverSlice.isError, false);
+      assert.ok(Buffer.byteLength(fitOutlineOverSlice.text, "utf8") <= 8_800);
+      assert.doesNotMatch(fitOutlineOverSlice.text, /\[truncated: \d+\/1 files omitted symbols/);
+      assert.match(fitOutlineOverSlice.text, /use parallel read_file\(StartLine, EndLine\)/);
+
+      const bothOver = await runReadSlices({
+        cwd: truncDir,
+        outlines: ["large_0.ts", "large_1.ts"],
+        slices: [{ path: "big_slice.ts", ranges: [[1, 220]] }],
+        maxChars: 2_000,
+      });
+      assert.equal(bothOver.isError, false);
+      assert.ok(bothOver.text.length <= 2_000);
+      assert.ok(Buffer.byteLength(bothOver.text, "utf8") <= 8_800);
+      assert.match(bothOver.text, /\[truncated: 2\/2 files omitted symbols; budget reached\]/);
+      assert.match(bothOver.text, /use parallel read_file\(StartLine, EndLine\)/);
+    } finally {
+      await fs.rm(truncDir, { recursive: true, force: true });
     }
   });
 });

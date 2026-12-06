@@ -16,12 +16,28 @@ import {
   extractSfcSymbols,
 } from "./markup-sfc.js";
 import { extractPythonSymbols } from "./python.js";
+import {
+  buildSkeletonSection,
+  formatStandardOutlineSection,
+  formatSymbolLine,
+  packSkeletonToBudget,
+  type BuiltSkeletonSection,
+  type SkeletonBlock,
+} from "./skeleton.js";
 import { extractSqlSymbols } from "./sql.js";
 import { extractTsJsSymbols } from "./ts-js.js";
 import type { SymbolEntry } from "./types.js";
 import { extractJsonYamlSymbols, extractMarkdownSymbols } from "./yaml.js";
 
 export type { SymbolEntry } from "./types.js";
+export {
+  buildSkeletonSection,
+  formatStandardOutlineSection,
+  formatSymbolLine,
+  packSkeletonToBudget,
+  type BuiltSkeletonSection,
+  type SkeletonBlock,
+};
 
 function cLikeDialectForExt(ext: string): CLikeDialect {
   switch (ext) {
@@ -134,4 +150,12 @@ export function extractSymbols(filePath: string, content: string): SymbolEntry[]
   const normalized = content.startsWith("\uFEFF") ? content.slice(1) : content;
   const lines = normalized.replace(/\r\n/g, "\n").split("\n");
   return extractSymbolsFromLines(filePath, lines);
+}
+
+export function extractSkeleton(filePath: string, content: string): string {
+  const normalized = content.startsWith("\uFEFF") ? content.slice(1) : content;
+  const lines = normalized.replace(/\r\n/g, "\n").split("\n");
+  const symbols = extractSymbolsFromLines(filePath, lines);
+  const relPath = filePath.replace(/\\/g, "/");
+  return buildSkeletonSection(relPath, filePath, lines, symbols).fullText;
 }
