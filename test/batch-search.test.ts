@@ -5,6 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
+  DEFAULT_LOCKFILE_EXCLUDES,
+  DEFAULT_MINIFIED_EXCLUDES,
+  DEFAULT_SOURCEMAP_EXCLUDES,
+  MAX_CONTEXT_LINES,
   patternTargetsHiddenPath,
   runBatchSearch,
   sanitizeRgIdentityEscapes,
@@ -1612,10 +1616,11 @@ describe("batch_search", () => {
       await fs.rm(cjkDir, { recursive: true, force: true });
     }
   });
-  it("enforces walkFiles maxDirs/timeoutMs budgets and supports contextLines up to 10", async () => {
+  it("enforces walkFiles maxDirs/timeoutMs budgets and supports contextLines up to 20", async () => {
+    assert.equal(MAX_CONTEXT_LINES, 20);
     const budgetDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-walk-budget-"));
     try {
-      // Create 12 sibling subdirectories + a 25-line file for contextLines: 10 verification
+      // Create 12 sibling subdirectories + files for contextLines: 10/20/21 verification
       for (let i = 0; i < 12; i++) {
         const sub = path.join(budgetDir, `dir_${String(i).padStart(2, "0")}`);
         await fs.mkdir(sub, { recursive: true });
@@ -1625,6 +1630,10 @@ describe("batch_search", () => {
         idx === 12 ? "const CONTEXT_TARGET_LINE = true;" : `// line ${idx + 1}`,
       );
       await fs.writeFile(path.join(budgetDir, "ctx.ts"), `${ctxLines.join("\n")}\n`, "utf8");
+      const ctx20Lines = Array.from({ length: 50 }, (_, idx) =>
+        idx === 25 ? "const CONTEXT20_TARGET_LINE = true;" : `// ctx20 line ${idx + 1}`,
+      );
+      await fs.writeFile(path.join(budgetDir, "ctx20.ts"), `${ctx20Lines.join("\n")}\n`, "utf8");
 
       // 1. maxDirs caps glob & fuzzy scans gracefully instead of walking unbounded trees
       const globCapRes = await runBatchSearch(
@@ -1663,19 +1672,37 @@ describe("batch_search", () => {
       assert.equal(nodeCapRes.isError, false);
       assert.match(nodeCapRes.text, /scan budget reached/);
 
-      // 4. contextLines: 10 works in both rg and Node fallback (no longer clamped at 5)
+      // 4. contextLines up to 20 works and 21 clamps cleanly to 20 in both rg and Node fallback
       for (const forceNodeFallback of [false, true]) {
         const ctxRes = await runBatchSearch(
           {
             cwd: budgetDir,
-            queries: [{ type: "text", pattern: "CONTEXT_TARGET_LINE", path: "ctx.ts", contextLines: 10 }],
+            queries: [
+              { type: "text", pattern: "CONTEXT_TARGET_LINE", path: "ctx.ts", contextLines: 10 },
+              { type: "text", pattern: "CONTEXT20_TARGET_LINE", path: "ctx20.ts", contextLines: 20 },
+              { type: "text", pattern: "CONTEXT20_TARGET_LINE", path: "ctx20.ts", contextLines: 21 },
+            ],
           },
           { forceNodeFallback },
         );
         assert.equal(ctxRes.isError, false);
-        assert.match(ctxRes.text, /3- \/\/ line 3/);
-        assert.match(ctxRes.text, /13: const CONTEXT_TARGET_LINE = true;/);
-        assert.match(ctxRes.text, /23- \/\/ line 23/);
+        const sections = ctxRes.text.split("\n\n");
+        assert.equal(sections.length, 3);
+        assert.match(sections[0]!, /3- \/\/ line 3/);
+        assert.match(sections[0]!, /13: const CONTEXT_TARGET_LINE = true;/);
+        assert.match(sections[0]!, /23- \/\/ line 23/);
+        // contextLines: 20 covers lines 6..46 around line 26 (not 5 or 47)
+        assert.match(sections[1]!, /6- \/\/ ctx20 line 6/);
+        assert.match(sections[1]!, /26: const CONTEXT20_TARGET_LINE = true;/);
+        assert.match(sections[1]!, /46- \/\/ ctx20 line 46/);
+        assert.doesNotMatch(sections[1]!, /5- \/\/ ctx20 line 5/);
+        assert.doesNotMatch(sections[1]!, /47- \/\/ ctx20 line 47/);
+        // contextLines: 21 clamps cleanly to 20
+        assert.match(sections[2]!, /6- \/\/ ctx20 line 6/);
+        assert.match(sections[2]!, /26: const CONTEXT20_TARGET_LINE = true;/);
+        assert.match(sections[2]!, /46- \/\/ ctx20 line 46/);
+        assert.doesNotMatch(sections[2]!, /5- \/\/ ctx20 line 5/);
+        assert.doesNotMatch(sections[2]!, /47- \/\/ ctx20 line 47/);
       }
 
       // 5. walkFiles timeoutMs stops cleanly without throwing and marks timedOut + truncated
@@ -2181,6 +2208,262 @@ describe("batch_search", () => {
       }
     } finally {
       await fs.rm(tightDir, { recursive: true, force: true });
+    }
+  });
+
+  it("excludes lockfiles, minified bundles, and sourcemaps by default with explicit opt-in and rg/Node parity (#136)", async () => {
+    assert.equal(DEFAULT_LOCKFILE_EXCLUDES.length, 11);
+    assert.deepEqual(
+      [...DEFAULT_MINIFIED_EXCLUDES],
+      ["*.min.js", "*.min.css", "*.min.mjs", "*.min.cjs"],
+    );
+    assert.deepEqual([...DEFAULT_SOURCEMAP_EXCLUDES], ["*.map"]);
+
+    const noiseDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-noise-filter-"));
+    try {
+      await fs.mkdir(path.join(noiseDir, "src"), { recursive: true });
+      await fs.mkdir(path.join(noiseDir, "assets"), { recursive: true });
+      await fs.mkdir(path.join(noiseDir, "nested"), { recursive: true });
+      await fs.mkdir(path.join(noiseDir, "block"), { recursive: true });
+
+      const token = "NOISE_AUDIT_TOKEN_42";
+      // Real source/config files that must remain searchable by default
+      await fs.writeFile(path.join(noiseDir, "src", "app.ts"), `export const tok = "${token}";\n`, "utf8");
+      await fs.writeFile(path.join(noiseDir, "src", "min.js"), `export const minHelper = "${token}";\n`, "utf8");
+      await fs.writeFile(path.join(noiseDir, "src", "map.ts"), `export const mapHelper = "${token}";\n`, "utf8");
+      await fs.writeFile(path.join(noiseDir, "package.json"), `{"name":"demo","token":"${token}"}\n`, "utf8");
+      await fs.writeFile(path.join(noiseDir, "block", "config.json"), `{"block":"${token}"}\n`, "utf8");
+
+      // All 11 lockfiles (plain UTF-8 content so even bun.lockb tests filename exclusion, not binary skip)
+      for (const lockfile of DEFAULT_LOCKFILE_EXCLUDES) {
+        await fs.writeFile(path.join(noiseDir, lockfile), `lock=${token}\n`, "utf8");
+      }
+      // Nested & uppercase lockfiles (distinct paths for case-insensitive FS safety)
+      await fs.writeFile(path.join(noiseDir, "nested", "PACKAGE-LOCK.JSON"), `{"lock":"${token}"}\n`, "utf8");
+      await fs.writeFile(path.join(noiseDir, "nested", "POETRY.LOCK"), `lock="${token}"\n`, "utf8");
+      await fs.writeFile(path.join(noiseDir, "block", "package-lock.json"), `{"lock":"${token}"}\n`, "utf8");
+
+      // Minified bundles (lowercase + uppercase)
+      for (const minFile of [
+        "bundle.min.js",
+        "styles.min.css",
+        "chunk.min.mjs",
+        "vendor.min.cjs",
+        "APP.MIN.JS",
+        "STYLE.MIN.CSS",
+      ]) {
+        await fs.writeFile(path.join(noiseDir, "assets", minFile), `var x="${token}";\n`, "utf8");
+      }
+
+      // Sourcemaps (lowercase + uppercase + .min.js.map)
+      for (const mapFile of [
+        "app.js.map",
+        "app.css.map",
+        "app.mjs.map",
+        "plain.map",
+        "bundle.min.js.map",
+        "Bundle.JS.MAP",
+      ]) {
+        await fs.writeFile(path.join(noiseDir, "assets", mapFile), `{"sources":["${token}"]}\n`, "utf8");
+      }
+
+      const expectedCleanFiles = [
+        "block/config.json",
+        "package.json",
+        "src/app.ts",
+        "src/map.ts",
+        "src/min.js",
+      ].join("\n");
+
+      const outputsByBackend: string[] = [];
+      for (const forceNodeFallback of [false, true]) {
+        // 1. Broad text/regex queries (content, files_with_matches, count) exclude all noise
+        const broad = await runBatchSearch(
+          {
+            cwd: noiseDir,
+            queries: [
+              { type: "text", pattern: token, outputMode: "files_with_matches" },
+              { type: "regex", pattern: "NOISE_AUDIT_TOKEN_\\d+", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, outputMode: "count" },
+              { type: "text", pattern: token },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(broad.isError, false);
+        const broadSecs = broad.text.split("\n\n");
+        assert.equal(broadSecs[0]!.split("\n").slice(1).join("\n"), expectedCleanFiles);
+        assert.equal(broadSecs[1]!.split("\n").slice(1).join("\n"), expectedCleanFiles);
+        assert.match(broadSecs[2]!, /src\/app\.ts: 1 matching lines/);
+        assert.doesNotMatch(broad.text, /package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|uv\.lock|poetry\.lock|composer\.lock|Gemfile\.lock|Podfile\.lock|PACKAGE-LOCK\.JSON|POETRY\.LOCK/i);
+        assert.doesNotMatch(broad.text, /\.min\.(?:js|css|mjs|cjs)|\.map\b/i);
+
+        // 2. Broad globs & fileTypes (*.json, block/*.json, *.js, fileType=json/js) still exclude noise
+        const broadFilters = await runBatchSearch(
+          {
+            cwd: noiseDir,
+            queries: [
+              { type: "text", pattern: token, glob: "*.json", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, glob: "block/*.json", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, glob: "*.js", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, fileType: "json", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, fileType: "js", outputMode: "files_with_matches" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(broadFilters.isError, false);
+        const bfSecs = broadFilters.text.split("\n\n");
+        assert.equal(bfSecs[0]!.split("\n").slice(1).join("\n"), "block/config.json\npackage.json");
+        assert.equal(bfSecs[1]!.split("\n").slice(1).join("\n"), "block/config.json");
+        assert.equal(bfSecs[2]!.split("\n").slice(1).join("\n"), "src/min.js");
+        assert.equal(bfSecs[3]!.split("\n").slice(1).join("\n"), "block/config.json\npackage.json");
+        assert.equal(bfSecs[4]!.split("\n").slice(1).join("\n"), "src/min.js");
+
+        // 3. Single-file path opt-in searches lockfiles, minified bundles, and sourcemaps directly
+        const singleFileOptIn = await runBatchSearch(
+          {
+            cwd: noiseDir,
+            queries: [
+              { type: "text", pattern: token, path: "pnpm-lock.yaml" },
+              { type: "text", pattern: token, path: "assets/bundle.min.js" },
+              { type: "text", pattern: token, path: "assets/APP.MIN.JS" },
+              { type: "text", pattern: token, path: "assets/Bundle.JS.MAP" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(singleFileOptIn.isError, false);
+        const sfSecs = singleFileOptIn.text.split("\n\n");
+        assert.match(sfSecs[0]!, /pnpm-lock\.yaml/);
+        assert.match(sfSecs[1]!, /assets\/bundle\.min\.js/);
+        assert.match(sfSecs[2]!, /assets\/APP\.MIN\.JS/);
+        assert.match(sfSecs[3]!, /assets\/Bundle\.JS\.MAP/);
+
+        // 4. Explicit glob and fileType opt-in re-includes only the targeted noise category
+        const globOptIn = await runBatchSearch(
+          {
+            cwd: noiseDir,
+            queries: [
+              { type: "text", pattern: token, glob: "*lock*", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, glob: "package-lock.json", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, glob: "*.min.js", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, glob: "*.MIN.JS", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, glob: "*.min.*", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, glob: "*.map", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, glob: "*.JS.MAP", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, glob: "*.{js,map}", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, fileType: "lock", outputMode: "files_with_matches" },
+              { type: "text", pattern: token, fileType: "map", outputMode: "files_with_matches" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(globOptIn.isError, false);
+        const goSecs = globOptIn.text.split("\n\n");
+        // *lock* finds lowercase lockfiles (case-sensitive user glob) without minified/maps
+        assert.match(goSecs[0]!, /package-lock\.json/);
+        assert.match(goSecs[0]!, /pnpm-lock\.yaml/);
+        assert.match(goSecs[0]!, /Cargo\.lock/);
+        assert.match(goSecs[0]!, /bun\.lockb/);
+        assert.doesNotMatch(goSecs[0]!, /\.min\.|\.map/i);
+        // package-lock.json
+        assert.equal(goSecs[1]!.split("\n").slice(1).join("\n"), "block/package-lock.json\npackage-lock.json");
+        // *.min.js
+        assert.equal(goSecs[2]!.split("\n").slice(1).join("\n"), "assets/bundle.min.js");
+        // *.MIN.JS
+        assert.equal(goSecs[3]!.split("\n").slice(1).join("\n"), "assets/APP.MIN.JS");
+        // *.min.* includes minified bundles, still excludes assets/bundle.min.js.map
+        assert.equal(
+          goSecs[4]!.split("\n").slice(1).join("\n"),
+          "assets/bundle.min.js\nassets/chunk.min.mjs\nassets/styles.min.css\nassets/vendor.min.cjs",
+        );
+        // *.map includes all lowercase .map files INCLUDING assets/bundle.min.js.map
+        assert.equal(
+          goSecs[5]!.split("\n").slice(1).join("\n"),
+          "assets/app.css.map\nassets/app.js.map\nassets/app.mjs.map\nassets/bundle.min.js.map\nassets/plain.map",
+        );
+        // *.JS.MAP
+        assert.equal(goSecs[6]!.split("\n").slice(1).join("\n"), "assets/Bundle.JS.MAP");
+        // *.{js,map} includes normal .js + .map (including bundle.min.js.map) while still excluding bundle.min.js
+        assert.equal(
+          goSecs[7]!.split("\n").slice(1).join("\n"),
+          "assets/app.css.map\nassets/app.js.map\nassets/app.mjs.map\nassets/bundle.min.js.map\nassets/plain.map\nsrc/min.js",
+        );
+        // fileType: lock / map
+        assert.match(goSecs[8]!, /Cargo\.lock/);
+        assert.match(goSecs[8]!, /yarn\.lock/);
+        assert.match(goSecs[9]!, /assets\/app\.js\.map/);
+        assert.match(goSecs[9]!, /assets\/bundle\.min\.js\.map/);
+
+        outputsByBackend.push([broad.text, broadFilters.text, singleFileOptIn.text, globOptIn.text].join("\n===\n"));
+      }
+
+      // rg and Node fallback must produce identical outputs across all queries
+      assert.equal(outputsByBackend[0], outputsByBackend[1]);
+
+      // 5. glob & fuzzy file-discovery queries remain unaffected by text/regex noise exclusions
+      const discovery = await runBatchSearch({
+        cwd: noiseDir,
+        queries: [
+          { type: "glob", pattern: "**/*" },
+          { type: "fuzzy", pattern: "bundle.min" },
+          { type: "fuzzy", pattern: "package-lock" },
+        ],
+      });
+      assert.equal(discovery.isError, false);
+      const discSecs = discovery.text.split("\n\n");
+      assert.match(discSecs[0]!, /package-lock\.json/);
+      assert.match(discSecs[0]!, /assets\/bundle\.min\.js/);
+      assert.match(discSecs[0]!, /assets\/app\.js\.map/);
+      assert.match(discSecs[1]!, /assets\/bundle\.min\.js/);
+      assert.match(discSecs[2]!, /package-lock\.json/);
+    } finally {
+      await fs.rm(noiseDir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows read-only git ls-tree queries while blocking forbidden flags", async () => {
+    assert.deepEqual(validateReadonlyGitArgs("ls-tree HEAD"), ["--no-pager", "ls-tree", "HEAD"]);
+    assert.deepEqual(
+      validateReadonlyGitArgs("ls-tree -r --name-only HEAD -- src/"),
+      ["--no-pager", "ls-tree", "-r", "--name-only", "HEAD", "--", "src/"],
+    );
+    for (const unsafe of [
+      "ls-tree -c core.pager=cat HEAD",
+      "ls-tree --output=/tmp/out HEAD",
+      "ls-tree --git-dir=/tmp/repo HEAD",
+      "ls-tree --ext-diff HEAD",
+      "ls-tree HEAD && echo pwned",
+    ]) {
+      assert.throws(() => validateReadonlyGitArgs(unsafe), /not allowed|not supported/);
+    }
+
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ls-tree-"));
+    try {
+      await fs.mkdir(path.join(repoDir, "src"), { recursive: true });
+      await fs.writeFile(path.join(repoDir, "src", "main.ts"), "export const ok = true;\n", "utf8");
+      await fs.writeFile(path.join(repoDir, "README.md"), "# Demo\n", "utf8");
+      execFileSync("git", ["init", "-q"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      execFileSync("git", ["add", "."], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+      const res = await runBatchSearch({
+        cwd: repoDir,
+        queries: [
+          { type: "git", pattern: "ls-tree -r --name-only HEAD" },
+          { type: "git", pattern: "ls-tree -c core.pager=cat HEAD" },
+        ],
+      });
+      assert.equal(res.isError, false);
+      const secs = res.text.split("\n\n");
+      assert.match(secs[0]!, /README\.md/);
+      assert.match(secs[0]!, /src\/main\.ts/);
+      assert.match(secs[1]!, /ERROR:.*not allowed/);
+    } finally {
+      await fs.rm(repoDir, { recursive: true, force: true });
     }
   });
 });
