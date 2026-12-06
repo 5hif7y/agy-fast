@@ -75,6 +75,25 @@ npx -y agy-fast install
 >
 > *（该参数会自动批准所有工具权限请求且不再弹窗询问，建议仅在受信任的代码仓库中使用，或配合 `--sandbox` 一起启用。）*
 
+### 更新方式（默认手动更新）
+
+> [!IMPORTANT]
+> **默认处于手动更新（仅 `notify` 提醒）模式：** `agy-fast` 会在后台检查新版本并在有更新时给出一行提醒，**不会**在未经允许的情况下静默覆盖你的本地文件。
+
+- **随时手动更新：**
+  ```bash
+  node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update
+  # 或通过 npx：
+  npx -y agy-fast update
+  ```
+- **开启后台自动更新：**
+  ```bash
+  node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update auto
+  # 或通过 npx：
+  npx -y agy-fast config --auto-update auto
+  ```
+  *（开启自动更新后，替换前仍会先完成 `SHA256SUMS.txt` 校验与 MCP 实时冒烟测试，再原子切换。随时可用 `--auto-update notify` 切回仅提醒，或用 `--auto-update off` 关闭更新检查。）*
+
 <details>
 <summary>更多安装方式（<code>npx</code> 独立 MCP 服务、本地克隆、直接克隆至插件目录、<code>agy</code> 官方 CLI、按项目团队共享、让 Antigravity 自动安装）</summary>
 
@@ -308,7 +327,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | **仅检查更新** *（不修改文件）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --check` |
 | **立即更新并自检** *（先暂存冒烟校验再替换）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update` |
 | **交互式更新 / 跳过指定版本** *（`[y]es/[n]o/[s]kip`，传 `none` 清除）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --prompt` *（或 `update --skip-version <ver\|none>`）* |
-| **配置自动更新策略** *（`auto` \| `notify` \| `off`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update notify --interval 24` |
+| **开启 / 配置自动更新** *（`auto` \| `notify` [默认] \| `off`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update auto` *（或 `--auto-update notify --interval 24`）* |
 | **切换 MCP 加载模式 / 编辑参数格式** *（`--tool-loading eager\|lazy`、`--edits-format auto\|array\|string`，自动更新保留）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --tool-loading lazy` *（或 `config --edits-format array`）* |
 | **CLI 直调模式** *（供 Swarm Worker 及无 MCP 环境通过 `run_command` 调用）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **独立 MCP Stdio 服务** *（供标准 MCP 客户端挂载；透传 `--tools`、`--schema-compat=minimal`、`--cli`）* | `npx -y agy-fast mcp` *（或 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
