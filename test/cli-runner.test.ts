@@ -631,11 +631,11 @@ describe("agy-fast --cli direct runner", () => {
   });
 
   it("hardens usage text, '--' modifiers/mixed flags, cwd/stdin validation, and all-error exit codes", async () => {
-    // 1. Usage advertises complete flags including --output-mode, --verify-timeout, --max-verify-chars, --context <0..10>
+    // 1. Usage advertises complete flags including --output-mode, --verify-timeout, --max-verify-chars, --context <0..20>
     const helpRes = await runCliSubprocess(["--help"], { cwd: tmpDir });
     assert.equal(helpRes.code, 0);
     assert.match(helpRes.stdout, /--file\|--from-file <p>/);
-    assert.match(helpRes.stdout, /--context <0\.\.10>/);
+    assert.match(helpRes.stdout, /--context <0\.\.20>/);
     assert.match(helpRes.stdout, /--output-mode compact\|full/);
     assert.match(helpRes.stdout, /--verify-timeout <sec>/);
     assert.match(helpRes.stdout, /--max-verify-chars <N>/);
@@ -1179,5 +1179,36 @@ describe("agy-fast --cli direct runner", () => {
     assert.equal(symSlice.code, 0, symSlice.stderr);
     assert.match(symSlice.stdout, /--- \[method\] Greeter\.greet L4-L7/);
     assert.match(symSlice.stdout, /secretBody/);
+  });
+
+  it("accepts --context 20, clamps --context 21 to 20, and excludes lockfile/minified/map noise by default via CLI", async () => {
+    const cliDir = path.join(tmpDir, "cli-ctx20-noise");
+    await fs.mkdir(cliDir, { recursive: true });
+    const lines = Array.from({ length: 50 }, (_, idx) =>
+      idx === 25 ? "export const CLI_CTX20_HIT = true;" : `// cli line ${idx + 1}`,
+    );
+    await fs.writeFile(path.join(cliDir, "ctx.ts"), `${lines.join("\n")}\n`, "utf8");
+    await fs.writeFile(path.join(cliDir, "package-lock.json"), '{"hit":"CLI_CTX20_HIT"}\n', "utf8");
+    await fs.writeFile(path.join(cliDir, "bundle.min.js"), 'var x="CLI_CTX20_HIT";\n', "utf8");
+    await fs.writeFile(path.join(cliDir, "bundle.js.map"), '{"sources":["CLI_CTX20_HIT"]}\n', "utf8");
+
+    const ctx20 = await runCliSubprocess(
+      ["search", "--context", "20", "--text", "CLI_CTX20_HIT"],
+      { cwd: cliDir },
+    );
+    assert.equal(ctx20.code, 0, ctx20.stderr);
+    assert.match(ctx20.stdout, /6- \/\/ cli line 6/);
+    assert.match(ctx20.stdout, /26: export const CLI_CTX20_HIT = true;/);
+    assert.match(ctx20.stdout, /46- \/\/ cli line 46/);
+    assert.doesNotMatch(ctx20.stdout, /5- \/\/ cli line 5/);
+    assert.doesNotMatch(ctx20.stdout, /47- \/\/ cli line 47/);
+    assert.doesNotMatch(ctx20.stdout, /package-lock\.json|bundle\.min\.js|bundle\.js\.map/);
+
+    const ctx21 = await runCliSubprocess(
+      ["search", "--context", "21", "--text", "CLI_CTX20_HIT"],
+      { cwd: cliDir },
+    );
+    assert.equal(ctx21.code, 0, ctx21.stderr);
+    assert.equal(ctx21.stdout, ctx20.stdout);
   });
 });

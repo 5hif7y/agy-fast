@@ -5854,7 +5854,7 @@ function rankFuzzyPaths(query, candidates, maxResults) {
 }
 
 // src/tools/batch-search.ts
-var MAX_CONTEXT_LINES = 10;
+var MAX_CONTEXT_LINES = 20;
 var DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 6e4;
 var DEFAULT_WALK_TIMEOUT_MS = 12e3;
 var DEFAULT_WALK_MAX_DIRS = 2e4;
@@ -5872,6 +5872,7 @@ var READONLY_GIT_SUBCOMMANDS = /* @__PURE__ */ new Set([
   "branch",
   "rev-parse",
   "ls-files",
+  "ls-tree",
   "blame",
   "shortlog",
   "describe",
@@ -6465,6 +6466,70 @@ function shouldIncludeHidden(searchRoot, baseCwd, ...patterns) {
   if (patternTargetsHiddenPath(relSearchRoot)) return true;
   return patterns.some((p) => patternTargetsHiddenPath(p));
 }
+var DEFAULT_LOCKFILE_EXCLUDES = [
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "Cargo.lock",
+  "uv.lock",
+  "poetry.lock",
+  "composer.lock",
+  "Gemfile.lock",
+  "Podfile.lock"
+];
+var DEFAULT_LOCKFILE_LOWER_SET = new Set(
+  DEFAULT_LOCKFILE_EXCLUDES.map((name) => name.toLowerCase())
+);
+var DEFAULT_MINIFIED_EXCLUDES = [
+  "*.min.js",
+  "*.min.css",
+  "*.min.mjs",
+  "*.min.cjs"
+];
+var DEFAULT_MINIFIED_LOWER_SUFFIXES = [
+  ".min.js",
+  ".min.css",
+  ".min.mjs",
+  ".min.cjs"
+];
+var DEFAULT_SOURCEMAP_EXCLUDES = ["*.map"];
+function globTargetsLockfiles(glob) {
+  return /(?:^|[^a-z0-9])lock(?:file|b|\b(?![/\\]))/i.test(glob);
+}
+function globTargetsMinified(glob) {
+  return /\.min(?:\.|[*?[{}]|,|$)|\.\{(?:[^}]*,)?min(?:\.|[*?[{]|(?=[,}]))/i.test(glob);
+}
+function globTargetsSourcemaps(glob) {
+  return /\.map(?:[^a-z0-9]|$)|\.\{(?:[^}]*,)?map(?:[*?[{]|(?=[,}]))/i.test(glob);
+}
+function resolveNoiseExcludeFlags(positiveGlob, typeGlobs) {
+  const targeted = (predicate) => Boolean(
+    positiveGlob && predicate(positiveGlob) || typeGlobs && typeGlobs.some(predicate)
+  );
+  return {
+    excludeLockfiles: !targeted(globTargetsLockfiles),
+    excludeMinified: !targeted(globTargetsMinified),
+    excludeSourcemaps: !targeted(globTargetsSourcemaps)
+  };
+}
+function isNoiseExcludedBasename(basename, flags) {
+  if (!flags.excludeLockfiles && !flags.excludeMinified && !flags.excludeSourcemaps) {
+    return false;
+  }
+  const lower = basename.toLowerCase();
+  if (flags.excludeLockfiles && DEFAULT_LOCKFILE_LOWER_SET.has(lower)) {
+    return true;
+  }
+  if (flags.excludeMinified && DEFAULT_MINIFIED_LOWER_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
+    return true;
+  }
+  if (flags.excludeSourcemaps && lower.endsWith(".map")) {
+    return true;
+  }
+  return false;
+}
 async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternOverride) {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
   const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
@@ -6529,6 +6594,24 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
   for (const dir of DEFAULT_IGNORE_DIRS) {
     if (!rootSegments.includes(dir) && !(positiveGlob && globTargetsDir(positiveGlob, dir))) {
       args.push(`--glob=!**/${dir}/**`);
+    }
+  }
+  if (!isFileTarget) {
+    const noiseFlags = resolveNoiseExcludeFlags(positiveGlob, typeGlobs);
+    if (noiseFlags.excludeLockfiles) {
+      for (const lockfile of DEFAULT_LOCKFILE_EXCLUDES) {
+        args.push(`--iglob=!${lockfile}`);
+      }
+    }
+    if (noiseFlags.excludeMinified) {
+      for (const minGlob of DEFAULT_MINIFIED_EXCLUDES) {
+        args.push(`--iglob=!${minGlob}`);
+      }
+    }
+    if (noiseFlags.excludeSourcemaps) {
+      for (const mapGlob of DEFAULT_SOURCEMAP_EXCLUDES) {
+        args.push(`--iglob=!${mapGlob}`);
+      }
     }
   }
   let rgTimedOut = false;
@@ -6898,13 +6981,20 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     regex = new RegExp(escaped, flags);
   }
   const summary = query.outputMode === "count" || query.outputMode === "files_with_matches";
+  const typeGlobs = resolveFileTypeGlobs(query.fileType);
   const matchesType = fileTypeMatcher(query.fileType);
   let discoveryTruncated = false;
   const globNegated = Boolean(query.glob && query.glob.startsWith("!"));
   const rawGlob = query.glob ? globNegated ? query.glob.slice(1) : query.glob : null;
   const globRegex = rawGlob ? globToRegExp(rawGlob) : null;
-  const globMatchesFile = (relPosix) => {
+  const positiveGlob = rawGlob && !globNegated ? rawGlob : null;
+  const noiseFlags = resolveNoiseExcludeFlags(positiveGlob, typeGlobs);
+  const globMatchesFile = (relPosix, isSingleFileTarget = false) => {
     if (!matchesType(relPosix)) return false;
+    if (!isSingleFileTarget) {
+      const base = relPosix.split("/").pop() ?? relPosix;
+      if (isNoiseExcludedBasename(base, noiseFlags)) return false;
+    }
     if (!globRegex) return true;
     let matched = globRegex.test(relPosix);
     if (!matched && !rawGlob.includes("/")) {
@@ -6919,7 +7009,7 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
   let discoveryBudgetExceeded = false;
   if (stat.isFile()) {
     const relPosix = toPosixPath(path6.relative(baseCwd, searchRoot)) || path6.basename(searchRoot);
-    targetFiles = globMatchesFile(relPosix) ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
+    targetFiles = globMatchesFile(relPosix, true) ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
   } else {
     const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, query.glob);
     let ignoreDirs;
@@ -6940,7 +7030,7 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
       maxFiles: 8e3,
       includeHidden,
       ignoreDirs,
-      fileFilter: globMatchesFile,
+      fileFilter: (relPosix) => globMatchesFile(relPosix, false),
       timeoutMs: walkRemainingMs,
       maxDirs: budget.walkMaxDirs,
       dirCache: budget.dirCache
@@ -17261,7 +17351,7 @@ function formatCliUsage() {
     "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
     "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
-    "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
+    "                          [--context <0..20>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
     "  check   | run_checks    <cmd...> [--compact|--full] [--output-mode compact|full] [--fail-fast] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
     "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>]",
@@ -19688,7 +19778,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "batch_search",
-        description: "Parallel search: literal text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. Absolute cwd if no roots/list (Desktop 2.0 Hub). path rel/abs file/dir; glob filters text/regex; fileType lang/ext (text/regex/fuzzy). multiline spans lines (dot too); count/file=lines or multiline occurrences. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B UTF-8 max); glob sortBy=path (mtime newest).",
+        description: "Parallel search: text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. Absolute cwd if no roots/list (Desktop 2.0 Hub). path rel/abs file/dir; glob/fileType filter; text/regex skip lockfiles, *.min.{js,css,mjs,cjs}, *.map unless targeted by path/glob. multiline spans lines (dot too). Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B max); glob sortBy=path (mtime newest).",
         inputSchema: {
           type: "object",
           properties: {
@@ -19715,7 +19805,7 @@ function createAgyFastServer(options = {}) {
                   fileType: { type: "string" },
                   sortBy: { type: "string", enum: ["path", "mtime"] },
                   caseSensitive: { type: "boolean" },
-                  contextLines: { type: "integer", minimum: 0, maximum: 10 },
+                  contextLines: { type: "integer", minimum: 0, maximum: 20 },
                   maxResults: { type: "integer", minimum: 1, maximum: 200 }
                 },
                 required: ["type", "pattern"]

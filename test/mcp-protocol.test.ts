@@ -384,6 +384,19 @@ describe("MCP Stdio Server end-to-end", () => {
           `tool ${tool.name} (${mode} mode) is ${bytes} UTF-8 bytes, exceeding ${MAX_TOOL_SCHEMA_BYTES}B budget`,
         );
       }
+      const batchSearchTool = tools.find((t) => t.name === "batch_search")!;
+      assert.match(batchSearchTool.description, /lockfiles/i);
+      assert.match(batchSearchTool.description, /\*\.map/);
+      const batchQueryProps = (
+        batchSearchTool.inputSchema as {
+          properties?: { queries?: { items?: { properties?: Record<string, unknown> } } };
+        }
+      ).properties?.queries?.items?.properties;
+      assert.deepEqual(
+        batchQueryProps?.contextLines,
+        { type: "integer", minimum: 0, maximum: 20 },
+        `batch_search (${mode} mode) must expose contextLines maximum 20 within <= 1280B budget`,
+      );
       const applyTool = tools.find((t) => t.name === "apply_edits")!;
       assert.match(applyTool.description, /One edits entry per file/);
       assert.match(applyTool.description, /Omit line bounds for a unique target/);

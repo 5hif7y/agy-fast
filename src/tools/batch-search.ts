@@ -59,7 +59,7 @@ export interface BatchSearchInput {
   maxChars?: number;
 }
 
-export const MAX_CONTEXT_LINES = 10;
+export const MAX_CONTEXT_LINES = 20;
 const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 60_000;
 const DEFAULT_WALK_TIMEOUT_MS = 12_000;
 const DEFAULT_WALK_MAX_DIRS = 20_000;
@@ -97,6 +97,7 @@ const READONLY_GIT_SUBCOMMANDS = new Set([
   "branch",
   "rev-parse",
   "ls-files",
+  "ls-tree",
   "blame",
   "shortlog",
   "describe",
@@ -836,6 +837,97 @@ function shouldIncludeHidden(
   return patterns.some((p) => patternTargetsHiddenPath(p));
 }
 
+export const DEFAULT_LOCKFILE_EXCLUDES = [
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "Cargo.lock",
+  "uv.lock",
+  "poetry.lock",
+  "composer.lock",
+  "Gemfile.lock",
+  "Podfile.lock",
+] as const;
+
+const DEFAULT_LOCKFILE_LOWER_SET = new Set<string>(
+  DEFAULT_LOCKFILE_EXCLUDES.map((name) => name.toLowerCase()),
+);
+
+export const DEFAULT_MINIFIED_EXCLUDES = [
+  "*.min.js",
+  "*.min.css",
+  "*.min.mjs",
+  "*.min.cjs",
+] as const;
+
+const DEFAULT_MINIFIED_LOWER_SUFFIXES = [
+  ".min.js",
+  ".min.css",
+  ".min.mjs",
+  ".min.cjs",
+] as const;
+
+export const DEFAULT_SOURCEMAP_EXCLUDES = ["*.map"] as const;
+
+function globTargetsLockfiles(glob: string): boolean {
+  return /(?:^|[^a-z0-9])lock(?:file|b|\b(?![/\\]))/i.test(glob);
+}
+
+function globTargetsMinified(glob: string): boolean {
+  return /\.min(?:\.|[*?[{}]|,|$)|\.\{(?:[^}]*,)?min(?:\.|[*?[{]|(?=[,}]))/i.test(glob);
+}
+
+function globTargetsSourcemaps(glob: string): boolean {
+  return /\.map(?:[^a-z0-9]|$)|\.\{(?:[^}]*,)?map(?:[*?[{]|(?=[,}]))/i.test(glob);
+}
+
+interface NoiseExcludeFlags {
+  excludeLockfiles: boolean;
+  excludeMinified: boolean;
+  excludeSourcemaps: boolean;
+}
+
+function resolveNoiseExcludeFlags(
+  positiveGlob: string | null,
+  typeGlobs: string[] | null,
+): NoiseExcludeFlags {
+  const targeted = (predicate: (g: string) => boolean): boolean =>
+    Boolean(
+      (positiveGlob && predicate(positiveGlob)) ||
+        (typeGlobs && typeGlobs.some(predicate)),
+    );
+  return {
+    excludeLockfiles: !targeted(globTargetsLockfiles),
+    excludeMinified: !targeted(globTargetsMinified),
+    excludeSourcemaps: !targeted(globTargetsSourcemaps),
+  };
+}
+
+function isNoiseExcludedBasename(
+  basename: string,
+  flags: NoiseExcludeFlags,
+): boolean {
+  if (!flags.excludeLockfiles && !flags.excludeMinified && !flags.excludeSourcemaps) {
+    return false;
+  }
+  const lower = basename.toLowerCase();
+  if (flags.excludeLockfiles && DEFAULT_LOCKFILE_LOWER_SET.has(lower)) {
+    return true;
+  }
+  if (
+    flags.excludeMinified &&
+    DEFAULT_MINIFIED_LOWER_SUFFIXES.some((suffix) => lower.endsWith(suffix))
+  ) {
+    return true;
+  }
+  if (flags.excludeSourcemaps && lower.endsWith(".map")) {
+    return true;
+  }
+  return false;
+}
+
 async function runTextOrRegexWithRg(
   query: SearchQuery,
   searchRoot: string,
@@ -928,6 +1020,24 @@ async function runTextOrRegexWithRg(
       !(positiveGlob && globTargetsDir(positiveGlob, dir))
     ) {
       args.push(`--glob=!**/${dir}/**`);
+    }
+  }
+  if (!isFileTarget) {
+    const noiseFlags = resolveNoiseExcludeFlags(positiveGlob, typeGlobs);
+    if (noiseFlags.excludeLockfiles) {
+      for (const lockfile of DEFAULT_LOCKFILE_EXCLUDES) {
+        args.push(`--iglob=!${lockfile}`);
+      }
+    }
+    if (noiseFlags.excludeMinified) {
+      for (const minGlob of DEFAULT_MINIFIED_EXCLUDES) {
+        args.push(`--iglob=!${minGlob}`);
+      }
+    }
+    if (noiseFlags.excludeSourcemaps) {
+      for (const mapGlob of DEFAULT_SOURCEMAP_EXCLUDES) {
+        args.push(`--iglob=!${mapGlob}`);
+      }
     }
   }
 
@@ -1376,13 +1486,20 @@ async function runTextOrRegexWithNode(
   }
 
   const summary = query.outputMode === "count" || query.outputMode === "files_with_matches";
+  const typeGlobs = resolveFileTypeGlobs(query.fileType);
   const matchesType = fileTypeMatcher(query.fileType);
   let discoveryTruncated = false;
   const globNegated = Boolean(query.glob && query.glob.startsWith("!"));
   const rawGlob = query.glob ? (globNegated ? query.glob.slice(1) : query.glob) : null;
   const globRegex = rawGlob ? globToRegExp(rawGlob) : null;
-  const globMatchesFile = (relPosix: string): boolean => {
+  const positiveGlob = rawGlob && !globNegated ? rawGlob : null;
+  const noiseFlags = resolveNoiseExcludeFlags(positiveGlob, typeGlobs);
+  const globMatchesFile = (relPosix: string, isSingleFileTarget = false): boolean => {
     if (!matchesType(relPosix)) return false;
+    if (!isSingleFileTarget) {
+      const base = relPosix.split("/").pop() ?? relPosix;
+      if (isNoiseExcludedBasename(base, noiseFlags)) return false;
+    }
     if (!globRegex) return true;
     let matched = globRegex.test(relPosix);
     // Also match basename when pattern has no slash (like '*.ts' or '!*.ts')
@@ -1400,7 +1517,7 @@ async function runTextOrRegexWithNode(
   if (stat.isFile()) {
     const relPosix =
       toPosixPath(path.relative(baseCwd, searchRoot)) || path.basename(searchRoot);
-    targetFiles = globMatchesFile(relPosix)
+    targetFiles = globMatchesFile(relPosix, true)
       ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }]
       : [];
   } else {
@@ -1423,7 +1540,7 @@ async function runTextOrRegexWithNode(
       maxFiles: 8000,
       includeHidden,
       ignoreDirs,
-      fileFilter: globMatchesFile,
+      fileFilter: (relPosix) => globMatchesFile(relPosix, false),
       timeoutMs: walkRemainingMs,
       maxDirs: budget.walkMaxDirs,
       dirCache: budget.dirCache,
