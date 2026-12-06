@@ -2423,6 +2423,64 @@ describe("batch_search", () => {
     }
   });
 
+  it("handles brace-glob minified/sourcemap opt-in and keeps lock/ dir globs excluding lockfiles (rg + Node parity)", async () => {
+    const edgeDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-noise-brace-"));
+    try {
+      await fs.mkdir(path.join(edgeDir, "assets"), { recursive: true });
+      await fs.mkdir(path.join(edgeDir, "lock"), { recursive: true });
+      await fs.mkdir(path.join(edgeDir, "src", "lock", "sub"), { recursive: true });
+
+      const tok = "BRACE_LOCK_EDGE_99";
+      await fs.writeFile(path.join(edgeDir, "assets", "app.min.js"), `var m="${tok}";\n`, "utf8");
+      await fs.writeFile(path.join(edgeDir, "assets", "app.dev.js"), `var d="${tok}";\n`, "utf8");
+      await fs.writeFile(path.join(edgeDir, "assets", "app.js.map"), `{"m":"${tok}"}\n`, "utf8");
+      await fs.writeFile(path.join(edgeDir, "assets", "plain.map"), `{"p":"${tok}"}\n`, "utf8");
+      await fs.writeFile(path.join(edgeDir, "lock", "config.json"), `{"ok":"${tok}"}\n`, "utf8");
+      await fs.writeFile(path.join(edgeDir, "lock", "package-lock.json"), `{"lock":"${tok}"}\n`, "utf8");
+      await fs.writeFile(path.join(edgeDir, "src", "lock", "sub", "settings.json"), `{"ok":"${tok}"}\n`, "utf8");
+      await fs.writeFile(path.join(edgeDir, "src", "lock", "sub", "package-lock.json"), `{"lock":"${tok}"}\n`, "utf8");
+
+      const outputs: string[] = [];
+      for (const forceNodeFallback of [false, true]) {
+        const res = await runBatchSearch(
+          {
+            cwd: edgeDir,
+            queries: [
+              { type: "text", pattern: tok, glob: "assets/app{.min,.dev}.js", outputMode: "files_with_matches" },
+              { type: "text", pattern: tok, glob: "assets/app{.dev,.min}.js", outputMode: "files_with_matches" },
+              { type: "text", pattern: tok, glob: "*.{js,map*}", outputMode: "files_with_matches" },
+              { type: "text", pattern: tok, glob: "lock/*.json", outputMode: "files_with_matches" },
+              { type: "text", pattern: tok, glob: "src/lock/**/*.json", outputMode: "files_with_matches" },
+              { type: "text", pattern: tok, glob: "lock/package-lock.json", outputMode: "files_with_matches" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(res.isError, false);
+        const secs = res.text.split("\n\n");
+        assert.equal(secs.length, 6);
+        // Brace-glob minified opt-in: both ordering variants include app.min.js + app.dev.js
+        assert.equal(secs[0]!.split("\n").slice(1).join("\n"), "assets/app.dev.js\nassets/app.min.js");
+        assert.equal(secs[1]!.split("\n").slice(1).join("\n"), "assets/app.dev.js\nassets/app.min.js");
+        // Brace-glob sourcemap wildcard opt-in: includes .map files + app.dev.js, still excludes app.min.js
+        assert.equal(
+          secs[2]!.split("\n").slice(1).join("\n"),
+          "assets/app.dev.js\nassets/app.js.map\nassets/plain.map",
+        );
+        // Directory segment `lock/` does NOT opt back into lockfiles
+        assert.equal(secs[3]!.split("\n").slice(1).join("\n"), "lock/config.json");
+        assert.equal(secs[4]!.split("\n").slice(1).join("\n"), "src/lock/sub/settings.json");
+        // Explicit lockfile basename under `lock/` DOES opt back in
+        assert.equal(secs[5]!.split("\n").slice(1).join("\n"), "lock/package-lock.json");
+        outputs.push(res.text);
+      }
+
+      assert.equal(outputs[0], outputs[1]);
+    } finally {
+      await fs.rm(edgeDir, { recursive: true, force: true });
+    }
+  });
+
   it("allows read-only git ls-tree queries while blocking forbidden flags", async () => {
     assert.deepEqual(validateReadonlyGitArgs("ls-tree HEAD"), ["--no-pager", "ls-tree", "HEAD"]);
     assert.deepEqual(

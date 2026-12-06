@@ -858,15 +858,15 @@ const DEFAULT_MINIFIED_LOWER_SUFFIXES = [
 export const DEFAULT_SOURCEMAP_EXCLUDES = ["*.map"] as const;
 
 function globTargetsLockfiles(glob: string): boolean {
-  return /(?:^|[^a-z0-9])lock(?:file|b|\b)/i.test(glob);
+  return /(?:^|[^a-z0-9])lock(?:file|b|\b(?![/\\]))/i.test(glob);
 }
 
 function globTargetsMinified(glob: string): boolean {
-  return /\.min(?:\.|[*?[{]|$)|\.\{(?:[^}]*,)?min(?:\.|[*?[{]|(?=[,}]))/i.test(glob);
+  return /\.min(?:\.|[*?[{}]|,|$)|\.\{(?:[^}]*,)?min(?:\.|[*?[{]|(?=[,}]))/i.test(glob);
 }
 
 function globTargetsSourcemaps(glob: string): boolean {
-  return /\.map(?:[^a-z0-9]|$)|\.\{(?:[^}]*,)?map(?=[,}])/i.test(glob);
+  return /\.map(?:[^a-z0-9]|$)|\.\{(?:[^}]*,)?map(?:[*?[{]|(?=[,}]))/i.test(glob);
 }
 
 interface NoiseExcludeFlags {

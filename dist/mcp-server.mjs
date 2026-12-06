@@ -6027,13 +6027,13 @@ var DEFAULT_MINIFIED_LOWER_SUFFIXES = [
 ];
 var DEFAULT_SOURCEMAP_EXCLUDES = ["*.map"];
 function globTargetsLockfiles(glob) {
-  return /(?:^|[^a-z0-9])lock(?:file|b|\b)/i.test(glob);
+  return /(?:^|[^a-z0-9])lock(?:file|b|\b(?![/\\]))/i.test(glob);
 }
 function globTargetsMinified(glob) {
-  return /\.min(?:\.|[*?[{]|$)|\.\{(?:[^}]*,)?min(?:\.|[*?[{]|(?=[,}]))/i.test(glob);
+  return /\.min(?:\.|[*?[{}]|,|$)|\.\{(?:[^}]*,)?min(?:\.|[*?[{]|(?=[,}]))/i.test(glob);
 }
 function globTargetsSourcemaps(glob) {
-  return /\.map(?:[^a-z0-9]|$)|\.\{(?:[^}]*,)?map(?=[,}])/i.test(glob);
+  return /\.map(?:[^a-z0-9]|$)|\.\{(?:[^}]*,)?map(?:[*?[{]|(?=[,}]))/i.test(glob);
 }
 function resolveNoiseExcludeFlags(positiveGlob, typeGlobs) {
   const targeted = (predicate) => Boolean(
