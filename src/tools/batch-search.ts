@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import {
@@ -17,11 +18,15 @@ import {
 import { rankFuzzyPaths } from "../utils/fuzzy-match.js";
 import {
   DEFAULT_IGNORE_DIRS,
+  decodeGb18030PrefixLength,
+  decodeTextBuffer,
   globToRegExp,
   isLikelyBinary,
   resolvePath,
   toPosixPath,
+  tryDecodeGb18030Buffer,
   walkFiles,
+  type TextFileEncoding,
   type WalkDirEntry,
 } from "../utils/fs-utils.js";
 import {
@@ -555,6 +560,15 @@ interface FileMatches {
   file: string;
   lines: SearchLine[];
   count?: number;
+  encoding?: TextFileEncoding;
+}
+
+function formatMatchedFileHeader(
+  fm: Pick<FileMatches, "file" | "encoding">,
+): string {
+  return fm.encoding === "gb18030"
+    ? `${fm.file} [encoding: gb18030 (read-only)]`
+    : fm.file;
 }
 
 const ALWAYS_SAFE_RG_IDENTITY_ESCAPE_CHARS = new Set([
@@ -1087,6 +1101,7 @@ async function runTextOrRegexWithRg(
   if (currentChunk.length > 0) rgChunks.push(currentChunk);
 
   const byFile = new Map<string, Map<number, SearchLine>>();
+  const fileEncodings = new Map<string, TextFileEncoding>();
   for (const chunk of rgChunks) {
     const res = await runRg(
       [
@@ -1124,10 +1139,27 @@ async function runTextOrRegexWithRg(
         (ev.data?.path?.bytes ? Buffer.from(ev.data.path.bytes, "base64").toString("utf8") : undefined);
       const lineNumber = ev.data?.line_number;
       const rawBuf = ev.data?.lines?.bytes ? Buffer.from(ev.data.lines.bytes, "base64") : null;
-      const rawText = ev.data?.lines?.text ?? (rawBuf ? rawBuf.toString("utf8") : "");
+      let rawText: string;
+      let lineEncoding: TextFileEncoding = "utf-8";
+      if (ev.data?.lines?.text !== undefined) {
+        rawText = ev.data.lines.text;
+      } else if (rawBuf) {
+        const decodedGb = tryDecodeGb18030Buffer(rawBuf);
+        if (decodedGb !== null) {
+          rawText = decodedGb;
+          lineEncoding = "gb18030";
+        } else {
+          rawText = rawBuf.toString("utf8");
+        }
+      } else {
+        rawText = "";
+      }
       if (!rawFile || typeof lineNumber !== "number") continue;
 
       const relFile = relativeFile(baseCwd, rawFile);
+      if (lineEncoding === "gb18030") {
+        fileEncodings.set(relFile, "gb18030");
+      }
       let lineMap = byFile.get(relFile);
       if (!lineMap) {
         lineMap = new Map<number, SearchLine>();
@@ -1140,6 +1172,9 @@ async function runTextOrRegexWithRg(
         const isAsciiOnly = !utf8Buf && Buffer.byteLength(rawText, "utf8") === rawText.length;
         const byteToChar = (byteOffset: number): number => {
           if (byteOffset <= 0) return 0;
+          if (lineEncoding === "gb18030" && rawBuf) {
+            return decodeGb18030PrefixLength(rawBuf, byteOffset);
+          }
           if (isAsciiOnly) return Math.min(byteOffset, rawText.length);
           if (!utf8Buf) utf8Buf = Buffer.from(rawText, "utf8");
           const clamped = Math.min(byteOffset, utf8Buf.length);
@@ -1231,7 +1266,12 @@ async function runTextOrRegexWithRg(
       }
     }
     if (kept === 0) continue;
-    files.push({ file: relFile, lines });
+    const encoding = fileEncodings.get(relFile);
+    files.push({
+      file: relFile,
+      lines,
+      ...(encoding === "gb18030" ? { encoding } : {}),
+    });
     totalMatches += kept;
   }
 
@@ -1418,6 +1458,8 @@ async function runTextOrRegexWithNode(
     query.pattern.length > 0 &&
     !query.pattern.includes("\uFFFD");
   const patternBuf = canBufPrecheck ? Buffer.from(query.pattern, "utf8") : null;
+  const patternIsAscii =
+    patternBuf !== null && patternBuf.length === query.pattern.length;
   const canTextCaseInsensitivePrecheck =
     query.type === "text" &&
     query.caseSensitive === false &&
@@ -1449,6 +1491,7 @@ async function runTextOrRegexWithNode(
     relFile: string,
     allLines: string[],
     keptMatches: MatchedLineInfo[],
+    encoding?: TextFileEncoding,
   ): FileMatches => {
     const lineMap = new Map<number, SearchLine>();
     for (const match of keptMatches) {
@@ -1481,6 +1524,7 @@ async function runTextOrRegexWithNode(
     return {
       file: relFile,
       lines: [...lineMap.values()].sort((a, b) => a.lineNumber - b.lineNumber),
+      ...(encoding === "gb18030" ? { encoding } : {}),
     };
   };
 
@@ -1495,15 +1539,21 @@ async function runTextOrRegexWithNode(
     }
     const batch = targetFiles.slice(i, i + batchSize);
     const results = await Promise.all(
-      batch.map(async ({ abs: absFile, rel: relFile }): Promise<{ relFile: string; lines: string[]; matchedLines: MatchedLineInfo[]; count: number; fileTruncated: boolean } | null> => {
+      batch.map(async ({ abs: absFile, rel: relFile }): Promise<{ relFile: string; lines: string[]; matchedLines: MatchedLineInfo[]; count: number; fileTruncated: boolean; encoding: TextFileEncoding } | null> => {
         try {
           const st = await fs.stat(absFile);
           if (st.size > 2 * 1024 * 1024) return null;
           const buf = await fs.readFile(absFile);
           if (isLikelyBinary(buf)) return null;
-          if (patternBuf && buf.indexOf(patternBuf) === -1) return null;
+          if (patternBuf && buf.indexOf(patternBuf) === -1) {
+            if (patternIsAscii || isUtf8(buf)) return null;
+          }
 
-          const content = buf.toString("utf8");
+          const decoded = decodeTextBuffer(buf, {
+            filePath: absFile,
+            allowLegacyEncoding: true,
+          });
+          const content = decoded.content;
           if (canTextCaseInsensitivePrecheck && !regex.test(content)) return null;
           if (wholeFileRegex && (!regexHasDollar || buf.indexOf(0x0d) === -1)) {
             if (!wholeFileRegex.test(content)) return null;
@@ -1556,6 +1606,7 @@ async function runTextOrRegexWithNode(
             matchedLines,
             count,
             fileTruncated,
+            encoding: decoded.encoding,
           };
         } catch {
           return null;
@@ -1570,7 +1621,12 @@ async function runTextOrRegexWithNode(
           truncated = true;
           break;
         }
-        files.push({ file: item.relFile, lines: [], count: item.count });
+        files.push({
+          file: item.relFile,
+          lines: [],
+          count: item.count,
+          ...(item.encoding === "gb18030" ? { encoding: item.encoding } : {}),
+        });
         continue;
       }
       if (item.fileTruncated) {
@@ -1580,13 +1636,13 @@ async function runTextOrRegexWithNode(
         const remaining = maxResults - totalMatches;
         if (remaining > 0) {
           const kept = item.matchedLines.slice(0, remaining);
-          files.push(buildFileMatches(item.relFile, item.lines, kept));
+          files.push(buildFileMatches(item.relFile, item.lines, kept, item.encoding));
           totalMatches += kept.length;
         }
         truncated = true;
         break;
       }
-      files.push(buildFileMatches(item.relFile, item.lines, item.matchedLines));
+      files.push(buildFileMatches(item.relFile, item.lines, item.matchedLines, item.encoding));
       totalMatches += item.matchedLines.length;
     }
   }
@@ -2071,7 +2127,7 @@ function formatFileMatches(
       const sep = l.isMatch ? ":" : "-";
       return `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
     });
-    blocks.push(`${fm.file}\n${lines.join("\n")}`);
+    blocks.push(`${formatMatchedFileHeader(fm)}\n${lines.join("\n")}`);
   }
   const footer = truncated ? `\n... [truncated at ${totalMatches} matches]` : "";
   return `${blocks.join("\n")}${footer}`;
@@ -2214,11 +2270,12 @@ function formatBudgetedContentSection(params: {
       }
     }
     if (matchEntries.length === 0 || !firstMatchLine) continue;
+    const displayFile = formatMatchedFileHeader(fm);
     states.push({
-      file: fm.file,
+      file: displayFile,
       headerCost: {
-        chars: 1 + fm.file.length,
-        bytes: 1 + Buffer.byteLength(fm.file, "utf8"),
+        chars: 1 + displayFile.length,
+        bytes: 1 + Buffer.byteLength(displayFile, "utf8"),
       },
       matchEntries,
       contextEntries,
@@ -2891,9 +2948,12 @@ async function executeSingleQuery(
       }
       const budgetNote = res.budgetExceeded ? "; scan budget reached — narrow 'path' or 'glob'" : "";
       if (query.outputMode === "count" || query.outputMode === "files_with_matches") {
-        const body = res.files.map(({ file, count }) => query.outputMode === "count"
-          ? `${file}: ${count} ${query.multiline ? "matches" : "matching lines"}`
-          : file).join("\n") || (res.budgetExceeded ? "(no matches before scan budget reached — narrow 'path' or 'glob')" : "(no matches)");
+        const body = res.files.map((fm) => {
+          const displayFile = formatMatchedFileHeader(fm);
+          return query.outputMode === "count"
+            ? `${displayFile}: ${fm.count} ${query.multiline ? "matches" : "matching lines"}`
+            : displayFile;
+        }).join("\n") || (res.budgetExceeded ? "(no matches before scan budget reached — narrow 'path' or 'glob')" : "(no matches)");
         const footer = res.truncated && res.files.length > 0
           ? `\n... [truncated; showing ${res.files.length} files${budgetNote}]`
           : "";

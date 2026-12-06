@@ -13,6 +13,7 @@ import {
   MAX_DAYS_VALUE,
   discoverLocalBrainDirs,
   formatAnalyzeZeroSessionHint,
+  formatSkippedFilesWarning,
   formatSurfacesZeroSessionHint,
   hasUnsafeControlChars,
   parsePositiveInt,
@@ -21,26 +22,28 @@ import {
 } from "./utils/benchmark-cli-helpers.js";
 
 function warnSkippedFiles(skippedFiles: SkippedTranscriptFile[]): void {
-  if (skippedFiles.length === 0) return;
-  const maxShown = 10;
-  const lines = [
-    `Warning: skipped ${skippedFiles.length} unreadable/corrupted transcript file(s):`,
-  ];
-  for (const item of skippedFiles.slice(0, maxShown)) {
-    lines.push(`  - ${item.path}: ${item.reason}`);
+  const warning = formatSkippedFilesWarning(skippedFiles);
+  if (warning) {
+    process.stderr.write(warning);
   }
-  if (skippedFiles.length > maxShown) {
-    lines.push(`  ... and ${skippedFiles.length - maxShown} more`);
-  }
-  process.stderr.write(`${lines.join("\n")}\n`);
 }
 
 async function assertPathsExist(paths: string[]): Promise<boolean> {
   for (const p of paths) {
     try {
       await fs.stat(path.resolve(p));
-    } catch {
-      process.stderr.write(`Error: path does not exist: ${p}\n`);
+    } catch (err) {
+      const code =
+        err && typeof err === "object" && "code" in err && typeof err.code === "string"
+          ? err.code
+          : "";
+      if (code === "EACCES" || code === "EPERM") {
+        process.stderr.write(
+          `Error: permission denied (${code}) accessing path: ${p} — check agent/OS sandbox read access to the brain directory or run outside sandbox\n`,
+        );
+      } else {
+        process.stderr.write(`Error: path does not exist: ${p}\n`);
+      }
       return false;
     }
   }

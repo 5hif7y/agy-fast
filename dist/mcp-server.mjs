@@ -1092,6 +1092,68 @@ function isLikelyBinary(buf) {
   }
   return false;
 }
+var NonUtf8FileError = class extends Error {
+  detectedEncoding;
+  filePath;
+  constructor(message, detectedEncoding, filePath) {
+    super(message);
+    this.name = "NonUtf8FileError";
+    this.detectedEncoding = detectedEncoding;
+    this.filePath = filePath;
+  }
+};
+var cachedStrictUtf8Decoder;
+var cachedStrictGb18030Decoder;
+var cachedLossyGb18030Decoder;
+function getStrictUtf8Decoder() {
+  if (cachedStrictUtf8Decoder === void 0) {
+    cachedStrictUtf8Decoder = new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: true
+    });
+  }
+  return cachedStrictUtf8Decoder;
+}
+function getStrictGb18030Decoder() {
+  if (cachedStrictGb18030Decoder !== void 0) {
+    return cachedStrictGb18030Decoder;
+  }
+  try {
+    cachedStrictGb18030Decoder = new TextDecoder("gb18030", { fatal: true });
+  } catch {
+    cachedStrictGb18030Decoder = null;
+  }
+  return cachedStrictGb18030Decoder;
+}
+function getLossyGb18030Decoder() {
+  if (cachedLossyGb18030Decoder !== void 0) {
+    return cachedLossyGb18030Decoder;
+  }
+  try {
+    cachedLossyGb18030Decoder = new TextDecoder("gb18030");
+  } catch {
+    cachedLossyGb18030Decoder = null;
+  }
+  return cachedLossyGb18030Decoder;
+}
+function tryDecodeGb18030Buffer(buf) {
+  const decoder = getStrictGb18030Decoder();
+  if (!decoder) return null;
+  try {
+    const decoded = decoder.decode(buf);
+    if (decoded.includes("\0")) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+function decodeGb18030PrefixLength(buf, byteLength) {
+  const clamped = Math.max(0, Math.min(byteLength, buf.length));
+  if (clamped === 0) return 0;
+  const slice = buf.subarray(0, clamped);
+  const decoder = getLossyGb18030Decoder();
+  return decoder ? decoder.decode(slice).length : slice.toString("utf8").length;
+}
 function hasUtf8Bom(buf) {
   return buf.length >= 3 && buf[0] === 239 && buf[1] === 187 && buf[2] === 191;
 }
@@ -1123,6 +1185,71 @@ function decodeUtf16Payload(payload, bom, filePath) {
   }
   return text;
 }
+function decodeTextBuffer(buf, options = {}) {
+  const label = options.filePath ?? "<buffer>";
+  const utf16Bom = detectUtf16Bom(buf);
+  if (utf16Bom && !options.decodeUtf16) {
+    throw new Error(
+      `UTF-16 encoded file is not supported (convert to UTF-8 first): ${label} [${utf16Bom}]`
+    );
+  }
+  if (!utf16Bom && isLikelyBinary(buf)) {
+    throw new Error(`Binary file cannot be read as text: ${label}`);
+  }
+  if (utf16Bom) {
+    return {
+      content: decodeUtf16Payload(buf.subarray(2), utf16Bom, label),
+      encoding: utf16Bom === "UTF-16 LE" ? "utf-16le" : "utf-16be",
+      hasBom: false
+    };
+  }
+  const hasBom = hasUtf8Bom(buf);
+  const payload = hasBom ? buf.subarray(3) : buf;
+  try {
+    const content = getStrictUtf8Decoder().decode(payload);
+    return { content, encoding: "utf-8", hasBom };
+  } catch {
+  }
+  const gbDecoder = getStrictGb18030Decoder();
+  if (!options.allowLegacyEncoding) {
+    const detected = tryDecodeGb18030Buffer(buf) !== null ? "gb18030" : null;
+    if (detected === "gb18030") {
+      throw new NonUtf8FileError(
+        `File is not valid UTF-8 (detected gb18030 / legacy encoding; convert to UTF-8 first): ${label}`,
+        "gb18030",
+        options.filePath
+      );
+    }
+    throw new NonUtf8FileError(
+      `File is not valid UTF-8 (convert to UTF-8 first): ${label}`,
+      null,
+      options.filePath
+    );
+  }
+  if (!gbDecoder) {
+    return {
+      content: payload.toString("utf8"),
+      encoding: "utf-8",
+      hasBom
+    };
+  }
+  let decoded;
+  try {
+    decoded = gbDecoder.decode(buf);
+  } catch {
+    throw new Error(
+      `File is not valid UTF-8 or gb18030 (cannot decode legacy/corrupt bytes): ${label}`
+    );
+  }
+  if (decoded.includes("\0")) {
+    throw new Error(`Binary file cannot be read as text: ${label}`);
+  }
+  return {
+    content: decoded,
+    encoding: "gb18030",
+    hasBom: false
+  };
+}
 async function readTextFile(filePath, maxBytes = 10 * 1024 * 1024, options = {}) {
   const stat = await fs.stat(filePath);
   if (!stat.isFile()) {
@@ -1134,17 +1261,11 @@ async function readTextFile(filePath, maxBytes = 10 * 1024 * 1024, options = {})
     );
   }
   const buf = await fs.readFile(filePath);
-  const utf16Bom = detectUtf16Bom(buf);
-  if (utf16Bom && !options.decodeUtf16) {
-    throw new Error(
-      `UTF-16 encoded file is not supported (convert to UTF-8 first): ${filePath} [${utf16Bom}]`
-    );
-  }
-  if (!utf16Bom && isLikelyBinary(buf)) {
-    throw new Error(`Binary file cannot be read as text: ${filePath}`);
-  }
-  const hasBom = !utf16Bom && hasUtf8Bom(buf);
-  const rawContent = utf16Bom ? decodeUtf16Payload(buf.subarray(2), utf16Bom, filePath) : (hasBom ? buf.subarray(3) : buf).toString("utf8");
+  const { content: rawContent, encoding, hasBom } = decodeTextBuffer(buf, {
+    filePath,
+    decodeUtf16: options.decodeUtf16,
+    allowLegacyEncoding: options.allowLegacyEncoding
+  });
   let crlfCount = 0;
   let lfOnlyCount = 0;
   for (let i = 0; i < rawContent.length; i++) {
@@ -1158,6 +1279,7 @@ async function readTextFile(filePath, maxBytes = 10 * 1024 * 1024, options = {})
   return {
     content: rawContent,
     rawContent,
+    encoding,
     eol,
     mixedEol,
     hasBom,
@@ -4948,9 +5070,15 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
     try {
       fileData = await readTextFile(item.writeTargetPath);
     } catch (err) {
-      errors.push(
-        `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`
-      );
+      if (err instanceof NonUtf8FileError) {
+        errors.push(
+          err.detectedEncoding === "gb18030" ? `${item.relPath}: File is not valid UTF-8 (detected gb18030 / legacy encoding); refusing to modify to prevent silent encoding corruption (convert to UTF-8 first or rewrite the whole file with create + overwrite: true)` : `${item.relPath}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)`
+        );
+      } else {
+        errors.push(
+          `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
       continue;
     }
     if (!isUtf8(fileData.rawBuffer)) {
@@ -5237,6 +5365,7 @@ ${packedDiff}`,
 }
 
 // src/tools/batch-search.ts
+import { isUtf8 as isUtf82 } from "node:buffer";
 import { promises as fs4 } from "node:fs";
 import path5 from "node:path";
 
@@ -5788,6 +5917,9 @@ function fileTypeMatcher(fileType) {
   const matchers = (resolveFileTypeGlobs(fileType) ?? []).map(globToRegExp);
   return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path5.basename(file)));
 }
+function formatMatchedFileHeader(fm) {
+  return fm.encoding === "gb18030" ? `${fm.file} [encoding: gb18030 (read-only)]` : fm.file;
+}
 var ALWAYS_SAFE_RG_IDENTITY_ESCAPE_CHARS = /* @__PURE__ */ new Set([
   "/",
   "!",
@@ -6202,6 +6334,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
   }
   if (currentChunk.length > 0) rgChunks.push(currentChunk);
   const byFile = /* @__PURE__ */ new Map();
+  const fileEncodings = /* @__PURE__ */ new Map();
   for (const chunk of rgChunks) {
     const res = await runRg(
       [
@@ -6228,9 +6361,26 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
       const rawFile = ev.data?.path?.text ?? (ev.data?.path?.bytes ? Buffer.from(ev.data.path.bytes, "base64").toString("utf8") : void 0);
       const lineNumber = ev.data?.line_number;
       const rawBuf = ev.data?.lines?.bytes ? Buffer.from(ev.data.lines.bytes, "base64") : null;
-      const rawText = ev.data?.lines?.text ?? (rawBuf ? rawBuf.toString("utf8") : "");
+      let rawText;
+      let lineEncoding = "utf-8";
+      if (ev.data?.lines?.text !== void 0) {
+        rawText = ev.data.lines.text;
+      } else if (rawBuf) {
+        const decodedGb = tryDecodeGb18030Buffer(rawBuf);
+        if (decodedGb !== null) {
+          rawText = decodedGb;
+          lineEncoding = "gb18030";
+        } else {
+          rawText = rawBuf.toString("utf8");
+        }
+      } else {
+        rawText = "";
+      }
       if (!rawFile || typeof lineNumber !== "number") continue;
       const relFile = relativeFile(baseCwd, rawFile);
+      if (lineEncoding === "gb18030") {
+        fileEncodings.set(relFile, "gb18030");
+      }
       let lineMap = byFile.get(relFile);
       if (!lineMap) {
         lineMap = /* @__PURE__ */ new Map();
@@ -6243,6 +6393,9 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
         const isAsciiOnly = !utf8Buf && Buffer.byteLength(rawText, "utf8") === rawText.length;
         const byteToChar = (byteOffset) => {
           if (byteOffset <= 0) return 0;
+          if (lineEncoding === "gb18030" && rawBuf) {
+            return decodeGb18030PrefixLength(rawBuf, byteOffset);
+          }
           if (isAsciiOnly) return Math.min(byteOffset, rawText.length);
           if (!utf8Buf) utf8Buf = Buffer.from(rawText, "utf8");
           const clamped = Math.min(byteOffset, utf8Buf.length);
@@ -6321,7 +6474,12 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
       }
     }
     if (kept === 0) continue;
-    files.push({ file: relFile, lines });
+    const encoding = fileEncodings.get(relFile);
+    files.push({
+      file: relFile,
+      lines,
+      ...encoding === "gb18030" ? { encoding } : {}
+    });
     totalMatches += kept;
   }
   return {
@@ -6467,6 +6625,7 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
   }
   const canBufPrecheck = query.type === "text" && query.caseSensitive !== false && !query.multiline && query.pattern.length > 0 && !query.pattern.includes("\uFFFD");
   const patternBuf = canBufPrecheck ? Buffer.from(query.pattern, "utf8") : null;
+  const patternIsAscii = patternBuf !== null && patternBuf.length === query.pattern.length;
   const canTextCaseInsensitivePrecheck = query.type === "text" && query.caseSensitive === false && !query.multiline && query.pattern.length > 0;
   let wholeFileRegex = null;
   const regexHasDollar = query.type === "regex" && query.pattern.includes("$");
@@ -6484,7 +6643,7 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
   const files = [];
   let totalMatches = 0;
   let truncated = false;
-  const buildFileMatches = (relFile, allLines, keptMatches) => {
+  const buildFileMatches = (relFile, allLines, keptMatches, encoding) => {
     const lineMap = /* @__PURE__ */ new Map();
     for (const match of keptMatches) {
       const mIdx = match.lineIndex;
@@ -6513,7 +6672,8 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     }
     return {
       file: relFile,
-      lines: [...lineMap.values()].sort((a, b) => a.lineNumber - b.lineNumber)
+      lines: [...lineMap.values()].sort((a, b) => a.lineNumber - b.lineNumber),
+      ...encoding === "gb18030" ? { encoding } : {}
     };
   };
   const batchSize = 16;
@@ -6533,8 +6693,14 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
           if (st.size > 2 * 1024 * 1024) return null;
           const buf = await fs4.readFile(absFile);
           if (isLikelyBinary(buf)) return null;
-          if (patternBuf && buf.indexOf(patternBuf) === -1) return null;
-          const content = buf.toString("utf8");
+          if (patternBuf && buf.indexOf(patternBuf) === -1) {
+            if (patternIsAscii || isUtf82(buf)) return null;
+          }
+          const decoded = decodeTextBuffer(buf, {
+            filePath: absFile,
+            allowLegacyEncoding: true
+          });
+          const content = decoded.content;
           if (canTextCaseInsensitivePrecheck && !regex.test(content)) return null;
           if (wholeFileRegex && (!regexHasDollar || buf.indexOf(13) === -1)) {
             if (!wholeFileRegex.test(content)) return null;
@@ -6585,7 +6751,8 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
             lines: summary ? [] : lines,
             matchedLines,
             count,
-            fileTruncated
+            fileTruncated,
+            encoding: decoded.encoding
           };
         } catch {
           return null;
@@ -6599,7 +6766,12 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
           truncated = true;
           break;
         }
-        files.push({ file: item.relFile, lines: [], count: item.count });
+        files.push({
+          file: item.relFile,
+          lines: [],
+          count: item.count,
+          ...item.encoding === "gb18030" ? { encoding: item.encoding } : {}
+        });
         continue;
       }
       if (item.fileTruncated) {
@@ -6609,13 +6781,13 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
         const remaining = maxResults - totalMatches;
         if (remaining > 0) {
           const kept = item.matchedLines.slice(0, remaining);
-          files.push(buildFileMatches(item.relFile, item.lines, kept));
+          files.push(buildFileMatches(item.relFile, item.lines, kept, item.encoding));
           totalMatches += kept.length;
         }
         truncated = true;
         break;
       }
-      files.push(buildFileMatches(item.relFile, item.lines, item.matchedLines));
+      files.push(buildFileMatches(item.relFile, item.lines, item.matchedLines, item.encoding));
       totalMatches += item.matchedLines.length;
     }
   }
@@ -6992,7 +7164,7 @@ function formatFileMatches(files, totalMatches, truncated) {
       const sep = l.isMatch ? ":" : "-";
       return `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
     });
-    blocks.push(`${fm.file}
+    blocks.push(`${formatMatchedFileHeader(fm)}
 ${lines.join("\n")}`);
   }
   const footer = truncated ? `
@@ -7085,11 +7257,12 @@ function formatBudgetedContentSection(params) {
       }
     }
     if (matchEntries.length === 0 || !firstMatchLine) continue;
+    const displayFile = formatMatchedFileHeader(fm);
     states.push({
-      file: fm.file,
+      file: displayFile,
       headerCost: {
-        chars: 1 + fm.file.length,
-        bytes: 1 + Buffer.byteLength(fm.file, "utf8")
+        chars: 1 + displayFile.length,
+        bytes: 1 + Buffer.byteLength(displayFile, "utf8")
       },
       matchEntries,
       contextEntries,
@@ -7612,7 +7785,10 @@ ${out}` };
       }
       const budgetNote = res.budgetExceeded ? "; scan budget reached \u2014 narrow 'path' or 'glob'" : "";
       if (query.outputMode === "count" || query.outputMode === "files_with_matches") {
-        const body = res.files.map(({ file, count }) => query.outputMode === "count" ? `${file}: ${count} ${query.multiline ? "matches" : "matching lines"}` : file).join("\n") || (res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : "(no matches)");
+        const body = res.files.map((fm) => {
+          const displayFile = formatMatchedFileHeader(fm);
+          return query.outputMode === "count" ? `${displayFile}: ${fm.count} ${query.multiline ? "matches" : "matching lines"}` : displayFile;
+        }).join("\n") || (res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : "(no matches)");
         const footer = res.truncated && res.files.length > 0 ? `
 ... [truncated; showing ${res.files.length} files${budgetNote}]` : "";
         return { header, text: `${header}
@@ -14226,12 +14402,16 @@ async function runReadSlices(input) {
   async function loadLines(absPath) {
     const cached = fileCache.get(absPath);
     if (cached) return cached;
-    const data = await readTextFile(absPath, void 0, { decodeUtf16: true });
+    const data = await readTextFile(absPath, void 0, {
+      decodeUtf16: true,
+      allowLegacyEncoding: true
+    });
     const lines = data.content.replace(/\r\n/g, "\n").split("\n");
-    const entry = { lines, size: data.size };
+    const entry = { lines, size: data.size, encoding: data.encoding };
     fileCache.set(absPath, entry);
     return entry;
   }
+  const formatEncodingTag = (encoding) => encoding === "gb18030" ? " [encoding: gb18030 (read-only)]" : "";
   const sectionEntries = [];
   if (outlines.length > 0) {
     const outlineResults = await Promise.all(
@@ -14239,9 +14419,9 @@ async function runReadSlices(input) {
         const absPath = resolvePath(rawPath, baseCwd);
         const relPath = toPosixPath(path7.relative(baseCwd, absPath)) || path7.basename(absPath);
         try {
-          const { lines } = await loadLines(absPath);
+          const { lines, encoding } = await loadLines(absPath);
           const symbols = extractSymbolsFromLines(absPath, lines);
-          const header = `## Outline: ${relPath} (${lines.length} lines)`;
+          const header = `## Outline: ${relPath} (${lines.length} lines)${formatEncodingTag(encoding)}`;
           if (symbols.length === 0) {
             return {
               kind: "static",
@@ -14287,7 +14467,7 @@ ERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`
           };
         }
         try {
-          const { lines } = await loadLines(absPath);
+          const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
           const blocks = [];
           for (const range of req.ranges) {
@@ -14325,7 +14505,7 @@ ERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`
           }
           return {
             kind: "static",
-            fullText: `## Slice: ${relPath} (${totalLines} lines)
+            fullText: `## Slice: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}
 ${blocks.join("\n")}`
           };
         } catch (err) {
@@ -14385,7 +14565,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
         const absPath = resolvePath(req.path, baseCwd);
         const relPath = toPosixPath(path7.relative(baseCwd, absPath)) || path7.basename(absPath);
         try {
-          const { lines } = await loadLines(absPath);
+          const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
           const allSymbols = extractSymbolsFromLines(absPath, lines);
           const qualified = [];
@@ -14468,7 +14648,7 @@ Available symbols: ${sample || "(none)"}`
           }
           return {
             kind: "static",
-            fullText: `## Symbols: ${relPath} (${totalLines} lines)
+            fullText: `## Symbols: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}
 ${blocks.join("\n")}`
           };
         } catch (err) {

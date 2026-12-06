@@ -11,6 +11,7 @@ import {
 } from "../utils/arg-validation.js";
 import { MCP_CALL_BUDGET_SEC, runShellCommandAsync } from "../utils/exec-utils.js";
 import {
+  NonUtf8FileError,
   detectUtf16Bom,
   hasUtf8Bom,
   isLikelyBinary,
@@ -2636,9 +2637,17 @@ export async function runApplyEdits(
     try {
       fileData = await readTextFile(item.writeTargetPath);
     } catch (err) {
-      errors.push(
-        `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      if (err instanceof NonUtf8FileError) {
+        errors.push(
+          err.detectedEncoding === "gb18030"
+            ? `${item.relPath}: File is not valid UTF-8 (detected gb18030 / legacy encoding); refusing to modify to prevent silent encoding corruption (convert to UTF-8 first or rewrite the whole file with create + overwrite: true)`
+            : `${item.relPath}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)`,
+        );
+      } else {
+        errors.push(
+          `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       continue;
     }
     if (!isUtf8(fileData.rawBuffer)) {
