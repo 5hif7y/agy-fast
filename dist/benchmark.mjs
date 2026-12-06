@@ -1121,25 +1121,67 @@ function countMcpLogicalOps(fastTool, inner, corrupted) {
   }
   return 1;
 }
+var RUN_CHECKS_BUILD_TEST_RE = /(?:^|[\s;&|()])(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+|exec\s+)?(?:test|build|typecheck|lint|check|smoke|validate|verify|bench\w*|pack\w*)\b|(?:npx|pnpm\s+exec|bunx)\s+(?:tsc|vue-tsc|vitest|jest|mocha|eslint|biome|oxlint|prettier|tsx|playwright|cypress)\b|(?:tsc|vue-tsc|vitest|jest|mocha|pytest|mypy|ruff|eslint|biome|oxlint|flake8|mvn|gradle|\.\/gradlew|xcodebuild)\b|cargo\s+(?:test|check|build|clippy|fmt)\b|go\s+(?:test|build|vet)\b|swift\s+(?:build|test)\b|dotnet\s+(?:build|test)\b|node\s+(?:--test|--check)\b|make\s+(?:test|check|build)\b)/i;
+function extractCommandTextList(cmds) {
+  const out = [];
+  for (const item of cmds) {
+    const unwrapped = typeof item === "string" && item.trim().startsWith("{") ? maybeParseJsonValue(item) : item;
+    if (typeof unwrapped === "string") {
+      const trimmed = unwrapped.trim();
+      if (trimmed) out.push(trimmed);
+    } else if (isPlainRecord(unwrapped)) {
+      const cmdVal = maybeParseJsonValue(unwrapped.command);
+      if (typeof cmdVal === "string") {
+        const trimmed = unwrapJsonString(cmdVal).trim();
+        if (trimmed) out.push(trimmed);
+      }
+    }
+  }
+  return out;
+}
+function classifyRunChecksFullMode(isFullMode, commandStrings) {
+  if (!isFullMode || commandStrings.length === 0) return "unknown";
+  for (const cmd of commandStrings) {
+    if (RUN_CHECKS_BUILD_TEST_RE.test(cmd)) return "build-test";
+  }
+  return "readonly-info";
+}
 function inspectMcpRunChecks(inner, corrupted) {
   if (!inner) {
-    return { isFullMode: false, isSingleCommand: false, commandCount: null };
+    return {
+      isFullMode: false,
+      fullModeKind: "unknown",
+      isSingleCommand: false,
+      commandCount: null
+    };
   }
   const modeVal = maybeParseJsonValue(inner.outputMode);
   const modeStr = typeof modeVal === "string" ? unwrapJsonString(modeVal).trim() : "";
   const isFullMode = modeStr === "full";
   if (corrupted) {
-    return { isFullMode, isSingleCommand: false, commandCount: null };
+    return {
+      isFullMode,
+      fullModeKind: "unknown",
+      isSingleCommand: false,
+      commandCount: null
+    };
   }
   const cmds = maybeParseJsonValue(inner.commands);
   if (Array.isArray(cmds) && cmds.length > 0) {
+    const commandStrings = extractCommandTextList(cmds);
     return {
       isFullMode,
+      fullModeKind: classifyRunChecksFullMode(isFullMode, commandStrings),
       isSingleCommand: cmds.length === 1,
       commandCount: cmds.length
     };
   }
-  return { isFullMode, isSingleCommand: false, commandCount: null };
+  return {
+    isFullMode,
+    fullModeKind: "unknown",
+    isSingleCommand: false,
+    commandCount: null
+  };
 }
 function splitLongFlag(raw, valueFlags) {
   if (raw.startsWith("--")) {
@@ -1166,12 +1208,12 @@ var CLI_CHECK_VALUE_FLAGS = /* @__PURE__ */ new Set([
 function inspectCliRunChecks(args) {
   let cliOutputMode;
   let jsonRaw;
-  let positionalCount = 0;
+  const positionalCmds = [];
   let afterDoubleDash = false;
   for (let i = 0; i < args.length; i++) {
     const raw = args[i];
     if (afterDoubleDash) {
-      positionalCount++;
+      positionalCmds.push(raw);
       continue;
     }
     if (raw === "--") {
@@ -1179,7 +1221,12 @@ function inspectCliRunChecks(args) {
       continue;
     }
     if (raw === "-h" || raw === "--help") {
-      return { isFullMode: false, isSingleCommand: false, commandCount: null };
+      return {
+        isFullMode: false,
+        fullModeKind: "unknown",
+        isSingleCommand: false,
+        commandCount: null
+      };
     }
     const { flag, inlineVal } = splitLongFlag(raw, CLI_CHECK_VALUE_FLAGS);
     const takeVal = () => {
@@ -1210,15 +1257,17 @@ function inspectCliRunChecks(args) {
     if (flag === "--stdin" || flag.startsWith("-")) {
       continue;
     }
-    positionalCount++;
+    positionalCmds.push(raw);
   }
   let jsonOutputMode;
   let jsonCmdCount = null;
+  let jsonCmdStrings = [];
   if (jsonRaw !== void 0) {
     try {
       const parsed = JSON.parse(jsonRaw);
       if (Array.isArray(parsed) && parsed.every((c) => typeof c === "string" || isPlainRecord(c))) {
         jsonCmdCount = parsed.length;
+        jsonCmdStrings = extractCommandTextList(parsed);
       } else if (isPlainRecord(parsed)) {
         const modeVal = maybeParseJsonValue(parsed.outputMode);
         const modeStr = typeof modeVal === "string" ? unwrapJsonString(modeVal).trim() : "";
@@ -1228,15 +1277,19 @@ function inspectCliRunChecks(args) {
         const cmds = maybeParseJsonValue(parsed.commands);
         if (Array.isArray(cmds) && cmds.every((c) => typeof c === "string" || isPlainRecord(c))) {
           jsonCmdCount = cmds.length;
+          jsonCmdStrings = extractCommandTextList(cmds);
         }
       }
     } catch {
     }
   }
   const effectiveMode = cliOutputMode ?? jsonOutputMode ?? "compact";
-  const commandCount = jsonCmdCount !== null ? jsonCmdCount : positionalCount > 0 ? positionalCount : null;
+  const isFullMode = effectiveMode === "full";
+  const commandStrings = jsonCmdCount !== null ? jsonCmdStrings : positionalCmds;
+  const commandCount = jsonCmdCount !== null ? jsonCmdCount : positionalCmds.length > 0 ? positionalCmds.length : null;
   return {
-    isFullMode: effectiveMode === "full",
+    isFullMode,
+    fullModeKind: classifyRunChecksFullMode(isFullMode, commandStrings),
     isSingleCommand: commandCount === 1,
     commandCount
   };
@@ -1735,6 +1788,8 @@ function analyzeTranscriptSessions(sessions) {
   let agyLazyCalls = 0;
   let agyCliCalls = 0;
   let runChecksFullModeCalls = 0;
+  let runChecksFullModeBuildTestCalls = 0;
+  let runChecksFullModeReadonlyCalls = 0;
   let runChecksSingleCommandCalls = 0;
   let mcpSpillCalls = 0;
   let agyTruncatedCalls = 0;
@@ -2046,7 +2101,14 @@ function analyzeTranscriptSessions(sessions) {
               agyCallsThisTurn.push({ callIdx, call, fastTool: cliFastTool });
               const rcInfo = cliFastTool === "run_checks" ? inspectCliRunChecks(cliInv.args) : void 0;
               if (rcInfo) {
-                if (rcInfo.isFullMode) runChecksFullModeCalls += 1;
+                if (rcInfo.isFullMode) {
+                  runChecksFullModeCalls += 1;
+                  if (rcInfo.fullModeKind === "build-test") {
+                    runChecksFullModeBuildTestCalls += 1;
+                  } else if (rcInfo.fullModeKind === "readonly-info") {
+                    runChecksFullModeReadonlyCalls += 1;
+                  }
+                }
                 if (rcInfo.isSingleCommand) runChecksSingleCommandCalls += 1;
               }
               const cliOps = countCliLogicalOps(cliInv, rcInfo);
@@ -2081,7 +2143,14 @@ function analyzeTranscriptSessions(sessions) {
               const inner = extractAgyFastInnerArgs(call);
               if (fastTool === "run_checks") {
                 const rcInfo = inspectMcpRunChecks(inner, corrupted);
-                if (rcInfo.isFullMode) runChecksFullModeCalls += 1;
+                if (rcInfo.isFullMode) {
+                  runChecksFullModeCalls += 1;
+                  if (rcInfo.fullModeKind === "build-test") {
+                    runChecksFullModeBuildTestCalls += 1;
+                  } else if (rcInfo.fullModeKind === "readonly-info") {
+                    runChecksFullModeReadonlyCalls += 1;
+                  }
+                }
                 if (rcInfo.isSingleCommand) runChecksSingleCommandCalls += 1;
               }
               const ops = countMcpLogicalOps(fastTool, inner, corrupted);
@@ -2364,6 +2433,8 @@ function analyzeTranscriptSessions(sessions) {
     agyLazyCalls,
     agyCliCalls,
     runChecksFullModeCalls,
+    runChecksFullModeBuildTestCalls,
+    runChecksFullModeReadonlyCalls,
     runChecksSingleCommandCalls,
     mcpSpillCalls,
     agyTruncatedCalls,
@@ -2740,7 +2811,9 @@ async function analyzePathsByUsage(inputs, options = {}) {
 function formatRunChecksHygieneCell(m) {
   const rc = m.agyFastToolCalls.run_checks ?? 0;
   if (rc === 0) return "-";
-  return `${m.runChecksFullModeCalls}/${rc} (${pct(m.runChecksFullModeCalls / rc)}) / ${m.runChecksSingleCommandCalls}/${rc} (${pct(m.runChecksSingleCommandCalls / rc)})`;
+  const hasFullSplit = m.runChecksFullModeCalls > 0 && (m.runChecksFullModeBuildTestCalls > 0 || m.runChecksFullModeReadonlyCalls > 0);
+  const fullDetail = hasFullSplit ? `${pct(m.runChecksFullModeCalls / rc)}; check:${m.runChecksFullModeBuildTestCalls}, info:${m.runChecksFullModeReadonlyCalls}` : pct(m.runChecksFullModeCalls / rc);
+  return `${m.runChecksFullModeCalls}/${rc} (${fullDetail}) / ${m.runChecksSingleCommandCalls}/${rc} (${pct(m.runChecksSingleCommandCalls / rc)})`;
 }
 function formatLogicalOpsCell(m) {
   const fastTotal = Object.values(m.agyFastToolCalls).reduce((a, b) => a + b, 0);

@@ -3511,4 +3511,45 @@ describe("apply_edits", () => {
       /Whitespace mismatch at L75000-L75001 \(\+4 more\): file uses tabs \(\\t\), target used spaces\./,
     );
   });
+
+  it("hydrates +-2 source lines on verify failure in leftover budget without exceeding 8800B", async () => {
+    const hydrateDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-edit-hydrate-"));
+    try {
+      const targetFile = path.join(hydrateDir, "calc.ts");
+      await fs.writeFile(
+        targetFile,
+        [
+          "export function add(a: number, b: number) {",
+          "  const x = a + 1;",
+          "  const broken: number = 1;",
+          "  return x + broken + b;",
+          "}",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const nodeBin = JSON.stringify(process.execPath);
+      const res = await runApplyEdits({
+        cwd: hydrateDir,
+        edits: [
+          {
+            path: "calc.ts",
+            hunks: [
+              {
+                target: "const broken: number = 1;",
+                replacement: "const broken: number = 'oops';",
+              },
+            ],
+          },
+        ],
+        verify: `${nodeBin} -e "console.error('calc.ts(3,9): error TS2322: Type string is not assignable to type number.'); process.exit(1)"`,
+      });
+      assert.equal(res.isError, false);
+      assert.ok(Buffer.byteLength(res.text, "utf8") <= 8_800);
+      assert.match(res.text, /\[VERIFY FAIL \(exit 1\)/);
+      assert.match(res.text, /Source context:\n@ calc\.ts:1-5/);
+      assert.match(res.text, /> 3:   const broken: number = 'oops';/);
+    } finally {
+      await fs.rm(hydrateDir, { recursive: true, force: true });
+    }
+  });
 });

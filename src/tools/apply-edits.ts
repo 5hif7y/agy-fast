@@ -9,6 +9,7 @@ import {
   withValidationExample,
   type CorruptedItem,
 } from "../utils/arg-validation.js";
+import { hydrateErrorContext } from "../utils/error-hydrate.js";
 import { MCP_CALL_BUDGET_SEC, runShellCommandAsync } from "../utils/exec-utils.js";
 import {
   detectUtf16Bom,
@@ -2866,7 +2867,12 @@ export async function runApplyEdits(
       bodyCharLimit: number,
       bodyByteLimit: number,
       totalByteLimit: number,
-    ): { text: string; appliedSection: string; verifyTruncated: boolean } => {
+    ): {
+      text: string;
+      appliedSection: string;
+      verifyBody: string;
+      verifyTruncated: boolean;
+    } => {
       let targetChars = Math.min(bodyCharLimit, bodyByteLimit);
       let rendered = renderPreparedCompactCommandOutput(
         preparedVerify,
@@ -2904,11 +2910,12 @@ export async function runApplyEdits(
       );
       const combined = `${appliedSection}${verifySection}`;
       if (Buffer.byteLength(combined, "utf8") <= totalByteLimit) {
-        return { text: combined, appliedSection, verifyTruncated };
+        return { text: combined, appliedSection, verifyBody: formatted, verifyTruncated };
       }
       return {
         text: truncateWithByteNotice(combined, totalByteLimit),
         appliedSection,
+        verifyBody: formatted,
         verifyTruncated: true,
       };
     };
@@ -2920,6 +2927,7 @@ export async function runApplyEdits(
     );
     let finalText = initialVerify.text;
     let appliedSection = initialVerify.appliedSection;
+    let verifyBody = initialVerify.verifyBody;
     let spillFooter = "";
 
     if (initialVerify.verifyTruncated) {
@@ -2957,6 +2965,27 @@ export async function runApplyEdits(
             finalText = reduced.text;
             spillFooter = footer;
             appliedSection = reduced.appliedSection;
+            verifyBody = reduced.verifyBody;
+          }
+        }
+      }
+    }
+
+    // Inline ±2-line source hydration on verify failure when leftover budget allows (never evicts diagnostics)
+    if (status.startsWith("FAIL")) {
+      const spillBytes = Buffer.byteLength(spillFooter, "utf8");
+      const leftoverBytes =
+        DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(finalText, "utf8") - spillBytes - 2;
+      if (leftoverBytes >= 140) {
+        const hydrated = hydrateErrorContext(verifyBody, {
+          cwd: verifyCwd,
+          maxExtraChars: Math.min(1200, leftoverBytes),
+          maxExtraBytes: leftoverBytes,
+        });
+        if (hydrated) {
+          const candidate = `${finalText}\n\n${hydrated}`;
+          if (Buffer.byteLength(candidate, "utf8") + spillBytes <= DEFAULT_INLINE_MAX_BYTES) {
+            finalText = candidate;
           }
         }
       }

@@ -2212,8 +2212,11 @@ describe("benchmark analyzer & CLI", () => {
     assert.equal(m.agyCliCalls, 6);
     assert.equal(m.runCommandCalls, 2);
     assert.equal(m.agyCorruptedArgCalls, 1);
-    // Full-mode calls: #1 (eager), #3 (eager corrupted w/ full), #4 (--full), #6 (--output-mode full) = 4
+    // Full-mode calls: #1 (eager npm test -> check), #3 (eager corrupted w/ full -> unknown),
+    // #4 (--full npm test -> check), #6 (--output-mode full npm test -> check) = 4 total (3 check, 0 info)
     assert.equal(m.runChecksFullModeCalls, 4);
+    assert.equal(m.runChecksFullModeBuildTestCalls, 3);
+    assert.equal(m.runChecksFullModeReadonlyCalls, 0);
     // Single-cmd calls: #1 (1), #4 (1 after 2>&1 strip), #6 (1 via json) = 3 (#9 corrupted [false] excluded)
     assert.equal(m.runChecksSingleCommandCalls, 3);
     // Logical ops for 9 run_checks: 1 + 2 + 1(corrupted) + 1 + 2 + 1 + 1(stdin) + 2 + 1(corrupted cli) = 12; plus 2 raw run_command = 14
@@ -2221,15 +2224,61 @@ describe("benchmark analyzer & CLI", () => {
     assert.equal(m.totalLogicalOps, 14);
 
     const md = formatMetricsMarkdown(m);
-    assert.match(md, /run_checks hygiene \(full-mode \/ single-cmd\) \| 4\/9 \(44\.4%\) \/ 3\/9 \(33\.3%\) \|/);
+    assert.match(md, /run_checks hygiene \(full-mode \/ single-cmd\) \| 4\/9 \(44\.4%; check:3, info:0\) \/ 3\/9 \(33\.3%\) \|/);
     const cmpMd = formatCompareMarkdown(analyzeTranscriptSessions([]), m);
-    assert.match(cmpMd, /run_checks hygiene \(full-mode \/ single-cmd\) \| - \| 4\/9 \(44\.4%\) \/ 3\/9 \(33\.3%\) \| - \|/);
+    assert.match(cmpMd, /run_checks hygiene \(full-mode \/ single-cmd\) \| - \| 4\/9 \(44\.4%; check:3, info:0\) \/ 3\/9 \(33\.3%\) \| - \|/);
     const splitMd = formatUsageSplitMarkdown({
       overall: m,
       withAgyFast: m,
       withoutAgyFast: analyzeTranscriptSessions([]),
     });
-    assert.match(splitMd, /run_checks hygiene \(full-mode \/ single-cmd\) \| 4\/9 \(44\.4%\) \/ 3\/9 \(33\.3%\) \| - \| 4\/9 \(44\.4%\) \/ 3\/9 \(33\.3%\) \| - \|/);
+    assert.match(splitMd, /run_checks hygiene \(full-mode \/ single-cmd\) \| 4\/9 \(44\.4%; check:3, info:0\) \/ 3\/9 \(33\.3%\) \| - \| 4\/9 \(44\.4%; check:3, info:0\) \/ 3\/9 \(33\.3%\) \| - \|/);
+
+    // Verify readonly diagnostic full-mode calls classify separately from build/test full-mode calls
+    const mixedSteps = parseTranscriptJsonl(
+      [
+        JSON.stringify({
+          type: "USER_INPUT",
+          created_at: "2026-12-01T01:00:00Z",
+          content: "<USER_REQUEST>inspect env</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-01T01:00:01Z",
+          output_tokens: 150,
+          tool_calls: [
+            {
+              name: "mcp_agy-fast_fast_run_checks",
+              args: {
+                outputMode: "full",
+                commands: [{ command: "ls -la" }, { command: "git status --short" }],
+              },
+            },
+            {
+              name: "mcp_agy-fast_fast_run_checks",
+              args: {
+                outputMode: "full",
+                commands: [{ command: "pnpm run build && pnpm run typecheck" }, { command: "git status" }],
+              },
+            },
+            {
+              name: "run_command",
+              args: {
+                CommandLine: 'node dist/mcp-server.mjs --cli check --full "sw_vers" "uname -a"',
+              },
+            },
+          ],
+        }),
+      ].join("\n"),
+    );
+    const mixed = analyzeTranscriptSessions([mixedSteps]);
+    assert.equal(mixed.runChecksFullModeCalls, 3);
+    assert.equal(mixed.runChecksFullModeBuildTestCalls, 1);
+    assert.equal(mixed.runChecksFullModeReadonlyCalls, 2);
+    assert.match(
+      formatMetricsMarkdown(mixed),
+      /run_checks hygiene \(full-mode \/ single-cmd\) \| 3\/3 \(100\.0%; check:1, info:2\) \/ 0\/3 \(0\.0%\) \|/,
+    );
   });
 
   it("splits multimodal media and >=180k turns between USER_INPUT and tool-loaded GENERIC media (Issue #59)", () => {

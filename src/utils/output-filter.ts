@@ -1125,6 +1125,8 @@ export interface CompactCommandOutputMeta {
 export interface PreparedCompactCommandOutput {
   kind: "error" | "timeout" | "pass-empty" | "pass-summary" | "fail-empty" | "fail-lines";
   bodyText: string;
+  passBaseText?: string;
+  passSignals?: string;
   foldedLines?: string[];
   collapsedLines: number;
   rawLines: number;
@@ -1221,9 +1223,81 @@ function cleanPassSummaryLine(inner: string): string {
   return trimmed || inner;
 }
 
+const ZERO_TESTS_RAN_PATTERN =
+  /\b(?:ran\s+0\s+tests?|collected\s+0\s+items?|no\s+tests?\s+(?:ran|found|executed)|0\s+tests?\s+ran|test\s+files?\s*:\s*0)\b|^(?:ℹ|#)\s+tests\s+0$/i;
+const POSITIVE_TESTS_PASSED_PATTERN =
+  /\b[1-9]\d*\s+(?:passed|passing|tests?\s+passed)\b|^(?:ℹ|#)\s+pass\s+[1-9]\d*$/i;
+const NONZERO_SKIPPED_PATTERN =
+  /\b([1-9]\d*)\s+(?:skipped|xfailed|todo)\b|^(?:ℹ|#)\s+(?:skipped|todo)\s+([1-9]\d*)$/i;
+const EXIT0_WARNING_LINE_PATTERN =
+  /(?:^|\s)(?:warning(?:\s+TS\d+|\s*\[[^\]]+\]|\s*:)|WARN(?:\s*:|\s*\[)|DeprecationWarning\s*:|Circular\s+dependency\b)/i;
+const ZERO_WARNINGS_LINE_PATTERN = /\b0\s+warnings?\b|\bno\s+warnings?\b/i;
+
+function extractExitZeroSignals(lines: string[], summaryText: string): string | null {
+  let zeroTestsDetected = false;
+  let positiveTestsPassed = false;
+  let hiddenSkippedCount = 0;
+  const warningLines: string[] = [];
+
+  for (const line of lines) {
+    const { inner } = stripMonorepoPrefix(line);
+    if (isInvocationBannerLine(inner)) continue;
+    // Skip individual passing test case lines (e.g. `✔ emits warning: ...`, `✔ handles 3 skipped tasks`)
+    // while keeping genuine checkmark summary lines (e.g. `✓ 12 tests passed, 3 skipped`).
+    if (isUnambiguousTestPassLine(inner) && !CHECKMARK_SUMMARY_ALLOW_PATTERN.test(inner)) {
+      continue;
+    }
+
+    if (POSITIVE_TESTS_PASSED_PATTERN.test(inner)) {
+      positiveTestsPassed = true;
+    }
+    if (ZERO_TESTS_RAN_PATTERN.test(inner)) {
+      zeroTestsDetected = true;
+    }
+    const skipMatch = NONZERO_SKIPPED_PATTERN.exec(inner);
+    if (skipMatch) {
+      const n = Number.parseInt(skipMatch[1] || skipMatch[2] || "0", 10);
+      if (Number.isFinite(n) && n > hiddenSkippedCount) {
+        hiddenSkippedCount = n;
+      }
+    }
+    if (EXIT0_WARNING_LINE_PATTERN.test(inner) && !ZERO_WARNINGS_LINE_PATTERN.test(inner)) {
+      warningLines.push(line);
+    }
+  }
+
+  const visibleSummaryPrefix =
+    summaryText.length > 240 ? sliceSafeChars(summaryText, 240) : summaryText;
+  const notes: string[] = [];
+  if (zeroTestsDetected && !positiveTestsPassed) {
+    notes.push("WARNING: 0 tests ran!");
+  }
+  if (
+    hiddenSkippedCount > 0 &&
+    !/\b(?:skipped|xfailed|todo)\b/i.test(visibleSummaryPrefix)
+  ) {
+    notes.push(`${hiddenSkippedCount} skipped`);
+  }
+  if (
+    warningLines.length > 0 &&
+    !/(?<![:\d])\b[1-9]\d*\s+warnings?\b/i.test(visibleSummaryPrefix) &&
+    !(warningLines.length === 1 && EXIT0_WARNING_LINE_PATTERN.test(visibleSummaryPrefix))
+  ) {
+    const sample = warningLines[0]!.length > 96
+      ? `${sliceSafeChars(warningLines[0]!, 93)}...`
+      : warningLines[0]!;
+    notes.push(
+      `${warningLines.length} warning${warningLines.length === 1 ? "" : "s"} (e.g. ${sample})`,
+    );
+  }
+  return notes.length > 0 ? notes.join("; ") : null;
+}
+
 function summarizePassingOutput(combined: string): {
   kind: "pass-empty" | "pass-summary";
   bodyText: string;
+  passBaseText?: string;
+  passSignals?: string;
 } {
   const lines = combined
     .split("\n")
@@ -1233,12 +1307,30 @@ function summarizePassingOutput(combined: string): {
     return { kind: "pass-empty", bodyText: "OK" };
   }
 
+  const finalize = (baseSummary: string): {
+    kind: "pass-summary";
+    bodyText: string;
+    passBaseText?: string;
+    passSignals?: string;
+  } => {
+    const signals = extractExitZeroSignals(lines, baseSummary);
+    if (!signals) {
+      return { kind: "pass-summary", bodyText: baseSummary };
+    }
+    return {
+      kind: "pass-summary",
+      bodyText: `${baseSummary} [${signals}]`,
+      passBaseText: baseSummary,
+      passSignals: signals,
+    };
+  };
+
   const nonBannerLines = lines.filter(
     (l) => !isInvocationBannerLine(stripMonorepoPrefix(l).inner),
   );
   if (nonBannerLines.length === 0) {
     const picked = lines.length <= 2 ? lines : [lines[lines.length - 1]!];
-    return { kind: "pass-summary", bodyText: picked.join(" | ") };
+    return finalize(picked.join(" | "));
   }
 
   const candidates = collapseNodeTestSummaryBlocks(nonBannerLines);
@@ -1261,14 +1353,14 @@ function summarizePassingOutput(combined: string): {
           : null;
       const picked =
         prev && prev.isNodeTestSummary ? [prev.text, last.text] : [last.text];
-      return { kind: "pass-summary", bodyText: picked.join(" | ") };
+      return finalize(picked.join(" | "));
     }
     const picked = summaryEntries.slice(-2).map((entry) => {
       const { prefix, inner } = stripMonorepoPrefix(entry.text);
       const cleaned = cleanPassSummaryLine(inner);
       return prefix ? `${prefix}${cleaned}` : cleaned;
     });
-    return { kind: "pass-summary", bodyText: picked.join(" | ") };
+    return finalize(picked.join(" | "));
   }
 
   const fallbackLines = candidates.map((c) => c.text);
@@ -1276,7 +1368,7 @@ function summarizePassingOutput(combined: string): {
     fallbackLines.length <= 2
       ? fallbackLines
       : [fallbackLines[fallbackLines.length - 1]!];
-  return { kind: "pass-summary", bodyText: picked.join(" | ") };
+  return finalize(picked.join(" | "));
 }
 
 export function prepareCompactCommandOutput(
@@ -1323,6 +1415,12 @@ export function prepareCompactCommandOutput(
     return {
       kind: summarized.kind,
       bodyText: summarized.bodyText,
+      ...(summarized.passBaseText !== undefined
+        ? { passBaseText: summarized.passBaseText }
+        : {}),
+      ...(summarized.passSignals !== undefined
+        ? { passSignals: summarized.passSignals }
+        : {}),
       collapsedLines: 0,
       rawLines,
       rawChars,
@@ -1407,6 +1505,33 @@ export function renderPreparedCompactCommandOutput(
         rawLines: prepared.rawLines,
         rawChars: prepared.rawChars,
       };
+    }
+    if (prepared.passSignals && prepared.passBaseText !== undefined) {
+      let signalTag = `[${prepared.passSignals}]`;
+      const minBaseReserve = Math.min(
+        prepared.passBaseText.length,
+        Math.max(12, Math.floor(cap * 0.3)),
+      );
+      if (cap >= 20 && signalTag.length + 1 + minBaseReserve > cap) {
+        const maxSignalInner = cap - 1 - minBaseReserve - 2;
+        if (maxSignalInner >= 8) {
+          signalTag = `[${sliceSafeChars(prepared.passSignals, maxSignalInner - 3)}...]`;
+        }
+      }
+      const baseBudget = cap - signalTag.length - 1;
+      if (baseBudget >= 8) {
+        const basePart =
+          prepared.passBaseText.length <= baseBudget
+            ? prepared.passBaseText
+            : `${sliceSafeChars(prepared.passBaseText, baseBudget - 3)}...`;
+        return {
+          text: `${basePart} ${signalTag}`,
+          collapsedLines: 0,
+          truncated: true,
+          rawLines: prepared.rawLines,
+          rawChars: prepared.rawChars,
+        };
+      }
     }
     const text =
       cap <= 3
