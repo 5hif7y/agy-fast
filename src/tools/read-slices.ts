@@ -17,12 +17,18 @@ import {
   fitSectionsToByteBudget,
 } from "../utils/output-filter.js";
 import {
+  buildSkeletonSection,
+  extractSkeleton,
   extractSymbols,
   extractSymbolsFromLines,
+  formatStandardOutlineSection,
+  formatSymbolLine,
+  packSkeletonToBudget,
+  type SkeletonBlock,
   type SymbolEntry,
 } from "./outliners/index.js";
 
-export { extractSymbols, type SymbolEntry };
+export { extractSkeleton, extractSymbols, type SymbolEntry };
 
 export interface SliceRequest {
   path: string;
@@ -46,6 +52,7 @@ export interface ReadSlicesInput {
 export interface QuickOutlineInput {
   cwd?: string;
   paths?: string[];
+  mode?: "outline" | "skeleton";
   maxChars?: number;
 }
 
@@ -53,15 +60,20 @@ const MAX_OUTLINES = 40;
 const MAX_SLICE_FILES = 30;
 const SLICE_TRUNCATION_TIP =
   "\n[tip: MCP responses are hard-capped <=8.8KB inline; for >150 lines across files, use parallel read_file(StartLine, EndLine) (46KB/call, 0 remote check)]";
-const OUTLINE_BATCH_TIP =
-  "\n[tip: outlining >20 files splits the 8.8KB cap thinly; batch 10-20 files per call for fuller outlines]";
+const OUTLINE_BATCH_TIP = 'batch <=5-8 files or use mode="skeleton"';
+const SKELETON_BATCH_TIP = "batch <=5-8 files or use read_file/batch_search";
 
-function formatSymbolLine(s: SymbolEntry): string {
-  const indent = "  ".repeat(s.depth);
-  const span =
-    s.endLine > s.startLine ? `L${s.startLine}-L${s.endLine}` : `L${s.startLine}`;
-  const detail = s.detail ? ` ${s.detail}` : "";
-  return `${indent}${span} [${s.kind}] ${s.name}${detail}`;
+function formatOutlineTruncationFooter(
+  omittedFiles: number,
+  totalFiles: number,
+  outlineMode: "outline" | "skeleton",
+  compact = false,
+): string {
+  if (compact) {
+    return `\n[truncated: ${omittedFiles}/${totalFiles} files omitted symbols; budget reached]`;
+  }
+  const tip = outlineMode === "skeleton" ? SKELETON_BATCH_TIP : OUTLINE_BATCH_TIP;
+  return `\n[truncated: ${omittedFiles}/${totalFiles} files omitted symbols; budget reached — ${tip}]`;
 }
 
 function formatNestedOmissionFooter(omittedNested: number, compact = false): string {
@@ -98,7 +110,7 @@ function packOutlineToBudget(
   symbols: SymbolEntry[],
   charBudget: number,
   byteBudget: number,
-): string {
+): { text: string; truncated: boolean } {
   const items = symbols.map((sym) => {
     const line = formatSymbolLine(sym);
     return {
@@ -118,7 +130,10 @@ function packOutlineToBudget(
   }
 
   if (fullChars <= charBudget && fullBytes <= byteBudget) {
-    return `${header}\n${items.map((it) => it.line).join("\n")}`;
+    return {
+      text: `${header}\n${items.map((it) => it.line).join("\n")}`,
+      truncated: false,
+    };
   }
 
   const byDepth = new Map<number, number[]>();
@@ -193,9 +208,12 @@ function packOutlineToBudget(
       const footer =
         omittedNested > 0 ? formatNestedOmissionFooter(omittedNested, useCompact) : "";
       if (ordered.length === 0) {
-        return `${header}${footer}`;
+        return { text: `${header}${footer}`, truncated: omittedNested > 0 };
       }
-      return `${header}\n${ordered.map((idx) => items[idx]!.line).join("\n")}${footer}`;
+      return {
+        text: `${header}\n${ordered.map((idx) => items[idx]!.line).join("\n")}${footer}`,
+        truncated: omittedNested > 0,
+      };
     }
   }
 
@@ -278,7 +296,10 @@ function packOutlineToBudget(
     const pickedLines = topIndices
       .slice(0, packed.pickedCount)
       .map((idx) => items[idx]!.line);
-    return `${header}\n${pickedLines.join("\n")}${packed.footer}`;
+    return {
+      text: `${header}\n${pickedLines.join("\n")}${packed.footer}`,
+      truncated: packed.pickedCount < m || nestedTotalCount > 0,
+    };
   }
 
   // Zero top-level symbols fit alongside a footer: emit the richest footer that fits the budget
@@ -293,11 +314,15 @@ function packOutlineToBudget(
           byteBudget - headerBytes,
         )
       : null;
-  return fallbackFooter ? `${header}${fallbackFooter}` : header;
+  return {
+    text: fallbackFooter ? `${header}${fallbackFooter}` : header,
+    truncated: true,
+  };
 }
 
 export async function runReadSlices(
   input: ReadSlicesInput,
+  outlineMode: "outline" | "skeleton" = "outline",
 ): Promise<{ text: string; isError: boolean }> {
   const corruptedItems: CorruptedItem[] = [];
   let outlines: string[] = [];
@@ -724,6 +749,7 @@ export async function runReadSlices(
 
   type RenderedSection =
     | { kind: "outline"; header: string; symbols: SymbolEntry[]; fullText: string }
+    | { kind: "skeleton"; header: string; blocks: SkeletonBlock[]; fullText: string }
     | { kind: "static"; fullText: string };
 
   const sectionEntries: RenderedSection[] = [];
@@ -738,24 +764,15 @@ export async function runReadSlices(
         try {
           const { lines } = await loadLines(absPath);
           const symbols = extractSymbolsFromLines(absPath, lines);
-          const header = `## Outline: ${relPath} (${lines.length} lines)`;
-          if (symbols.length === 0) {
-            return {
-              kind: "static",
-              fullText: `${header}\n(no top-level symbols detected)`,
-            };
+          if (outlineMode === "skeleton") {
+            return buildSkeletonSection(relPath, absPath, lines, symbols);
           }
-          const formatted = symbols.map(formatSymbolLine);
-          return {
-            kind: "outline",
-            header,
-            symbols,
-            fullText: `${header}\n${formatted.join("\n")}`,
-          };
+          return formatStandardOutlineSection(relPath, lines, symbols);
         } catch (err) {
+          const heading = outlineMode === "skeleton" ? "Skeleton" : "Outline";
           return {
             kind: "static",
-            fullText: `## Outline: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
+            fullText: `## ${heading}: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
           };
         }
       }),
@@ -1047,34 +1064,73 @@ export async function runReadSlices(
     };
   }
 
-  const activeTip =
-    slices.length > 0 || symbolRequests.length > 0
-      ? SLICE_TRUNCATION_TIP
-      : outlines.length > 20
-        ? OUTLINE_BATCH_TIP
-        : null;
-  const applyTip = activeTip !== null && maxChars > activeTip.length + 200;
-  const tipChars = applyTip ? activeTip.length : 0;
-  const tipBytes = applyTip ? Buffer.byteLength(activeTip, "utf8") : 0;
-  const bodyMaxChars = maxChars - tipChars;
-  const bodyMaxBytes = maxBytes - tipBytes;
+  const hasSlicesOrSymbols = slices.length > 0 || symbolRequests.length > 0;
+  const isMultiFileOutline = outlines.length > 1;
+  const maxPossibleFooter = hasSlicesOrSymbols
+    ? isMultiFileOutline
+      ? `${formatOutlineTruncationFooter(outlines.length, outlines.length, outlineMode, true)}${SLICE_TRUNCATION_TIP}`
+      : SLICE_TRUNCATION_TIP
+    : isMultiFileOutline
+      ? formatOutlineTruncationFooter(outlines.length, outlines.length, outlineMode)
+      : null;
+
+  const canReserveFooter =
+    maxPossibleFooter !== null &&
+    maxChars > maxPossibleFooter.length + 200 &&
+    maxBytes > Buffer.byteLength(maxPossibleFooter, "utf8") + 200;
+  const reservedChars = canReserveFooter ? maxPossibleFooter.length : 0;
+  const reservedBytes = canReserveFooter
+    ? Buffer.byteLength(maxPossibleFooter, "utf8")
+    : 0;
+  const bodyMaxChars = maxChars - reservedChars;
+  const bodyMaxBytes = maxBytes - reservedBytes;
 
   const availChars = Math.max(0, bodyMaxChars - sepChars);
   const availBytes = Math.max(0, bodyMaxBytes - sepBytes);
   const charBudgets = computeWaterFillBudgets(charSizes, availChars);
   const byteBudgets = computeWaterFillBudgets(byteSizes, availBytes);
 
+  let truncatedOutlineCount = 0;
   const sections = sectionEntries.map((entry, idx) => {
-    if (
-      entry.kind === "outline" &&
-      (charSizes[idx]! > charBudgets[idx]! || byteSizes[idx]! > byteBudgets[idx]!)
-    ) {
-      return packOutlineToBudget(
+    const isOutlineSection = idx < outlines.length;
+    const exceedsBudget =
+      charSizes[idx]! > charBudgets[idx]! || byteSizes[idx]! > byteBudgets[idx]!;
+    if (entry.kind === "outline" && exceedsBudget) {
+      const packed = packOutlineToBudget(
         entry.header,
         entry.symbols,
         charBudgets[idx]!,
         byteBudgets[idx]!,
       );
+      if (
+        isOutlineSection &&
+        (packed.truncated ||
+          packed.text.length > charBudgets[idx]! ||
+          Buffer.byteLength(packed.text, "utf8") > byteBudgets[idx]!)
+      ) {
+        truncatedOutlineCount++;
+      }
+      return packed.text;
+    }
+    if (entry.kind === "skeleton" && exceedsBudget) {
+      const packed = packSkeletonToBudget(
+        entry.header,
+        entry.blocks,
+        charBudgets[idx]!,
+        byteBudgets[idx]!,
+      );
+      if (
+        isOutlineSection &&
+        (packed.truncated ||
+          packed.text.length > charBudgets[idx]! ||
+          Buffer.byteLength(packed.text, "utf8") > byteBudgets[idx]!)
+      ) {
+        truncatedOutlineCount++;
+      }
+      return packed.text;
+    }
+    if (isOutlineSection && exceedsBudget) {
+      truncatedOutlineCount++;
     }
     return entry.fullText;
   });
@@ -1086,10 +1142,31 @@ export async function runReadSlices(
     separator,
   );
 
-  return {
-    text: applyTip ? `${body}${activeTip}` : body,
-    isError: false,
-  };
+  let actualFooter = "";
+  if (canReserveFooter) {
+    if (hasSlicesOrSymbols) {
+      actualFooter =
+        isMultiFileOutline && truncatedOutlineCount > 0
+          ? `${formatOutlineTruncationFooter(truncatedOutlineCount, outlines.length, outlineMode, true)}${SLICE_TRUNCATION_TIP}`
+          : SLICE_TRUNCATION_TIP;
+    } else if (isMultiFileOutline && truncatedOutlineCount > 0) {
+      actualFooter = formatOutlineTruncationFooter(
+        truncatedOutlineCount,
+        outlines.length,
+        outlineMode,
+      );
+    }
+  }
+
+  if (
+    actualFooter &&
+    body.length + actualFooter.length <= maxChars &&
+    Buffer.byteLength(body, "utf8") + Buffer.byteLength(actualFooter, "utf8") <= maxBytes
+  ) {
+    return { text: `${body}${actualFooter}`, isError: false };
+  }
+
+  return { text: body, isError: false };
 }
 
 export async function runQuickOutline(
@@ -1186,9 +1263,27 @@ export async function runQuickOutline(
     };
   }
 
-  return runReadSlices({
-    cwd: input?.cwd,
-    outlines: paths,
-    maxChars: input?.maxChars,
-  });
+  const rawMode = rawInput?.mode;
+  let mode: "outline" | "skeleton" = "outline";
+  if (rawMode !== undefined) {
+    if (rawMode !== "outline" && rawMode !== "skeleton") {
+      return {
+        text: withValidationExample(
+          `Error: 'mode' must be "outline" or "skeleton" (got ${JSON.stringify(rawMode)}).`,
+          TOOL_VALIDATION_EXAMPLES.quick_outline,
+        ),
+        isError: true,
+      };
+    }
+    mode = rawMode;
+  }
+
+  return runReadSlices(
+    {
+      cwd: input?.cwd,
+      outlines: paths,
+      maxChars: input?.maxChars,
+    },
+    mode,
+  );
 }

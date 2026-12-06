@@ -611,7 +611,7 @@ async function runScenario2ReadSlices(client, workDir) {
   assert.equal(dense40Res.isError, false);
   const dense40Bytes = assertInlineSafe(dense40Res.text, "S2-dense40");
   assert.match(dense40Res.text, /dense_39\.ts/);
-  assert.match(dense40Res.text, /batch 10-20 files per call/);
+  assert.match(dense40Res.text, /\[truncated: \d+\/40 files omitted symbols; budget reached — batch <=5-8 files or use mode="skeleton"\]/);
 
   // Test 2c: Pathological / ReDoS resilience (must finish fast, < 1000ms)
   const pathoRes = await client.callTool("read_slices", {

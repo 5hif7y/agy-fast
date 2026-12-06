@@ -59,7 +59,7 @@ export function formatCliUsage(): string {
     "  node <plugin>/dist/mcp-server.mjs --cli <command> [options] [args...]",
     "",
     "Commands (aliases):",
-    "  outline | quick_outline <file...> [--cwd <dir>] [--max-chars <N>]",
+    "  outline | quick_outline <file...> [--skeleton] [--mode outline|skeleton] [--cwd <dir>] [--max-chars <N>]",
     "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
     "  search  | batch_search  [--text <p>] [--regex <p>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
     "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
@@ -293,6 +293,7 @@ const VALUE_LONG_FLAGS = new Set([
   "--max-results",
   "--outline",
   "--symbol",
+  "--mode",
   "--concurrency",
   "--timeout",
   "--verify",
@@ -342,7 +343,7 @@ function getMisusedFlagHint(tool: CliCanonicalTool, flag: string): string {
 const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   batch_search:
     "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --max-chars --json --file --from-file --stdin",
-  quick_outline: "--cwd --max-chars --json --file --from-file --stdin",
+  quick_outline: "--cwd --skeleton --mode --max-chars --json --file --from-file --stdin",
   read_slices: "--cwd --outline -o --symbol -s --max-chars --json --file --from-file --stdin",
   apply_edits:
     "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
@@ -363,6 +364,8 @@ interface ParsedCliOptions {
   implicitTypeQueryIndices: Set<number>;
   trailingSearchType?: SearchQuery["type"];
   trailingSearchMods: SearchQueryModifiers;
+  // outline flags
+  outlineMode?: "outline" | "skeleton";
   // slice flags
   outlineFiles: string[];
   symbolSpecs: string[];
@@ -572,6 +575,19 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
       }
       if (arg === "--multiline") {
         pendingMods.multiline = true;
+        continue;
+      }
+    } else if (tool === "quick_outline") {
+      if (arg === "--skeleton") {
+        opts.outlineMode = "skeleton";
+        continue;
+      }
+      if (arg === "--mode") {
+        const rawMode = consumeValue().trim().toLowerCase();
+        if (rawMode !== "outline" && rawMode !== "skeleton") {
+          throw new Error(`Invalid --mode: ${rawMode} (expected outline or skeleton)`);
+        }
+        opts.outlineMode = rawMode;
         continue;
       }
     } else if (tool === "read_slices") {
@@ -875,6 +891,7 @@ export async function runAgyFastCli(
       payload = {
         ...(jsonInput as unknown as QuickOutlineInput),
         cwd: effectiveCwd,
+        ...(opts.outlineMode !== undefined ? { mode: opts.outlineMode } : {}),
         ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
       };
     } else {
@@ -887,6 +904,7 @@ export async function runAgyFastCli(
       payload = {
         cwd: effectiveCwd,
         paths: opts.positionals,
+        ...(opts.outlineMode !== undefined ? { mode: opts.outlineMode } : {}),
         ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
       };
     }
@@ -1005,7 +1023,7 @@ const SLICE_VALID_BLOCK_RE =
   /\n--- L\d+-L\d+ \((?:of \d+|out of bounds; file has \d+ lines)\) ---/;
 
 function isOutlineOrSliceErrorSection(sec: string): boolean {
-  if (/^## Outline: [^\n]*\nERROR: /.test(sec)) {
+  if (/^## (?:Outline|Skeleton): [^\n]*\nERROR: /.test(sec)) {
     return true;
   }
   return /^## Slice: [^\n]*\nERROR: /.test(sec) && !SLICE_VALID_BLOCK_RE.test(sec);
@@ -1033,9 +1051,9 @@ export function shouldCliExitNonZero(
   }
   if (tool === "quick_outline" || tool === "read_slices") {
     const sections = result.text
-      .split(/(?=(?:^|\n)## (?:Outline|Slice): )/)
+      .split(/(?=(?:^|\n)## (?:Outline|Skeleton|Slice|Symbols): )/)
       .map((s) => s.replace(/^\n+/, ""))
-      .filter((s) => /^## (?:Outline|Slice): /.test(s));
+      .filter((s) => /^## (?:Outline|Skeleton|Slice|Symbols): /.test(s));
     if (sections.length === 0) return false;
     return sections.every(isOutlineOrSliceErrorSection);
   }

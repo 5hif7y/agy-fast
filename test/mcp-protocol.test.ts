@@ -409,6 +409,17 @@ describe("MCP Stdio Server end-to-end", () => {
         { type: "boolean" },
         `run_checks (${mode} mode) must expose optional boolean 'failFast' within <= 1280B budget`,
       );
+      const quickOutlineTool = tools.find((t) => t.name === "quick_outline")!;
+      assert.match(quickOutlineTool.description, /5-8/);
+      assert.doesNotMatch(quickOutlineTool.description, /10-20/);
+      assert.deepEqual(
+        (quickOutlineTool.inputSchema as { properties?: Record<string, unknown> }).properties?.mode,
+        { type: "string", enum: ["outline", "skeleton"] },
+        `quick_outline (${mode} mode) must expose mode enum within <= 1280B budget`,
+      );
+      const readSlicesTool = tools.find((t) => t.name === "read_slices")!;
+      assert.match(readSlicesTool.description, /5-8/);
+      assert.doesNotMatch(readSlicesTool.description, /10-20/);
     }
   });
 
@@ -1760,6 +1771,10 @@ describe("MCP Stdio Server end-to-end", () => {
   it("terminates active detached run_checks child process groups on SIGTERM and documents failFast in rules/AGENTS.md", async () => {
     const agentsMd = await fs.readFile(path.resolve(process.cwd(), "rules", "AGENTS.md"), "utf8");
     assert.match(agentsMd, /- `run_checks`:[^\n]*failFast\?: boolean/);
+    assert.match(agentsMd, /- `quick_outline`:[^\n]*mode\?: "outline"\|"skeleton"/);
+    assert.match(agentsMd, /- `read_slices`:[^\n]*symbols\?: string\[\]/);
+    assert.match(agentsMd, /5–8 medium\/large/);
+    assert.doesNotMatch(agentsMd, /10[-–]20/);
 
     if (process.platform === "win32") return;
 
@@ -1816,6 +1831,63 @@ describe("MCP Stdio Server end-to-end", () => {
       assert.equal(markerExists, false, "Detached child process group survived MCP server SIGTERM");
     } finally {
       await fs.rm(sigDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports quick_outline mode='skeleton' over MCP stdio and keeps standard + minimal schemas <= 1280B", async () => {
+    const MAX_TOOL_SCHEMA_BYTES = 1280;
+    for (const compat of ["standard", "minimal"] as const) {
+      const res = await sendMessagesToServer(
+        [
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-03-26",
+              capabilities: {},
+              clientInfo: { name: "test", version: "1.0.0" },
+            },
+          }) + "\n",
+          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) + "\n",
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: {
+              name: "quick_outline",
+              arguments: { cwd: tmpDir, paths: ["demo.ts"], mode: "skeleton" },
+            },
+          }) + "\n",
+        ],
+        {},
+        [`--schema-compat=${compat}`],
+      );
+      assert.equal(res.code, 0, res.stderr);
+      assert.equal(res.stderr, "");
+      const lines = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
+      const tools = lines.find((l) => l.id === 2)?.result?.tools as Array<{
+        name: string;
+        description: string;
+        inputSchema: { properties?: Record<string, unknown> };
+      }>;
+      for (const name of ["quick_outline", "read_slices"]) {
+        const t = tools.find((tool) => tool.name === name)!;
+        const bytes = Buffer.byteLength(JSON.stringify(t), "utf8");
+        assert.ok(
+          bytes <= MAX_TOOL_SCHEMA_BYTES,
+          `${name} (${compat}) is ${bytes}B > ${MAX_TOOL_SCHEMA_BYTES}B`,
+        );
+      }
+      const qo = tools.find((tool) => tool.name === "quick_outline")!;
+      assert.deepEqual(qo.inputSchema.properties?.mode, {
+        type: "string",
+        enum: ["outline", "skeleton"],
+      });
+      const callText = lines.find((l) => l.id === 3)?.result?.content?.[0]?.text ?? "";
+      assert.match(callText, /^## Skeleton: demo\.ts/);
+      assert.match(callText, /export function greet\(name: string\) \{ \.\.\. \} \/\/ L1-L3/);
+      assert.doesNotMatch(callText, /hello \$\{name\}/);
     }
   });
 });

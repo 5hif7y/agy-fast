@@ -1093,4 +1093,91 @@ describe("agy-fast --cli direct runner", () => {
       true,
     );
   });
+
+  it("supports --skeleton and --mode outline|skeleton on outline subcommand while preserving slice --symbol", async () => {
+    const skelCliDir = path.join(tmpDir, "skeleton-cli");
+    await fs.mkdir(skelCliDir, { recursive: true });
+    await fs.writeFile(
+      path.join(skelCliDir, "demo.ts"),
+      [
+        'import path from "node:path";',
+        "",
+        "export class Greeter {",
+        "  greet(name: string): string {",
+        "    const secretBody = path.basename(name);",
+        "    return `hi ${secretBody}`;",
+        "  }",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const helpRes = await runCliSubprocess(["--help"], { cwd: skelCliDir });
+    assert.equal(helpRes.code, 0);
+    assert.match(helpRes.stdout, /--skeleton/);
+    assert.match(helpRes.stdout, /--mode outline\|skeleton/);
+    assert.match(helpRes.stdout, /--symbol <path::sym>/);
+
+    // 1. --skeleton shorthand
+    const skelFlag = await runCliSubprocess(["outline", "--skeleton", "demo.ts"], {
+      cwd: skelCliDir,
+    });
+    assert.equal(skelFlag.code, 0, skelFlag.stderr);
+    assert.match(skelFlag.stdout, /^## Skeleton: demo\.ts/);
+    assert.match(skelFlag.stdout, /export class Greeter \{/);
+    assert.match(skelFlag.stdout, /greet\(name: string\): string \{ \.\.\. \} \/\/ L4-L7/);
+    assert.doesNotMatch(skelFlag.stdout, /secretBody/);
+
+    // 2. --mode skeleton and --mode=outline (case-insensitive)
+    const modeSkel = await runCliSubprocess(["outline", "--mode", "SKELETON", "demo.ts"], {
+      cwd: skelCliDir,
+    });
+    assert.equal(modeSkel.code, 0, modeSkel.stderr);
+    assert.match(modeSkel.stdout, /^## Skeleton: demo\.ts/);
+
+    const modeOutline = await runCliSubprocess(["outline", "--mode=outline", "demo.ts"], {
+      cwd: skelCliDir,
+    });
+    assert.equal(modeOutline.code, 0, modeOutline.stderr);
+    assert.match(modeOutline.stdout, /^## Outline: demo\.ts/);
+    assert.match(modeOutline.stdout, /\[class\] Greeter/);
+
+    // 3. --skeleton overrides JSON input mode cleanly
+    const jsonOverride = await runCliSubprocess(
+      ["outline", "--skeleton", "--json", JSON.stringify({ paths: ["demo.ts"], mode: "outline" })],
+      { cwd: skelCliDir },
+    );
+    assert.equal(jsonOverride.code, 0, jsonOverride.stderr);
+    assert.match(jsonOverride.stdout, /^## Skeleton: demo\.ts/);
+
+    // 4. Invalid --mode rejects cleanly
+    const badMode = await runCliSubprocess(["outline", "--mode", "bogus", "demo.ts"], {
+      cwd: skelCliDir,
+    });
+    assert.equal(badMode.code, 1);
+    assert.match(badMode.stderr, /Invalid --mode: bogus \(expected outline or skeleton\)/);
+
+    // 5. All-error skeleton exits 1; partial success exits 0
+    const allErrSkel = await runCliSubprocess(["outline", "--skeleton", "missing.ts"], {
+      cwd: skelCliDir,
+    });
+    assert.equal(allErrSkel.code, 1);
+    assert.match(allErrSkel.stdout, /^## Skeleton: missing\.ts\nERROR:/);
+
+    const partialSkel = await runCliSubprocess(
+      ["outline", "--skeleton", "demo.ts", "missing.ts"],
+      { cwd: skelCliDir },
+    );
+    assert.equal(partialSkel.code, 0, partialSkel.stderr);
+    assert.match(partialSkel.stdout, /## Skeleton: demo\.ts/);
+    assert.match(partialSkel.stdout, /## Skeleton: missing\.ts\nERROR:/);
+
+    // 6. #105 slice --symbol remains intact
+    const symSlice = await runCliSubprocess(["slice", "--symbol", "demo.ts::Greeter.greet"], {
+      cwd: skelCliDir,
+    });
+    assert.equal(symSlice.code, 0, symSlice.stderr);
+    assert.match(symSlice.stdout, /--- \[method\] Greeter\.greet L4-L7/);
+    assert.match(symSlice.stdout, /secretBody/);
+  });
 });

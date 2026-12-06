@@ -255,7 +255,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 - **可選內聯 `verify`**：寫入檔案後直接執行建置/型別檢查/測試指令，自動過濾 Pino/Bunyan info JSON 與 Maven 尾註噪聲，保留核心報錯根因。
 
 ### 3. `quick_outline` — 極簡多語言符號大綱擷取
-- **扁平參數，單次最多 40 個檔案** *（推薦 10–20 個/批）*：僅需傳入扁平 `paths: string[]` 即可擷取起止行號，覆蓋 **TypeScript / JavaScript** *（含 Fastify/Express 路由與測試塊）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript（`.gd`）**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown** 與 **JSON / YAML**，搭配並行呼叫的內建 `read_file` 使用。*（零依賴正規表達式/詞法啟發式索引，非完整 AST/LSP；遇到複雜巨集或動態語法可能漏符號，定位為快速導覽索引，修改關鍵耦合程式碼請搭配 `read_file` 完整閱讀上下文。）*
+- **扁平參數，單次最多 40 個檔案** *（中大檔案推薦 5–8 個/批；小檔案或 `mode: "skeleton"` 可適當放大）*：僅需傳入扁平 `paths: string[]`（可選 `mode: "outline" | "skeleton"` 僅擷取簽章骨架）即可擷取起止行號，覆蓋 **TypeScript / JavaScript** *（含 Fastify/Express 路由與測試塊）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript（`.gd`）**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown** 與 **JSON / YAML**，搭配並行呼叫的內建 `read_file` 使用。*（零依賴正規表達式/詞法啟發式索引，非完整 AST/LSP；遇到複雜巨集或動態語法可能漏符號，定位為快速導覽索引，修改關鍵耦合程式碼請搭配 `read_file` 完整閱讀上下文。）*
 
 ### 4. `read_slices` — 符號大綱 + 精確行段切片
 - **大綱與小切片合一**：支援同等 15 種格式符號大綱（支援單檔案廣度優先水填充分配），並可在同一次請求中順帶讀取少量小行段（總輸出維持 `≤8.8 KB` UTF-8 上限）；大段正文讀取自動引導至並行內建 `read_file`。
