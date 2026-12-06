@@ -274,7 +274,14 @@ function extractPrecedingDoc(
     ) {
       openIdx--;
     }
-    if (openIdx < minIdx || !lines[openIdx]!.includes("/*")) return [];
+    if (openIdx < minIdx) return [];
+    const openTrim = lines[openIdx]!.trim();
+    if (!openTrim.startsWith("/*")) return [];
+    if (openIdx === prevIdx) {
+      if (openTrim.indexOf("*/") !== openTrim.length - 2) return [];
+    } else if (openTrim.includes("*/")) {
+      return [];
+    }
     if (prevIdx - openIdx + 1 <= 2) return lines.slice(openIdx, prevIdx + 1);
     const ind = /^[ \t]*/.exec(lines[startIdx]!)?.[0] ?? "";
     const summary: string[] = [];
@@ -508,6 +515,119 @@ function buildTypeSkeletonBlock(
   };
 }
 
+const CLASS_FIELD_MODIFIERS = new Set([
+  "public",
+  "private",
+  "protected",
+  "internal",
+  "static",
+  "readonly",
+  "final",
+  "volatile",
+  "const",
+  "override",
+  "declare",
+  "abstract",
+  "lateinit",
+  "val",
+  "var",
+]);
+
+function isPythonClassFieldLine(t: string): boolean {
+  if (t.length === 0 || t.length > 300) return false;
+  if (/^(?:pass|return|raise|if|for|while|with|try|except|else|elif|assert)\b/.test(t)) {
+    return false;
+  }
+  let eqIdx = -1;
+  for (let i = 0; i < t.length; i++) {
+    if (
+      t[i] === "=" &&
+      t[i - 1] !== "=" &&
+      t[i - 1] !== "!" &&
+      t[i - 1] !== "<" &&
+      t[i - 1] !== ">" &&
+      t[i + 1] !== "="
+    ) {
+      eqIdx = i;
+      break;
+    }
+  }
+  const lhs = eqIdx >= 0 ? t.slice(0, eqIdx).trimEnd() : t;
+  if (!lhs) return false;
+  const colonIdx = lhs.indexOf(":");
+  if (colonIdx >= 0 && !lhs.slice(colonIdx + 1).trim()) return false;
+  const ident = colonIdx >= 0 ? lhs.slice(0, colonIdx).trimEnd() : lhs;
+  return /^[A-Za-z_]\w*$/.test(ident);
+}
+
+function isClassMemberFieldLine(t: string): boolean {
+  if (t.length === 0 || t.length > 300) return false;
+  const core = t.endsWith(";") ? t.slice(0, -1).trimEnd() : t;
+  if (!core) return false;
+
+  // Locate first single `=` assignment (excluding ==, !=, <=, >=, =>)
+  let eqIdx = -1;
+  for (let i = 0; i < core.length; i++) {
+    if (
+      core[i] === "=" &&
+      core[i - 1] !== "=" &&
+      core[i - 1] !== "!" &&
+      core[i - 1] !== "<" &&
+      core[i - 1] !== ">" &&
+      core[i + 1] !== "=" &&
+      core[i + 1] !== ">"
+    ) {
+      eqIdx = i;
+      break;
+    }
+  }
+
+  let lhs = core;
+  if (eqIdx >= 0) {
+    if (!core.slice(eqIdx + 1).trim()) return false;
+    lhs = core.slice(0, eqIdx).trimEnd();
+    if (!lhs) return false;
+  }
+
+  // Split optional `: Type` annotation on first single `:` (preserving C++ `::`)
+  let colonIdx = -1;
+  for (let i = 0; i < lhs.length; i++) {
+    if (lhs[i] === ":" && lhs[i - 1] !== ":" && lhs[i + 1] !== ":") {
+      colonIdx = i;
+      break;
+    }
+  }
+
+  let declHead = lhs;
+  if (colonIdx >= 0) {
+    const typeAnn = lhs.slice(colonIdx + 1).trim();
+    if (!typeAnn || typeAnn.includes("=")) return false;
+    declHead = lhs.slice(0, colonIdx).trimEnd();
+    if (!declHead) return false;
+  }
+
+  // Strip leading field modifiers in a single linear pass (no regex backtracking)
+  let pos = 0;
+  while (pos < declHead.length) {
+    let wordEnd = pos;
+    while (wordEnd < declHead.length && /[a-z]/.test(declHead[wordEnd]!)) {
+      wordEnd++;
+    }
+    if (wordEnd === pos || wordEnd >= declHead.length) break;
+    const sep = declHead[wordEnd]!;
+    if (sep !== " " && sep !== "\t") break;
+    const word = declHead.slice(pos, wordEnd);
+    if (!CLASS_FIELD_MODIFIERS.has(word)) break;
+    pos = wordEnd;
+    while (pos < declHead.length && (declHead[pos] === " " || declHead[pos] === "\t")) {
+      pos++;
+    }
+  }
+
+  const rest = declHead.slice(pos);
+  return /^[A-Za-z_#$][\w:<>,[\]?*& ]*$/.test(rest);
+}
+
 function scanClassMemberFields(
   lines: string[],
   headerEndLine: number,
@@ -526,15 +646,13 @@ function scanClassMemberFields(
       if (inChild(ln)) continue;
       const raw = lines[ln - 1]!;
       const t = raw.trim();
-      if (!t || t.startsWith("#") || t.startsWith('"""') || t.startsWith("'''")) continue;
+      if (!t || t.length > 300 || t.startsWith("#") || t.startsWith('"""') || t.startsWith("'''")) {
+        continue;
+      }
       const ind = (/^[ \t]*/.exec(raw)?.[0] ?? "").replace(/\t/g, "    ").length;
       if (ind <= classIndent) continue;
       if (memberInd === -1) memberInd = ind;
-      if (
-        ind === memberInd &&
-        /^[A-Za-z_]\w*\s*(?::[^=]+)?(?:=.*)?$/.test(t) &&
-        !/^(?:pass|return|raise|if|for|while|with|try|except|else|elif|assert)\b/.test(t)
-      ) {
+      if (ind === memberInd && isPythonClassFieldLine(t)) {
         fields.push({ line: ln, text: capSkeletonLine(raw) });
       }
     }
@@ -566,7 +684,14 @@ function scanClassMemberFields(
     depth = Math.max(0, depth + scan.open - scan.close);
     if (skip || scan.open > scan.close) continue;
     const t = raw.trim();
-    if (!t || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*") || t.includes("(")) {
+    if (
+      !t ||
+      t.length > 300 ||
+      t.startsWith("//") ||
+      t.startsWith("/*") ||
+      t.startsWith("*") ||
+      t.includes("(")
+    ) {
       continue;
     }
     if (
@@ -576,11 +701,7 @@ function scanClassMemberFields(
     ) {
       continue;
     }
-    if (
-      /^(?:(?:public|private|protected|internal|static|readonly|final|volatile|const|override|declare|abstract|lateinit|val|var)\s+)*[A-Za-z_#$][\w:<>,[\]?*& ]*(?::[^=]+)?(?:\s*=\s*.+)?;?$/.test(
-        t,
-      )
-    ) {
+    if (isClassMemberFieldLine(t)) {
       fields.push({ line: ln, text: capSkeletonLine(raw) });
     }
   }
@@ -722,7 +843,9 @@ function findConstRhsDelimiter(line: string): { kind: "{" | "["; idx: number } |
     } else {
       if (ch === "(") paren++;
       else if (ch === ")") paren = Math.max(0, paren - 1);
-      else if (paren === 0 && (ch === "{" || ch === "[")) {
+      else if (ch === "<") angle++;
+      else if (ch === ">" && prev !== "=" && angle > 0) angle--;
+      else if (paren === 0 && angle === 0 && (ch === "{" || ch === "[")) {
         return { kind: ch, idx: k };
       }
     }

@@ -3594,6 +3594,77 @@ describe("read_slices", () => {
     assert.doesNotMatch(skel, /const hidden = x \* 2/);
   });
 
+  it("avoids ReDoS in class field scanning, preserves generic RHS const calls, and ignores trailing inline block comments as docs", () => {
+    // (a) Pathological long field-like line with repeated modifiers/spaces must stay linear (< 50 ms)
+    const adversarial = [
+      "export class Adversarial {",
+      `  ${"public ".repeat(1000)}a${" ".repeat(1000)}=`,
+      `  ${"public ".repeat(35)}b${" ".repeat(35)}=`,
+      "  private readonly ok: number = 1;",
+      "  run(): void {",
+      "    return;",
+      "  }",
+      "}",
+    ].join("\n");
+    const t0 = performance.now();
+    const advSkel = extractSkeleton("src/adversarial.ts", adversarial);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 50, `Expected linear skeleton scan (< 50ms), took ${elapsedMs.toFixed(2)}ms`);
+    assert.match(advSkel, /export class Adversarial \{/);
+    assert.match(advSkel, /private readonly ok: number = 1;/);
+    assert.match(advSkel, /run\(\): void \{ \.\.\. \}/);
+
+    // (b) Generic call on RHS of exported const must NOT collapse inside `<{ a: number }>`
+    const genericConstSrc = [
+      "export const FOO = makeConfig<{ a: number }>({",
+      "  a: 1,",
+      "});",
+      "",
+      "export const CASTED = <Record<string, number>>{",
+      "  b: 2,",
+      "};",
+    ].join("\n");
+    const genericSkel = extractSkeleton("src/generic-const.ts", genericConstSrc);
+    assert.match(genericSkel, /export const FOO = makeConfig<\{ a: number \}>\(\{ \.\.\. \/\/ L1-L3/);
+    assert.doesNotMatch(genericSkel, /makeConfig<\s*\{ \.\.\. \}/);
+    assert.match(genericSkel, /export const CASTED = <Record<string, number>> \{ \.\.\. \} \/\/ L5-L7/);
+
+    // (c) Code lines with trailing `/* ... */` comments must NOT be attached as preceding docs
+    const trailingCommentSrc = [
+      "const unrelated = 1; /* trailing comment */",
+      "export function targetOne(): number {",
+      "  return 1;",
+      "}",
+      "",
+      "const alsoUnrelated = 2; /* trailing multiline",
+      " * still trailing */",
+      "export function targetTwo(): number {",
+      "  return 2;",
+      "}",
+      "",
+      "/* leading */ const middleCode = 3; /* trailing */",
+      "export function targetThree(): number {",
+      "  return 3;",
+      "}",
+      "",
+      "/** Genuine JSDoc comment. */",
+      "export function targetFour(): number {",
+      "  return 4;",
+      "}",
+    ].join("\n");
+    const docSkel = extractSkeleton("src/docs.ts", trailingCommentSrc);
+    assert.doesNotMatch(docSkel, /const unrelated/);
+    assert.doesNotMatch(docSkel, /const alsoUnrelated/);
+    assert.doesNotMatch(docSkel, /const middleCode/);
+    assert.match(docSkel, /export function targetOne\(\): number \{ \.\.\. \} \/\/ L2-L4/);
+    assert.match(docSkel, /export function targetTwo\(\): number \{ \.\.\. \} \/\/ L8-L10/);
+    assert.match(docSkel, /export function targetThree\(\): number \{ \.\.\. \} \/\/ L13-L15/);
+    assert.match(
+      docSkel,
+      /\/\*\* Genuine JSDoc comment\. \*\/\nexport function targetFour\(\): number \{ \.\.\. \} \/\/ L18-L20/,
+    );
+  });
+
   it("degrades a single huge class or interface gracefully under tight maxChars instead of emitting 0 signatures (Audit fix #3)", async () => {
     const hugeDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-huge-skel-"));
     try {
