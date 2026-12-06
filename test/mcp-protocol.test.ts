@@ -2689,6 +2689,36 @@ describe("MCP Stdio Server end-to-end", () => {
     }
   });
 
+  it("separates whole-file <=800-line reads from ranged read_file guidance in rules/AGENTS.md (#152)", async () => {
+    const agentsMd = await fs.readFile(path.resolve(process.cwd(), "rules", "AGENTS.md"), "utf8");
+
+    // 1. Unknown <=800-line files must have their own whole-file row without <=200 slicing
+    const wholeFileRow = agentsMd
+      .split(/\r?\n/)
+      .find((line) => line.startsWith("| `1–2` unknown files `<=800` lines |"));
+    assert.ok(wholeFileRow, "Expected dedicated routing row for 1–2 unknown files <=800 lines");
+    assert.match(wholeFileRow, /whole file; omit `StartLine`\/`EndLine`/);
+    assert.doesNotMatch(wholeFileRow, /<=200/);
+
+    // 2. Known ranges / >800-line contiguous reads must be in a separate row with pinpoint vs contiguous guidance
+    const rangedRow = agentsMd
+      .split(/\r?\n/)
+      .find((line) => line.startsWith("| Known ranges") && line.includes("`>800`-line"));
+    assert.ok(rangedRow, "Expected dedicated routing row for known ranges and >800-line sections");
+    assert.match(rangedRow, /`<=200` pinpoint/);
+    assert.match(rangedRow, /`400–800` contiguous/);
+
+    // 3. Rule 2 and Rule 6 must not tell agents/subagents to slice <=800-line files to <=200 lines
+    assert.match(agentsMd, /use parallel `read_file` \(whole if `<=800` lines, ranged otherwise\)/);
+    const rule6Line = agentsMd.split(/\r?\n/).find((line) => line.startsWith("6. "));
+    assert.ok(rule6Line, "Expected Rule 6 subagent & swarm worker brief line");
+    assert.doesNotMatch(rule6Line, /parallel ranged `read_file` \(`<=200` lines\)/);
+    assert.match(
+      rule6Line,
+      /parallel `read_file` \(whole if `<=800` lines; `<=200` pinpoint \/ `400–800` contiguous\)/,
+    );
+  });
+
   it("supports quick_outline mode='skeleton' over MCP stdio and keeps standard + minimal schemas <= 1280B", async () => {
     const MAX_TOOL_SCHEMA_BYTES = 1280;
     for (const compat of ["standard", "minimal"] as const) {
