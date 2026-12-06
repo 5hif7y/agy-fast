@@ -1217,7 +1217,7 @@ describe("run_checks", () => {
           },
           {
             name: "verbose-fail",
-            command: `${nodeBin} -e "for (let i = 0; i < 80; i++) console.error('FAIL_LOG_LINE_' + i + '_' + 'y'.repeat(20)); process.exit(1)"`,
+            command: `${nodeBin} -e "for (let i = 0; i < 80; i++) console.error('FAIL_LOG_LINE_' + i + '_' + 'y'.repeat(20)); process.exitCode = 1"`,
           },
         ],
       });
@@ -1632,7 +1632,7 @@ describe("run_checks", () => {
         [
           "for (let i = 0; i < 60; i++) console.log('build log line ' + i + ' ' + 'x'.repeat(25));",
           'console.error("CRITICAL_FAILFAST_ERR_LINE");',
-          "process.exit(1);",
+          "process.exitCode = 1;",
         ].join("\n"),
         "utf8",
       );
@@ -1689,7 +1689,7 @@ describe("run_checks", () => {
       const bigFailScript = path.join(tmpDir, "big-fail.mjs");
       await fs.writeFile(
         bigFailScript,
-        'for (let i = 0; i < 160; i++) console.error(`BIG_FAIL_LINE_${String(i).padStart(3, "0")}: ${"z".repeat(45)}`); process.exit(1);\n',
+        'for (let i = 0; i < 160; i++) console.error(`BIG_FAIL_LINE_${String(i).padStart(3, "0")}: ${"z".repeat(45)}`); process.exitCode = 1;\n',
         "utf8",
       );
       const longArg = "x".repeat(900);
@@ -1912,7 +1912,7 @@ describe("run_checks", () => {
         process.platform === "win32"
           ? `${nodeBin} -e "const payload = '${"z".repeat(1600)}'; console.error('LONG_SCRIPT_ERR'); process.exit(1);"`
           : `${nodeBin} -e "\nconst payload = '${"z".repeat(1600)}';\nconsole.error('LONG_SCRIPT_ERR');\nprocess.exit(1);\n"`;
-      const siblingFailCmd = `${nodeBin} -e "console.error('SIBLING_HEAD_MARKER'); for (let i = 0; i < 18; i++) console.error('SIBLING_LINE_' + i + '_' + 'k'.repeat(40)); console.error('SIBLING_TAIL_MARKER'); process.exit(1);"`;
+      const siblingFailCmd = `${nodeBin} -e "console.error('SIBLING_HEAD_MARKER'); for (let i = 0; i < 18; i++) console.error('SIBLING_LINE_' + i + '_' + 'k'.repeat(40)); console.error('SIBLING_TAIL_MARKER'); process.exitCode = 1;"`;
 
       const failRes = await runChecks({
         outputMode: "compact",

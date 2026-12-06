@@ -4659,7 +4659,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   const rows = [];
   if (enabled.has("quick_outline")) {
     rows.push(
-      "| Map symbol/section line ranges in unknown large files (>800 lines, or >=3 >300-line files; max 40) | `quick_outline` | Avoids blind full-file reads |",
+      "| Map symbol/section line ranges in unknown large files (>800 lines, or >=3 >300-line files; prefer 5–8 medium/large, more for small/`skeleton`, max 40) | `quick_outline` | `mode: \"skeleton\"` for signatures/APIs without bodies |",
     );
   }
   if (enabled.has("read_slices")) {
@@ -4669,7 +4669,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("batch_search")) {
     rows.push(
-      "| Run >=2 text/regex/glob/fuzzy/read-only git queries (even across repos) | `batch_search` | `pattern` always required; `contextLines` 0..10 |",
+      "| Run >=2 text/regex/symbol/related/glob/fuzzy/read-only git queries (even across repos) | `batch_search` | `pattern` required; `enclosing: true` over high `contextLines` (0..20) |",
     );
   }
   if (enabled.has("apply_edits")) {
@@ -4679,7 +4679,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("run_checks")) {
     rows.push(
-      "| Run >=2 independent non-interactive shell commands concurrently | `run_checks` | Default `compact`; shared 150s budget |",
+      "| Run >=2 independent non-interactive shell commands concurrently | `run_checks` | Default `compact`; optional `failFast`; shared 150s budget |",
     );
   }
 
@@ -4688,17 +4688,17 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   ];
   if (enabled.has("quick_outline")) {
     bullets.push(
-      "- **Outline before reading**: For unknown files >800 lines (or >=3 >300-line files), run `quick_outline` first to map exact line ranges, then fetch targeted ranges.",
+      "- **Outline before reading**: For unknown files >800 lines (or >=3 >300-line files), run `quick_outline` first (prefer 5–8 medium/large files, more for small/`skeleton`, max 40; use `mode: \"skeleton\"` for signatures/APIs without bodies), then fetch targeted ranges.",
     );
   }
   if (enabled.has("read_slices")) {
     bullets.push(
-      "- **Use `read_slices` for targeted small ranges**: Prefer `lineRanges: ['path:start-end,s2-e2']` for <=150 total lines (max 30 slices/lineRanges, max 40 outlines); for larger reads, use native ranged file reads instead of bulk-slicing >150 lines (8.8 KB inline cap).",
+      "- **Use `read_slices` for targeted small ranges**: Prefer `lineRanges: ['path:start-end,s2-e2']` (or `symbols: ['path::sym1,Cls.m']`) for <=150 total lines (max 30 symbols/slices/lineRanges; outlines prefer 5–8 medium/large, max 40); for larger reads, use native ranged file reads instead of bulk-slicing >150 lines (8.8 KB inline cap).",
     );
   }
   if (enabled.has("batch_search")) {
     bullets.push(
-      "- **Batch searches & respect schema bounds**: Pack multiple queries into one `batch_search` using per-query `path`; `pattern` is always required (e.g., `\"*\"` for `glob`), glob uses `*`/`{a,b}` (no `|`), `contextLines` is `0..10`, and for large `git diff`/`git show` run `--stat` or path-scoped diffs first.",
+      "- **Batch searches & respect schema bounds**: Pack multiple queries into one `batch_search` using per-query `path` (`symbol` for def-first lookup, `related` for imports/tests/co-change, `enclosing: true` over high `contextLines`); `pattern` is always required (e.g., `\"*\"` for `glob`), glob uses `*`/`{a,b}` (no `|`), `contextLines` is `0..20`, and for large `git diff`/`git show` run `--stat` or path-scoped diffs first.",
     );
   }
   if (enabled.has("apply_edits")) {
@@ -4708,7 +4708,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("run_checks")) {
     bullets.push(
-      "- **Use `run_checks` for >=2 commands**: Keep single lightweight commands in the native shell (or use `run_checks` when 1 command emits >10 KB noisy logs); default to `outputMode: \"compact\"` (use `\"full\"` only when passing stdout is needed) and stay within the shared `150`s MCP budget.",
+      "- **Use `run_checks` for >=2 commands**: Keep single lightweight commands in the native shell (or use `run_checks` when 1 command emits >10 KB noisy logs); default to `outputMode: \"compact\"` (use `\"full\"` only when passing stdout is needed), use `failFast: true` when you want to stop on the first failure, and stay within the shared `150`s MCP budget.",
     );
   }
   if (enabled.has("batch_search") || enabled.has("apply_edits") || enabled.has("run_checks")) {

@@ -690,9 +690,14 @@ describe("MCP Stdio Server end-to-end", () => {
       assert.equal(batchRes.code, 0);
       assert.equal(batchRes.stderr, "");
       const bLines = batchRes.stdout.trim().split("\n").map((l) => JSON.parse(l));
-      assert.ok(Array.isArray(bLines[0]) && bLines[0][0]?.id === 1);
-      assert.equal(bLines[1]?.method, "roots/list");
-      const bCall4 = bLines.find((l) => !Array.isArray(l) && l.id === 4);
+      const bInitIdx = bLines.findIndex((l) => Array.isArray(l) && l.length === 1 && l[0]?.id === 1);
+      assert.notEqual(bInitIdx, -1);
+      const bRootsLines = bLines.filter((l) => !Array.isArray(l) && l.method === "roots/list");
+      assert.equal(bRootsLines.length, 1);
+      const bRootsIdx = bLines.findIndex((l) => !Array.isArray(l) && l.method === "roots/list");
+      const bCall4Idx = bLines.findIndex((l) => !Array.isArray(l) && l.id === 4);
+      assert.ok(bRootsIdx > bInitIdx && bRootsIdx < bCall4Idx);
+      const bCall4 = bLines[bCall4Idx];
       assert.equal(bCall4?.result?.isError, false);
       assert.match(bCall4?.result?.content?.[0]?.text ?? "", /greet/);
       const bCall5 = bLines.find((l) => !Array.isArray(l) && l.id === 5);
