@@ -245,7 +245,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 > **標準 MCP 宿主（Codex、Claude Code 等）：** 透過 `npx -y agy-fast mcp`（或 `node <外掛目錄>/scripts/install.mjs mcp`）自助掛載同一服務，並透過 `npx -y agy-fast mcp-config --rules` 輸出宿主無關的路由規則（或參見「快速開始」中的獨立 MCP 小節）——無需手動接線 `dist/mcp-server.mjs`——並可選傳 `--tools`（工具子集）與/或 `--schema-compat=minimal`（配合嚴格 JSON Schema 子集宿主；執行階段驗證不受影響）。
 
 ### 1. `batch_search` — 並行程式碼檢索、模糊路徑與唯讀 Git 查詢
-- **單次最多 20 條混合查詢**：支援 `text`、`regex`、`glob`、`fuzzy` 與唯讀 `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`），並支援按條傳入 `path` 跨目錄/跨儲存庫查詢。
+- **單次最多 20 條混合查詢**：支援 `text`、`regex`、`glob`、`fuzzy` 與唯讀 `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`ls-tree`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`、`grep`、`rev-list`、`cat-file`），並支援按條傳入 `path` 跨目錄/跨儲存庫查詢。
 - **精細控制**：支援 `fileType`（如 `typescript`、`python`、`gdscript`）與 `glob` 過濾、`outputMode`（`content` | `files_with_matches` | `count`）、跨行匹配 `multiline: true`（此時 `count` 統計各檔案的匹配次數）、`type: "fuzzy"` 忽略大小寫模糊路徑查詢以及 `glob` 的 `sortBy: "mtime"` 最新修改優先排序。
 - **高容錯與內聯防磁碟溢寫**：優先呼叫 `rg`（缺失自動回退 Node.js），對常見 `glob` 誤傳（正則 `|` 與裸關鍵詞）自動修正並恢復，預設維持 `≤8.8 KB` UTF-8 內聯上限。
 

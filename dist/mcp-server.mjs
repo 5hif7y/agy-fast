@@ -13522,7 +13522,10 @@ var READONLY_GIT_SUBCOMMANDS = /* @__PURE__ */ new Set([
   "shortlog",
   "describe",
   "tag",
-  "remote"
+  "remote",
+  "grep",
+  "rev-list",
+  "cat-file"
 ]);
 var FORBIDDEN_GIT_GLOBAL_FLAGS = /* @__PURE__ */ new Set([
   "-c",
@@ -13601,6 +13604,15 @@ var ALLOWED_TAG_VALUE_FLAGS = /* @__PURE__ */ new Set([
 ]);
 var ALLOWED_TAG_SHORT_CHARS = /* @__PURE__ */ new Set(["l", "i"]);
 var ALLOWED_REMOTE_SUBCOMMANDS = /* @__PURE__ */ new Set(["show", "get-url"]);
+var GREP_SHORT_VALUE_CHARS = /* @__PURE__ */ new Set(["e", "f"]);
+var ALLOWED_CAT_FILE_SHORT_FLAGS = /* @__PURE__ */ new Set(["-t", "-s", "-p", "-e"]);
+var ALLOWED_CAT_FILE_LONG_FLAGS = /* @__PURE__ */ new Set([
+  "--allow-unknown-type",
+  "--use-mailmap",
+  "--no-use-mailmap",
+  "--mailmap",
+  "--no-mailmap"
+]);
 function tokenizeArgs(input) {
   const tokens = [];
   let current = "";
@@ -13671,7 +13683,8 @@ function validateReadonlyGitArgs(pattern) {
       );
     }
     const flagName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
-    if (FORBIDDEN_GIT_GLOBAL_FLAGS.has(flagName) || arg.startsWith("--output=") || flagName === "--ext" || flagName.startsWith("--ext-") || flagName.startsWith("--textc") || arg.startsWith("-c") && arg.length > 2) {
+    const isGrepCountShortFlag = subcmd === "grep" && arg.startsWith("-c") && !arg.includes("=");
+    if (!isGrepCountShortFlag && (FORBIDDEN_GIT_GLOBAL_FLAGS.has(flagName) || arg.startsWith("--output=") || flagName === "--ext" || flagName.startsWith("--ext-") || flagName.startsWith("--textc") || arg.startsWith("-c") && arg.length > 2)) {
       throw new Error(`Flag '${arg}' is not allowed in read-only git query`);
     }
   }
@@ -13843,6 +13856,62 @@ function validateReadonlyGitArgs(pattern) {
         throw new Error(
           `Remote target '${arg}' must be a configured remote name, not a URL or path`
         );
+      }
+    }
+  } else if (subcmd === "grep") {
+    let expectValue = false;
+    for (const arg of rest) {
+      if (expectValue) {
+        expectValue = false;
+        continue;
+      }
+      if (arg === "--") {
+        break;
+      }
+      if (arg.startsWith("--")) {
+        const eqIdx = arg.indexOf("=");
+        const flagName = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
+        if (flagName.startsWith("--op") || flagName.startsWith("--no-ind")) {
+          throw new Error(`Flag '${arg}' is not allowed in read-only git grep query`);
+        }
+      } else if (arg.startsWith("-") && arg.length > 1) {
+        const chars = arg.slice(1);
+        for (let i = 0; i < chars.length; i++) {
+          const ch = chars[i];
+          if (ch === "O") {
+            throw new Error(`Flag '${arg}' is not allowed in read-only git grep query`);
+          }
+          if (GREP_SHORT_VALUE_CHARS.has(ch)) {
+            if (i === chars.length - 1) {
+              expectValue = true;
+            }
+            break;
+          }
+        }
+      }
+    }
+  } else if (subcmd === "rev-list") {
+    for (const arg of rest) {
+      if (arg === "--") {
+        break;
+      }
+      if (arg.startsWith("--")) {
+        const eqIdx = arg.indexOf("=");
+        const flagName = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
+        if (flagName.startsWith("--std")) {
+          throw new Error(`Flag '${arg}' is not allowed in read-only git rev-list query`);
+        }
+      }
+    }
+  } else if (subcmd === "cat-file") {
+    for (const arg of rest) {
+      if (arg === "--") {
+        break;
+      }
+      if (arg.startsWith("-")) {
+        if (!ALLOWED_CAT_FILE_SHORT_FLAGS.has(arg) && !ALLOWED_CAT_FILE_LONG_FLAGS.has(arg)) {
+          throw new Error(`Flag '${arg}' is not allowed in read-only git cat-file query`);
+        }
       }
     }
   }
@@ -15096,9 +15165,9 @@ function hardenGitExecArgs(validatedArgs) {
   const subcmd = validatedArgs[1];
   const rest = validatedArgs.slice(2);
   let subArgs = rest;
-  if (subcmd === "diff" || subcmd === "log" || subcmd === "show") {
+  if (subcmd === "diff" || subcmd === "log" || subcmd === "show" || subcmd === "rev-list") {
     subArgs = ["--no-ext-diff", "--no-textconv", ...rest];
-  } else if (subcmd === "blame") {
+  } else if (subcmd === "blame" || subcmd === "grep") {
     subArgs = ["--no-textconv", ...rest];
   } else if (subcmd === "remote") {
     const remoteSubIdx = rest.findIndex((a) => !a.startsWith("-"));
@@ -15151,6 +15220,8 @@ function hardenGitExecArgs(validatedArgs) {
     "gpg.ssh.program=false",
     "-c",
     "gpg.x509.program=false",
+    "-c",
+    "grep.fallbackToNoIndex=false",
     "--no-pager",
     ...subcmd ? [subcmd, ...subArgs] : subArgs
   ];
@@ -15175,6 +15246,9 @@ async function runGitQuery(query, searchRoot, budget) {
     throw new Error("git query timed out");
   }
   if (res.exitCode !== 0) {
+    if (gitArgs[1] === "grep" && res.exitCode === 1 && !res.stderr.trim() && !res.stdout.trim()) {
+      return "(no matches)";
+    }
     const msg = (res.stderr || res.stdout).trim();
     throw new Error(msg || `git exited with code ${res.exitCode}`);
   }
