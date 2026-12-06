@@ -247,7 +247,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 > **標準 MCP ホスト（Codex、Claude Code など）：** `npx -y agy-fast mcp`（または `node <plugin-dir>/scripts/install.mjs mcp`）で同じサーバーをマウントし、`npx -y agy-fast mcp-config --rules` でホストに依存しないルーティングルールを表示します（またはクイックスタートのスタンドアロン MCP の節を参照）。`dist/mcp-server.mjs` を手作業で配線する必要はありません。任意で `--tools`（ツールのサブセット）や `--schema-compat=minimal`（厳格な JSON Schema サブセットホスト向け。ランタイム検証は不変）を渡せます。
 
 ### 1. `batch_search` — コード・パス・読み取り専用 Git 検索の並行実行
-- **1回の呼び出しで最大20件の混在クエリ：** `text`、`regex`、`glob`、`fuzzy`、読み取り専用の `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`）。クエリごとの `path` によるリポジトリ横断の検索も含みます。
+- **1回の呼び出しで最大20件の混在クエリ：** `text`、`regex`、`glob`、`fuzzy`、読み取り専用の `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`ls-tree`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`、`grep`、`rev-list`、`cat-file`）。クエリごとの `path` によるリポジトリ横断の検索も含みます。
 - **精密な制御：** `fileType`（例：`typescript`、`python`、`gdscript`）や `glob` でフィルタ、`outputMode`（`content` | `files_with_matches` | `count`）の切り替え、行をまたぐ `multiline: true` の有効化（`count` はファイルごとの出現回数を報告）、大文字小文字を区別しないパス照合のための `type: "fuzzy"`、`glob` クエリで新しい順に結果を得る `sortBy: "mtime"` の指定ができます。
 - **堅牢でインライン安全：** `rg` がインストールされていればそれを使い、自動的に Node.js にフォールバックします。LLM がよくする `glob` の間違い（`|` による選択肢や裸のキーワード）を自動復旧し、`≤8.8 KB` の UTF-8 上限を強制します。
 

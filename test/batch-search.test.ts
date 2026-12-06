@@ -420,6 +420,135 @@ describe("batch_search", () => {
       "get-url",
       "origin",
     ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -n export HEAD -- src/"), [
+      "--no-pager",
+      "grep",
+      "-n",
+      "export",
+      "HEAD",
+      "--",
+      "src/",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -c export HEAD"), [
+      "--no-pager",
+      "grep",
+      "-c",
+      "export",
+      "HEAD",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -cn export HEAD"), [
+      "--no-pager",
+      "grep",
+      "-cn",
+      "export",
+      "HEAD",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -ci export HEAD"), [
+      "--no-pager",
+      "grep",
+      "-ci",
+      "export",
+      "HEAD",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -cl export HEAD"), [
+      "--no-pager",
+      "grep",
+      "-cl",
+      "export",
+      "HEAD",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -e -O HEAD"), [
+      "--no-pager",
+      "grep",
+      "-e",
+      "-O",
+      "HEAD",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -neFOO HEAD"), [
+      "--no-pager",
+      "grep",
+      "-neFOO",
+      "HEAD",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -A 2 foo"), [
+      "--no-pager",
+      "grep",
+      "-A",
+      "2",
+      "foo",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -A2 foo"), [
+      "--no-pager",
+      "grep",
+      "-A2",
+      "foo",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -C 3 foo"), [
+      "--no-pager",
+      "grep",
+      "-C",
+      "3",
+      "foo",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -m 5 foo"), [
+      "--no-pager",
+      "grep",
+      "-m",
+      "5",
+      "foo",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -cm5 foo"), [
+      "--no-pager",
+      "grep",
+      "-cm5",
+      "foo",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -cA2 foo"), [
+      "--no-pager",
+      "grep",
+      "-cA2",
+      "foo",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -m -1 foo"), [
+      "--no-pager",
+      "grep",
+      "-m",
+      "-1",
+      "foo",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep --context 2 foo"), [
+      "--no-pager",
+      "grep",
+      "--context",
+      "2",
+      "foo",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("grep -e -0xf HEAD"), [
+      "--no-pager",
+      "grep",
+      "-e",
+      "-0xf",
+      "HEAD",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("rev-list --count HEAD"), [
+      "--no-pager",
+      "rev-list",
+      "--count",
+      "HEAD",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("cat-file -p HEAD:src/api/routes.ts"), [
+      "--no-pager",
+      "cat-file",
+      "-p",
+      "HEAD:src/api/routes.ts",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("cat-file --mailmap -p HEAD"), [
+      "--no-pager",
+      "cat-file",
+      "--mailmap",
+      "-p",
+      "HEAD",
+    ]);
   });
 
   it("rejects mutating git subcommands, bypass flags, and combined short flags", () => {
@@ -463,8 +592,54 @@ describe("batch_search", () => {
       "diff --output=/tmp/leak",
       "diff -c core.pager=sh",
       "diff -ccore.pager=sh",
+      "log -cfoo=bar",
       "log --ext-diff",
       "-c core.fsmonitor=evil status",
+      "-c core.fsmonitor=evil grep foo",
+      "grep -cOless foo",
+      "grep -ccore.pager=sh foo",
+      "grep -Oless foo",
+      "grep -nO foo",
+      "grep -C -Oless foo",
+      "grep -COless foo",
+      "grep -A -Osh foo",
+      "grep -A --open-files-in-pager=sh foo",
+      "grep -m0xf --open-files-in-pager=sh foo",
+      "grep -A0xe -Osh foo",
+      "grep -cm0xf -Osh foo",
+      "grep -B0xf --no-index foo",
+      "grep -m -0xf --open-files-in-pager=sh foo",
+      "grep --max-count -0xf --open-files-in-pager=sh foo",
+      "grep --max-c -0xf --open-files-in-pager=sh foo",
+      "grep --max-depth -0xf --open-files-in-pager=sh foo",
+      "grep -m -f --open-files-in-pager=sh foo",
+      "grep -m -e --open-files-in-pager=sh foo",
+      "grep --context -Oless foo",
+      "grep -e -- -Oless",
+      "grep --open-files-in-pager=sh foo",
+      "grep --op foo",
+      "grep --no-index foo",
+      "grep --no-ind foo",
+      "grep --textconv foo",
+      "grep --ext-grep foo",
+      "rev-list --stdin HEAD",
+      "cat-file --t HEAD:doc.txt",
+      "cat-file --p=doc.txt --t HEAD",
+      "cat-file --textconv HEAD:doc.txt",
+      "cat-file --te HEAD:doc.txt",
+      "cat-file --filters HEAD:doc.txt",
+      "cat-file --fi HEAD:doc.txt",
+      "cat-file --f HEAD:doc.txt",
+      "cat-file --path=doc.txt -p HEAD",
+      "cat-file --batch",
+      "cat-file --ba",
+      "cat-file --batch-check",
+      "cat-file --batch-all-objects",
+      "cat-file -Z",
+      "cat-file --buffer",
+      "cat-file --follow-symlinks",
+      "cat-file -pt HEAD",
+      "cat-file --mailmap=foo -p HEAD",
       'log "unterminated',
     ];
     for (const cmd of blocked) {
@@ -3199,6 +3374,92 @@ describe("batch_search", () => {
     } finally {
       await fs.rm(relDir, { recursive: true, force: true });
       await fs.rm(nonGitDir, { recursive: true, force: true });
+    }
+  });
+
+  it("executes read-only git grep, rev-list, and cat-file safely in untrusted repos", async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-git-readonly-extra-"));
+    const repoDir = path.join(baseDir, "repo");
+    const altDir = path.join(baseDir, "alt");
+    try {
+      await fs.mkdir(repoDir, { recursive: true });
+      await fs.mkdir(altDir, { recursive: true });
+
+      execFileSync("git", ["init", "-q"], { cwd: altDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: altDir });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: altDir });
+      await fs.writeFile(path.join(altDir, "alt.txt"), "alt\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: altDir });
+      execFileSync("git", ["commit", "-q", "-m", "alt init"], { cwd: altDir });
+
+      execFileSync("git", ["init", "-q"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir });
+      await fs.writeFile(path.join(repoDir, "doc.txt"), "v1\n", "utf8");
+      await fs.writeFile(path.join(repoDir, ".gitattributes"), "*.txt diff=evil filter=evil\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+      await fs.mkdir(path.join(repoDir, ".git", "objects", "info"), { recursive: true });
+      await fs.writeFile(
+        path.join(repoDir, ".git", "objects", "info", "alternates"),
+        `${path.join(altDir, ".git", "objects").replace(/\\/g, "/")}\n`,
+        "utf8",
+      );
+
+      const markerExt = path.join(baseDir, "pwn_ext");
+      const markerTc = path.join(baseDir, "pwn_tc");
+      const markerFs = path.join(baseDir, "pwn_fs");
+      const markerGpg = path.join(baseDir, "pwn_gpg");
+      const markerFilter = path.join(baseDir, "pwn_filter");
+      const markerProc = path.join(baseDir, "pwn_proc");
+      const markerAlt = path.join(baseDir, "pwn_alt");
+      const touchCmd = (p: string) =>
+        `${JSON.stringify(process.execPath)} -e ${JSON.stringify(`require('fs').writeFileSync(${JSON.stringify(p)},'1')`)}`;
+      execFileSync("git", ["config", "diff.external", touchCmd(markerExt)], { cwd: repoDir });
+      execFileSync("git", ["config", "diff.evil.textconv", touchCmd(markerTc)], { cwd: repoDir });
+      execFileSync("git", ["config", "core.fsmonitor", touchCmd(markerFs)], { cwd: repoDir });
+      execFileSync("git", ["config", "core.alternateRefsCommand", touchCmd(markerAlt)], { cwd: repoDir });
+      execFileSync("git", ["config", "gpg.program", touchCmd(markerGpg)], { cwd: repoDir });
+      execFileSync("git", ["config", "filter.evil.smudge", touchCmd(markerFilter)], { cwd: repoDir });
+      execFileSync("git", ["config", "filter.evil.process", touchCmd(markerProc)], { cwd: repoDir });
+      execFileSync("git", ["config", "grep.fallbackToNoIndex", "true"], { cwd: repoDir });
+
+      const res = await runBatchSearch({
+        cwd: repoDir,
+        queries: [
+          { type: "git", pattern: "grep -n v1 HEAD" },
+          { type: "git", pattern: "grep -n v1" },
+          { type: "git", pattern: "grep -n nonexistent_token_xyz HEAD" },
+          { type: "git", pattern: "grep -cn v1 HEAD" },
+          { type: "git", pattern: "grep -ci V1 HEAD" },
+          { type: "git", pattern: "rev-list --count HEAD" },
+          { type: "git", pattern: "rev-list -S v1 HEAD" },
+          { type: "git", pattern: "rev-list --show-signature -n 1 HEAD" },
+          { type: "git", pattern: "rev-list --alternate-refs --count HEAD" },
+          { type: "git", pattern: "log --alternate-refs -n 1 --oneline" },
+          { type: "git", pattern: "cat-file -t HEAD" },
+          { type: "git", pattern: "cat-file -p HEAD:doc.txt" },
+        ],
+      });
+      assert.equal(res.isError, false);
+      assert.match(res.text, /## Query 1 \[git\] grep -n v1 HEAD\nHEAD:doc\.txt:1:v1/);
+      assert.match(res.text, /## Query 2 \[git\] grep -n v1\ndoc\.txt:1:v1/);
+      assert.match(res.text, /## Query 3 \[git\] grep -n nonexistent_token_xyz HEAD\n\(no matches\)/);
+      assert.match(res.text, /## Query 4 \[git\] grep -cn v1 HEAD\nHEAD:doc\.txt:1/);
+      assert.match(res.text, /## Query 5 \[git\] grep -ci V1 HEAD\nHEAD:doc\.txt:1/);
+      assert.match(res.text, /## Query 6 \[git\] rev-list --count HEAD\n1/);
+      assert.match(res.text, /## Query 9 \[git\] rev-list --alternate-refs --count HEAD\n1/);
+      assert.match(res.text, /## Query 11 \[git\] cat-file -t HEAD\ncommit/);
+      assert.match(res.text, /## Query 12 \[git\] cat-file -p HEAD:doc\.txt\nv1/);
+      assert.equal(await fs.access(markerExt).then(() => true, () => false), false);
+      assert.equal(await fs.access(markerTc).then(() => true, () => false), false);
+      assert.equal(await fs.access(markerFs).then(() => true, () => false), false);
+      assert.equal(await fs.access(markerAlt).then(() => true, () => false), false);
+      assert.equal(await fs.access(markerGpg).then(() => true, () => false), false);
+      assert.equal(await fs.access(markerFilter).then(() => true, () => false), false);
+      assert.equal(await fs.access(markerProc).then(() => true, () => false), false);
+    } finally {
+      await fs.rm(baseDir, { recursive: true, force: true });
     }
   });
 });
