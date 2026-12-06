@@ -392,6 +392,11 @@ var EAGER_MCP_TOOLS = [
   "quick_outline",
   "run_checks"
 ];
+var TOOL_PROFILES = {
+  full: ["batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks"],
+  readonly: ["batch_search", "quick_outline", "read_slices"],
+  minimal: ["batch_search", "apply_edits", "run_checks"]
+};
 function getHomeDir(env = process.env, platform = process.platform) {
   if (platform === "win32") {
     const userProfile = env.USERPROFILE?.trim();
@@ -860,7 +865,13 @@ function parseToolLoadingMode(raw) {
   if (v === "eager" || v === "lazy") return v;
   return null;
 }
-async function applyToolLoadingToMcpConfig(pluginDir, mode) {
+function parseToolProfile(raw) {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  if (v === "full" || v === "readonly" || v === "minimal") return v;
+  return null;
+}
+async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full") {
   const mcpPath = path2.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonFile(mcpPath);
   if (!cfg) return false;
@@ -873,11 +884,30 @@ async function applyToolLoadingToMcpConfig(pluginDir, mode) {
     return false;
   }
   const fastObj = fast;
+  const enabledTools = TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
+  if (Array.isArray(fastObj.args)) {
+    const cleanedArgs = [];
+    for (let i = 0; i < fastObj.args.length; i++) {
+      const arg = fastObj.args[i];
+      if (arg === "--tools") {
+        if (i + 1 < fastObj.args.length) i++;
+        continue;
+      }
+      if (typeof arg === "string" && arg.startsWith("--tools=")) {
+        continue;
+      }
+      cleanedArgs.push(arg);
+    }
+    if (profile !== "full") {
+      cleanedArgs.push("--tools", enabledTools.join(","));
+    }
+    fastObj.args = cleanedArgs;
+  }
   if (mode === "lazy") {
     delete fastObj.tools;
   } else {
     const toolsMap = {};
-    for (const tool of EAGER_MCP_TOOLS) {
+    for (const tool of enabledTools) {
       toolsMap[tool] = { eager: true };
     }
     fastObj.tools = toolsMap;
@@ -899,6 +929,9 @@ async function resolveUpdaterSettings(env = process.env) {
   const envToolLoading = parseToolLoadingMode(env.AGY_FAST_TOOL_LOADING);
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
   const toolLoading = envToolLoading ?? cfgToolLoading ?? "eager";
+  const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
+  const cfgToolProfile = parseToolProfile(cfg.toolProfile);
+  const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
   const repoUrl = env.AGY_FAST_REPO?.trim() || cfg.repoUrl?.trim() || DEFAULT_REPO_URL;
   return {
     mode,
@@ -906,7 +939,8 @@ async function resolveUpdaterSettings(env = process.env) {
     checkIntervalMs: Math.round(checkIntervalHours * 3600 * 1e3),
     channel,
     repoUrl,
-    toolLoading
+    toolLoading,
+    toolProfile
   };
 }
 async function readInstalledVersion(pluginDir) {
@@ -1666,7 +1700,11 @@ async function runPluginUpdate(opts) {
         );
       }
     } else {
-      await applyToolLoadingToMcpConfig(stagingDir, settings.toolLoading);
+      await applyToolLoadingToMcpConfig(
+        stagingDir,
+        settings.toolLoading,
+        settings.toolProfile
+      );
       await syncRuntimeFilesAtomically(stagingDir, pluginDir);
     }
     await writeUpdateState(

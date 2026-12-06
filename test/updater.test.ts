@@ -593,6 +593,47 @@ describe("auto-updater", () => {
       await fs.readFile(path.join(lazyUpdateDir, "mcp_config.json"), "utf8"),
     );
     assert.equal(updatedMcpCfg.mcpServers.fast.tools, undefined);
+
+    // 8. Persisted toolProfile: "readonly" in config.json is preserved across copied auto-updates
+    const profileUpdateDir = path.join(rootTmp, "profile-copied-plugin");
+    const profileCacheDir = path.join(rootTmp, "profile-copied-cache");
+    await copyRuntimeFixture(profileUpdateDir, "0.2.0", "release-0.2.0");
+    await fs.mkdir(profileCacheDir, { recursive: true });
+    await fs.writeFile(
+      path.join(profileCacheDir, "config.json"),
+      JSON.stringify({ toolProfile: "readonly" }),
+      "utf8",
+    );
+    const profileSettings = await resolveUpdaterSettings({
+      ...process.env,
+      AGY_FAST_CACHE_DIR: profileCacheDir,
+    });
+    assert.equal(profileSettings.toolProfile, "readonly");
+    const envOverrideSettings = await resolveUpdaterSettings({
+      ...process.env,
+      AGY_FAST_CACHE_DIR: profileCacheDir,
+      AGY_FAST_PROFILE: "minimal",
+    });
+    assert.equal(envOverrideSettings.toolProfile, "minimal");
+
+    const profileUpdRes = await runPluginUpdate({
+      pluginDir: profileUpdateDir,
+      repoUrl: originRepoUrl,
+      env: { ...process.env, AGY_FAST_CACHE_DIR: profileCacheDir },
+    });
+    assert.equal(profileUpdRes.status, "updated");
+    const updatedProfileMcpCfg = JSON.parse(
+      await fs.readFile(path.join(profileUpdateDir, "mcp_config.json"), "utf8"),
+    );
+    assert.deepEqual(updatedProfileMcpCfg.mcpServers.fast.args.slice(-2), [
+      "--tools",
+      "batch_search,quick_outline,read_slices",
+    ]);
+    assert.deepEqual(Object.keys(updatedProfileMcpCfg.mcpServers.fast.tools).sort(), [
+      "batch_search",
+      "quick_outline",
+      "read_slices",
+    ]);
   });
 
   it("blocks git option injection in repoUrl, avoids release->main error fallback, and handles verifyStagedPlugin EPIPE/stderr", async () => {

@@ -2007,6 +2007,12 @@ function parseToolLoadingMode(raw) {
   if (v === "eager" || v === "lazy") return v;
   return null;
 }
+function parseToolProfile(raw) {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  if (v === "full" || v === "readonly" || v === "minimal") return v;
+  return null;
+}
 async function resolveUpdaterSettings(env = process.env) {
   const cfg = await readUpdaterConfig(env);
   const envMode = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
@@ -2021,6 +2027,9 @@ async function resolveUpdaterSettings(env = process.env) {
   const envToolLoading = parseToolLoadingMode(env.AGY_FAST_TOOL_LOADING);
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
   const toolLoading = envToolLoading ?? cfgToolLoading ?? "eager";
+  const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
+  const cfgToolProfile = parseToolProfile(cfg.toolProfile);
+  const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
   const repoUrl = env.AGY_FAST_REPO?.trim() || cfg.repoUrl?.trim() || DEFAULT_REPO_URL;
   return {
     mode,
@@ -2028,7 +2037,8 @@ async function resolveUpdaterSettings(env = process.env) {
     checkIntervalMs: Math.round(checkIntervalHours * 3600 * 1e3),
     channel,
     repoUrl,
-    toolLoading
+    toolLoading,
+    toolProfile
   };
 }
 async function readInstalledVersion(pluginDir) {
