@@ -1220,12 +1220,17 @@ describe("MCP Stdio Server end-to-end", () => {
         }),
         realWorkspace,
       );
-      // Windows drive-relative paths (`/foo/bar`, `\foo\bar`) must NOT count as explicit absolute paths
+      // Windows drive-relative paths (`/foo/bar`, `\foo\bar`) and server-only UNC (`\\server`, `\\server\`)
+      // must NOT count as explicit absolute paths, while valid drive, UNC share, and device/extended paths do
       assert.equal(isExplicitAbsoluteOrHomePath("/foo/bar", "win32"), false);
       assert.equal(isExplicitAbsoluteOrHomePath("\\foo\\bar", "win32"), false);
+      assert.equal(isExplicitAbsoluteOrHomePath("\\\\server", "win32"), false);
+      assert.equal(isExplicitAbsoluteOrHomePath("\\\\server\\", "win32"), false);
       assert.equal(isExplicitAbsoluteOrHomePath("C:\\repo\\app.ts", "win32"), true);
       assert.equal(isExplicitAbsoluteOrHomePath("C:/repo/app.ts", "win32"), true);
       assert.equal(isExplicitAbsoluteOrHomePath("\\\\server\\share\\app.ts", "win32"), true);
+      assert.equal(isExplicitAbsoluteOrHomePath("\\\\?\\C:\\repo\\app.ts", "win32"), true);
+      assert.equal(isExplicitAbsoluteOrHomePath("\\\\.\\pipe\\test", "win32"), true);
 
       const allAbsHubRes = await runInPluginDir(
         [
@@ -2404,6 +2409,206 @@ describe("MCP Stdio Server end-to-end", () => {
       }
     } finally {
       await fs.rm(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses strict ancestors of $HOME and symlink escapes across $HOME in inferred cwd", async () => {
+    const usersRoot = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-users-root-"));
+    try {
+      const aliceHome = path.join(usersRoot, "alice");
+      const aliceRepo = path.join(aliceHome, "repo");
+      const bobHome = path.join(usersRoot, "bob");
+      const bobSecret = path.join(bobHome, "secret");
+      await fs.mkdir(aliceRepo, { recursive: true });
+      await fs.mkdir(bobSecret, { recursive: true });
+
+      const aliceFile = path.join(aliceRepo, "a.ts");
+      const bobFile = path.join(bobSecret, "b.ts");
+      const usersStray = path.join(usersRoot, "stray.ts");
+      await fs.writeFile(aliceFile, "export const alice = 1;\n", "utf8");
+      await fs.writeFile(bobFile, "export const bob = 1;\n", "utf8");
+      await fs.writeFile(usersStray, "export const usersStray = 1;\n", "utf8");
+      await fs.writeFile(path.join(usersRoot, "package.json"), '{"name":"users-decoy"}\n', "utf8");
+
+      const aliceEnv: NodeJS.ProcessEnv = { HOME: aliceHome, USERPROFILE: aliceHome };
+
+      // 1. Sibling user paths whose common ancestor is a strict ancestor of $HOME (usersRoot) MUST be rejected
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "apply_edits",
+          {
+            edits: [
+              { path: aliceFile, hunks: [] },
+              { path: bobFile, hunks: [] },
+            ],
+          },
+          process.platform,
+          aliceEnv,
+        ),
+        null,
+      );
+
+      // 2. Nonexistent child directly under strict ancestor of $HOME (or ~/../...) MUST be rejected
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "apply_edits",
+          { edits: [{ path: path.join(usersRoot, "nonexistent", "a.ts"), create: "x" }] },
+          process.platform,
+          aliceEnv,
+        ),
+        null,
+      );
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "apply_edits",
+          { edits: [{ path: "~/../nonexistent/a.ts", create: "x" }] },
+          process.platform,
+          aliceEnv,
+        ),
+        null,
+      );
+
+      // 3. batch_search `related` targeting a file directly in a strict ancestor of $HOME MUST fail closed
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "batch_search",
+          { queries: [{ type: "related", pattern: usersStray }] },
+          process.platform,
+          aliceEnv,
+        ),
+        null,
+      );
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "batch_search",
+          { queries: [{ type: "related", pattern: "~/../stray.ts" }] },
+          process.platform,
+          aliceEnv,
+        ),
+        null,
+      );
+
+      // 4. Symlink escape across $HOME (/users/alice/repo/a.ts + /users/alice/escape-link/b.ts -> /users/bob/secret)
+      //    MUST be rejected and never climb to usersRoot via canonicalized ancestor fallback
+      const escapeLink = path.join(aliceHome, "escape-link");
+      let createdEscapeLink = false;
+      try {
+        await fs.symlink(bobSecret, escapeLink, process.platform === "win32" ? "junction" : "dir");
+        createdEscapeLink = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+      }
+      if (createdEscapeLink) {
+        const linkedBobFile = path.join(escapeLink, "b.ts");
+        assert.equal(
+          inferCwdFromAllAbsoluteToolArgs(
+            "apply_edits",
+            {
+              edits: [
+                { path: aliceFile, hunks: [{ target: "alice = 1;", replacement: "alice = 2;" }] },
+                { path: linkedBobFile, hunks: [{ target: "bob = 1;", replacement: "bob = 2;" }] },
+              ],
+            },
+            process.platform,
+            aliceEnv,
+          ),
+          null,
+        );
+
+        // Live E2E check: started in aliceHome without roots/list, neither file is modified
+        const e2eRes = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+          (resolve, reject) => {
+            const child = spawn(process.execPath, [MCP_SERVER_SCRIPT], {
+              cwd: aliceHome,
+              stdio: ["pipe", "pipe", "pipe"],
+              windowsHide: true,
+              env: buildCleanServerEnv(aliceEnv),
+            });
+            let stdout = "";
+            let stderr = "";
+            const timer = setTimeout(() => {
+              child.kill("SIGKILL");
+              reject(new Error("MCP server test timed out"));
+            }, 10_000);
+            timer.unref();
+            child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+            child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+            child.on("error", (err) => {
+              clearTimeout(timer);
+              reject(err);
+            });
+            child.on("close", (code) => {
+              clearTimeout(timer);
+              resolve({ code, stdout, stderr });
+            });
+            for (const m of [
+              {
+                jsonrpc: "2.0",
+                id: 1,
+                method: "initialize",
+                params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "hub", version: "2.34.0" } },
+              },
+              { jsonrpc: "2.0", method: "notifications/initialized" },
+              {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "tools/call",
+                params: {
+                  name: "apply_edits",
+                  arguments: {
+                    edits: [
+                      { path: aliceFile, hunks: [{ target: "alice = 1;", replacement: "alice = 2;" }] },
+                      { path: linkedBobFile, hunks: [{ target: "bob = 1;", replacement: "bob = 2;" }] },
+                    ],
+                  },
+                },
+              },
+              {
+                jsonrpc: "2.0",
+                id: 3,
+                method: "tools/call",
+                params: {
+                  name: "apply_edits",
+                  arguments: {
+                    edits: [
+                      { path: aliceFile, hunks: [{ target: "alice = 1;", replacement: "alice = 2;" }] },
+                      { path: bobFile, hunks: [{ target: "bob = 1;", replacement: "bob = 2;" }] },
+                    ],
+                  },
+                },
+              },
+            ]) {
+              child.stdin.write(`${JSON.stringify(m)}\n`);
+            }
+            child.stdin.end();
+          },
+        );
+        assert.equal(e2eRes.code, 0, e2eRes.stderr);
+        const e2eLines = e2eRes.stdout
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as { id?: number; result?: { isError?: boolean; content?: Array<{ text?: string }> } });
+        for (const id of [2, 3]) {
+          const resp = e2eLines.find((l) => l.id === id);
+          assert.equal(resp?.result?.isError, true, `Expected call id=${id} to fail closed`);
+          assert.match(resp?.result?.content?.[0]?.text ?? "", /'cwd' is required/i);
+        }
+        assert.match(await fs.readFile(aliceFile, "utf8"), /alice = 1;/);
+        assert.match(await fs.readFile(bobFile, "utf8"), /bob = 1;/);
+      }
+
+      // 5. Legitimate descendant inside $HOME (like Windows CI temp dir under USERPROFILE) still succeeds
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs(
+          "apply_edits",
+          { edits: [{ path: aliceFile, hunks: [] }] },
+          process.platform,
+          aliceEnv,
+        ),
+        aliceRepo,
+      );
+    } finally {
+      await fs.rm(usersRoot, { recursive: true, force: true });
     }
   });
 

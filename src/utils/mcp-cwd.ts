@@ -10,7 +10,7 @@ function isExplicitAbsolutePath(
 ): boolean {
   if (!trimmed) return false;
   if (platform === "win32") {
-    return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\]/.test(trimmed);
+    return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\/]+\\[^\\/]+/.test(trimmed);
   }
   return path.posix.isAbsolute(trimmed);
 }
@@ -37,10 +37,27 @@ function isSameDir(
   return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
+function isSameOrWithinDir(
+  targetPath: string,
+  containerDir: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const caseInsensitive = platform === "win32" || platform === "darwin";
+  const normTarget = caseInsensitive ? targetPath.toLowerCase() : targetPath;
+  const normContainer = caseInsensitive ? containerDir.toLowerCase() : containerDir;
+  const rel = pathMod.relative(normContainer, normTarget);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel))
+  );
+}
+
 /**
  * A host that reports no MCP roots may start the server somewhere that is never a workspace:
- * the filesystem root or the user's home directory itself. Resolving an omitted or relative
- * `cwd` there writes files and runs commands outside any project, so ask for `cwd` instead.
+ * the filesystem root, the user's home directory, or a strict ancestor of the home directory
+ * (such as `/Users`, `/home`, or `C:\Users`). Resolving an omitted or relative `cwd` there
+ * writes files and runs commands outside any project, so ask for `cwd` instead.
  */
 export function detectNonWorkspaceCwd(
   env: NodeJS.ProcessEnv,
@@ -79,8 +96,12 @@ export function detectNonWorkspaceCwd(
       platform === process.platform
         ? canonicalizeDirSync(home)
         : pathMod.resolve(home);
-    if (home && isSameDir(canonCwd, canonHome, platform)) {
+    if (!home || pathMod.parse(canonHome).root === canonHome) continue;
+    if (isSameDir(canonCwd, canonHome, platform)) {
       return { dir: canonCwd, place: "the home directory" };
+    }
+    if (isSameOrWithinDir(canonHome, canonCwd, platform)) {
+      return { dir: canonCwd, place: "an ancestor of the home directory" };
     }
   }
   return null;
@@ -421,15 +442,6 @@ export function inferCwdFromAllAbsoluteToolArgs(
     const ancestor = commonAncestorPath(existingDirs, platform);
     if (ancestor && detectNonWorkspaceCwd(env, ancestor, platform) === null) {
       return ancestor;
-    }
-    if (existingDirs.length > 1 && platform === process.platform) {
-      const canonAncestor = commonAncestorPath(
-        existingDirs.map((d) => canonicalizeDirSync(d)),
-        platform,
-      );
-      if (canonAncestor && detectNonWorkspaceCwd(env, canonAncestor, platform) === null) {
-        return canonAncestor;
-      }
     }
     return null;
   }

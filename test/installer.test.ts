@@ -944,6 +944,19 @@ describe("installer", () => {
       );
       assert.match(disabledBundleOut, /ripgrep \(rg\): not found/);
 
+      const emptyPathIsolatedOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--no-acp"],
+        {
+          env: makeCleanPathEnv({
+            PATH: "",
+            AGY_FAST_IDE_ROOT: fakeIdeRoot,
+          }),
+          encoding: "utf8",
+        },
+      );
+      assert.match(emptyPathIsolatedOut, /ripgrep \(rg\): not found/);
+
       const customRgBin = path.join(modeHome, process.platform === "win32" ? "rg-14.exe" : "rg-14");
       if (process.platform === "win32") {
         await fs.copyFile(process.execPath, customRgBin);

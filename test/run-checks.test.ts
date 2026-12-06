@@ -2794,15 +2794,22 @@ describe("run_checks", () => {
         const spawned = buildSpawnEnv(mixedPosixEnv, posixPlatform);
         assert.equal(spawned.Path, "/custom/app", `POSIX (${posixPlatform}) must preserve unrelated Path key`);
         assert.equal(spawned.path, "/lower/app", `POSIX (${posixPlatform}) must preserve unrelated path key`);
-        const pathParts = (spawned.PATH ?? "").split(":");
-        assert.equal(pathParts[0], "/usr/bin");
-        assert.equal(pathParts[1], "/bin");
+        const pathStr = spawned.PATH ?? "";
         assert.ok(
-          pathParts.includes(localBin),
+          pathStr.startsWith("/usr/bin:/bin:"),
+          `POSIX (${posixPlatform}) must preserve existing PATH prefix before enrichment`,
+        );
+        const hasPathEntry = (raw: string, entry: string): boolean =>
+          raw === entry ||
+          raw.startsWith(`${entry}:`) ||
+          raw.endsWith(`:${entry}`) ||
+          raw.includes(`:${entry}:`);
+        assert.ok(
+          hasPathEntry(pathStr, localBin),
           `POSIX (${posixPlatform}) must enrich exact PATH with HOME/.local/bin`,
         );
         assert.ok(
-          !pathParts.includes("/custom/app"),
+          !hasPathEntry(pathStr, "/custom/app"),
           `POSIX (${posixPlatform}) must not fold Path into PATH`,
         );
 

@@ -2986,8 +2986,23 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     explicitRgRaw && (await isExecutableFile(explicitRgRaw))
       ? path.resolve(explicitRgRaw)
       : null;
-  const hasPathRg = !explicitRgRaw && hasCommand("rg", ["--version"]);
-  const bundledRg = !explicitRgRaw && !hasPathRg ? await findBundledRipgrep() : null;
+  const rawEnvPath = (() => {
+    if (process.platform !== "win32") return process.env.PATH ?? "";
+    const keys = Object.keys(process.env);
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const k = keys[i];
+      if (k.toUpperCase() === "PATH" && process.env[k] !== undefined) {
+        return process.env[k];
+      }
+    }
+    return "";
+  })();
+  const hasEmptyPathIsolation = rawEnvPath.trim() === "";
+  const hasPathRg = !explicitRgRaw && !hasEmptyPathIsolation && hasCommand("rg", ["--version"]);
+  const bundledRg =
+    !explicitRgRaw && !hasEmptyPathIsolation && !hasPathRg
+      ? await findBundledRipgrep()
+      : null;
   const hasRg = Boolean(explicitRg) || hasPathRg || Boolean(bundledRg);
   const hasAgy = hasCommand("agy", ["--version"]);
   const dstLstat = await lstatSafe(targetDir);

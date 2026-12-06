@@ -20129,7 +20129,7 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
 function isExplicitAbsolutePath(trimmed, platform = process.platform) {
   if (!trimmed) return false;
   if (platform === "win32") {
-    return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\]/.test(trimmed);
+    return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\/]+\\[^\\/]+/.test(trimmed);
   }
   return path12.posix.isAbsolute(trimmed);
 }
@@ -20145,6 +20145,14 @@ function isExplicitAbsoluteOrHomePath(raw, platform = process.platform) {
 function isSameDir(a, b, platform = process.platform) {
   const caseInsensitive = platform === "win32" || platform === "darwin";
   return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+function isSameOrWithinDir(targetPath, containerDir, platform = process.platform) {
+  const pathMod = platform === "win32" ? path12.win32 : path12.posix;
+  const caseInsensitive = platform === "win32" || platform === "darwin";
+  const normTarget = caseInsensitive ? targetPath.toLowerCase() : targetPath;
+  const normContainer = caseInsensitive ? containerDir.toLowerCase() : containerDir;
+  const rel = pathMod.relative(normContainer, normTarget);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel);
 }
 function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
   const pathMod = platform === "win32" ? path12.win32 : path12.posix;
@@ -20163,8 +20171,12 @@ function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
   }
   for (const home of homes) {
     const canonHome = platform === process.platform ? canonicalizeDirSync(home) : pathMod.resolve(home);
-    if (home && isSameDir(canonCwd, canonHome, platform)) {
+    if (!home || pathMod.parse(canonHome).root === canonHome) continue;
+    if (isSameDir(canonCwd, canonHome, platform)) {
       return { dir: canonCwd, place: "the home directory" };
+    }
+    if (isSameOrWithinDir(canonHome, canonCwd, platform)) {
+      return { dir: canonCwd, place: "an ancestor of the home directory" };
     }
   }
   return null;
@@ -20426,15 +20438,6 @@ function inferCwdFromAllAbsoluteToolArgs(toolName, args, platform = process.plat
     const ancestor = commonAncestorPath(existingDirs, platform);
     if (ancestor && detectNonWorkspaceCwd(env, ancestor, platform) === null) {
       return ancestor;
-    }
-    if (existingDirs.length > 1 && platform === process.platform) {
-      const canonAncestor = commonAncestorPath(
-        existingDirs.map((d) => canonicalizeDirSync(d)),
-        platform
-      );
-      if (canonAncestor && detectNonWorkspaceCwd(env, canonAncestor, platform) === null) {
-        return canonAncestor;
-      }
     }
     return null;
   }
