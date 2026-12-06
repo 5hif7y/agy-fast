@@ -3430,4 +3430,38 @@ describe("installer", () => {
       await fs.rm(spillHome, { recursive: true, force: true });
     }
   });
+
+  it("prints manual-update & auto-update opt-in hint after install only in notify mode", async () => {
+    const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-install-update-hint-"));
+    try {
+      const target = path.join(tmpHome, "plugin");
+      const env = makeIsolatedEnv(tmpHome, {
+        AGY_FAST_AUTO_UPDATE: undefined,
+      });
+
+      const defaultOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", target, "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(defaultOut, /Updates \(manual\/notify\)/);
+      assert.match(defaultOut, /config --auto-update auto/);
+
+      const autoOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", target, "--no-acp", "--auto-update", "auto"],
+        { env, encoding: "utf8" },
+      );
+      assert.doesNotMatch(autoOut, /Updates \(manual\/notify\)/);
+
+      const offOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", target, "--no-acp", "--auto-update", "off"],
+        { env, encoding: "utf8" },
+      );
+      assert.doesNotMatch(offOut, /Updates \(manual\/notify\)/);
+    } finally {
+      await fs.rm(tmpHome, { recursive: true, force: true });
+    }
+  });
 });

@@ -4349,7 +4349,7 @@ async function runInstall(opts) {
   }
 
   const checkBinShims = Boolean(shimInstallRes?.attempted);
-  const { ok } = await runDoctor(resolvedDst, opts.quiet, {
+  const { ok, report } = await runDoctor(resolvedDst, opts.quiet, {
     checkIsolated: syncIsolated,
     allowLinkedIsolated: Boolean(opts.useLink),
     binShimDir: opts.binShimDir,
@@ -4368,6 +4368,13 @@ async function runInstall(opts) {
     if (isolatedTargets.length > 0) {
       console.log(
         `  - T3 Code / ACP (${isolatedTargets.length})        : Start a new thread (or reload provider) to activate agy-fast.`,
+      );
+    }
+    const effectiveUpdateMode = report?.updater?.mode || "notify";
+    if (effectiveUpdateMode === "notify") {
+      const installedScript = path.join(resolvedDst, "scripts", "install.mjs");
+      console.log(
+        `  - Updates (manual/notify)  : Run \`node "${installedScript}" update\` to update manually, or enable auto-update with \`node "${installedScript}" config --auto-update auto\`.`,
       );
     }
   }
