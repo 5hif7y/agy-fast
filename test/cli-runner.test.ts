@@ -1586,4 +1586,206 @@ describe("agy-fast --cli direct runner", () => {
     assert.match(unknownSearchOpt.stderr, /Unknown option '--definitely-unknown' for 'batch_search'\. Valid flags:/);
     assert.doesNotMatch(unknownSearchOpt.stderr, /Use --/);
   });
+
+  it("supports --json-b64 across CLI subcommands and inline --path/--old/--new flags on --cli edit (#171)", async () => {
+    const inlineDir = path.join(tmpDir, "inline-edit-dir");
+    await fs.mkdir(inlineDir, { recursive: true });
+    const fileA = path.join(inlineDir, "alpha.ts");
+    const fileB = path.join(inlineDir, "beta.ts");
+    await fs.writeFile(
+      fileA,
+      [
+        "export const mode = 'v1';",
+        "export const dup = 1;",
+        "export const dup2 = 1;",
+        "export const removeMe = true;",
+        "export const tag = 'old';",
+        "export const tagAgain = 'old';",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await fs.writeFile(fileB, "export const bVal = 'before';\n", "utf8");
+
+    // 1. Inline single-file multi-hunk + multi-file + deletion (--new "") + --replace-all + --start-line/--end-line + --diff
+    const inlineMulti = await runCliSubprocess(
+      [
+        "edit",
+        "--diff",
+        "--path",
+        "alpha.ts",
+        "--old",
+        "mode = 'v1'",
+        "--new",
+        "mode = 'v2'",
+        "--old",
+        "dup = 1",
+        "--new",
+        "dup = 2",
+        "--start-line",
+        "2",
+        "--end-line",
+        "2",
+        "--old",
+        "\nexport const removeMe = true;",
+        "--new",
+        "",
+        "--old",
+        "'old'",
+        "--new",
+        "'new'",
+        "--replace-all",
+        "--path",
+        "beta.ts",
+        "--old=bVal = 'before'",
+        "--new=bVal = 'after'",
+      ],
+      { cwd: inlineDir },
+    );
+    assert.equal(inlineMulti.code, 0, inlineMulti.stderr);
+    assert.match(inlineMulti.stdout, /Applied edits to 2 file\(s\)/);
+    assert.match(inlineMulti.stdout, /alpha\.ts: updated \(5 matches\)/);
+    assert.match(inlineMulti.stdout, /beta\.ts: updated \(1 match\)/);
+    const updatedA = await fs.readFile(fileA, "utf8");
+    assert.match(updatedA, /mode = 'v2'/);
+    assert.match(updatedA, /dup = 2/);
+    assert.doesNotMatch(updatedA, /removeMe/);
+    assert.equal((updatedA.match(/'new'/g) ?? []).length, 2);
+    assert.equal(await fs.readFile(fileB, "utf8"), "export const bVal = 'after';\n");
+
+    // 2. Repeated --path merges into one edit entry and supports --dry-run + --verify
+    const dryRes = await runCliSubprocess(
+      [
+        "edit",
+        "--dry-run",
+        "--path",
+        "beta.ts",
+        "--old",
+        "'after'",
+        "--new",
+        "'dry'",
+        "--path",
+        "beta.ts",
+        "--old",
+        "export const",
+        "--new",
+        "export let",
+      ],
+      { cwd: inlineDir },
+    );
+    assert.equal(dryRes.code, 0, dryRes.stderr);
+    assert.match(dryRes.stdout, /Dry run validated 1 file\(s\) \(0 files modified\)/);
+    assert.equal(await fs.readFile(fileB, "utf8"), "export const bVal = 'after';\n");
+
+    const verifyPass = await runCliSubprocess(
+      [
+        "edit",
+        "--path",
+        "beta.ts",
+        "--old",
+        "'after'",
+        "--new",
+        "'verified'",
+        "--verify",
+        `${JSON.stringify(process.execPath)} -e "console.log('INLINE_VERIFY_OK')"`,
+      ],
+      { cwd: inlineDir },
+    );
+    assert.equal(verifyPass.code, 0, verifyPass.stderr);
+    assert.match(verifyPass.stdout, /Verify \[PASS/);
+
+    // 3. --json-b64 (standard, URL-safe without padding, multiline CJK) works on edit and search
+    const b64EditPayload = JSON.stringify({
+      edits: [
+        {
+          path: "beta.ts",
+          hunks: [{ target: "'verified'", replacement: "'b64中文\n\"ok\"'" }],
+        },
+      ],
+    });
+    const b64UrlNoPad = Buffer.from(b64EditPayload, "utf8")
+      .toString("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    const b64EditRes = await runCliSubprocess(["edit", "--json-b64", b64UrlNoPad], {
+      cwd: inlineDir,
+    });
+    assert.equal(b64EditRes.code, 0, b64EditRes.stderr);
+    assert.equal(await fs.readFile(fileB, "utf8"), "export const bVal = 'b64中文\n\"ok\"';\n");
+
+    const b64SearchPayload = Buffer.from(
+      JSON.stringify({ queries: [{ type: "text", pattern: "bVal", path: "beta.ts" }] }),
+      "utf8",
+    ).toString("base64");
+    const b64SearchRes = await runCliSubprocess(["search", `--json-b64=${b64SearchPayload}`], {
+      cwd: inlineDir,
+    });
+    assert.equal(b64SearchRes.code, 0, b64SearchRes.stderr);
+    assert.match(b64SearchRes.stdout, /beta\.ts\n\s+1: export const bVal/);
+
+    // 4. Backwards compatibility: --file <edits.json> still works as --from-file alias
+    const compatFile = path.join(inlineDir, "compat-edits.json");
+    await fs.writeFile(
+      compatFile,
+      JSON.stringify({ edits: [{ path: "beta.ts", hunks: [{ target: "export const", replacement: "export /*c*/ const" }] }] }),
+      "utf8",
+    );
+    const compatRes = await runCliSubprocess(["edit", "--file", "compat-edits.json"], {
+      cwd: inlineDir,
+    });
+    assert.equal(compatRes.code, 0, compatRes.stderr);
+    assert.match(await fs.readFile(fileB, "utf8"), /export \/\*c\*\/ const/);
+
+    // 5. --help documents inline --path/--old/--new and --json-b64
+    const helpOut = await runCliSubprocess(["edit", "--help"], { cwd: inlineDir });
+    assert.equal(helpOut.code, 0);
+    assert.match(helpOut.stdout, /--json-b64 <base64>/);
+    assert.match(helpOut.stdout, /--path <file> --old <target> --new <replacement>/);
+
+    // 6. Validation errors for malformed --json-b64, incomplete inline flags, and conflicts
+    const errCases: Array<[string[], RegExp]> = [
+      [["edit", "--json-b64", "   "], /cannot be empty/],
+      [["edit", "--json-b64", "not*valid!b64"], /Invalid base64 payload/],
+      [
+        ["edit", "--json-b64", Buffer.from([0xff, 0xfe, 0x7b, 0x00]).toString("base64")],
+        /encoded as UTF-16 LE/,
+      ],
+      [
+        ["edit", "--json-b64", Buffer.from([0x80, 0x81]).toString("base64")],
+        /Invalid UTF-8 bytes/,
+      ],
+      [
+        ["edit", "--json-b64", b64UrlNoPad, "--json", "{}"],
+        /Cannot combine '--json', '--file'\/'--from-file', and '--stdin'/,
+      ],
+      [
+        ["edit", "--json-b64", b64UrlNoPad, "--path", "beta.ts", "--old", "a", "--new", "b"],
+        /Cannot combine JSON input/,
+      ],
+      [["edit", "--old", "a", "--new", "b"], /'--old' requires a preceding '--path <file>'/],
+      [["edit", "--path", "beta.ts"], /requires at least one '--old <target> --new <replacement>'/],
+      [["edit", "--path", "beta.ts", "--old", "a"], /'--old' requires a matching '--new <replacement>'/],
+      [["edit", "--new", "b"], /'--new' must follow '--old <target>'/],
+      [["edit", "--path", "beta.ts", "--replace-all"], /'--replace-all' requires an active '--old <target>'/],
+      [["edit", "--replacement", "x"], /Use --new <replacement> after --old <target>/],
+      [["edit", "stray.ts", "--path", "beta.ts", "--old", "a", "--new", "b"], /Unexpected positional argument 'stray\.ts'/],
+    ];
+    for (const [args, pattern] of errCases) {
+      const res = await runCliSubprocess(args, { cwd: inlineDir });
+      assert.equal(res.code, 1, `Expected exit 1 for: ${args.join(" ")}`);
+      assert.match(res.stderr, pattern, `Unexpected stderr for ${args.join(" ")}: ${res.stderr}`);
+    }
+
+    // 7. In-process --json-b64 > 2 MiB cap check (avoids OS argv length limits)
+    const bigErr = new PassThrough();
+    let bigErrText = "";
+    bigErr.on("data", (d) => (bigErrText += d.toString("utf8")));
+    const bigCode = await runAgyFastCli(
+      ["edit", "--json-b64", "A".repeat(2_800_000)],
+      { cwd: inlineDir, stdin: Object.assign(new PassThrough(), { isTTY: true }), stdout: new PassThrough(), stderr: bigErr },
+    );
+    assert.equal(bigCode, 1);
+    assert.match(bigErrText, /exceeds 2097152 bytes/);
+  });
 });
