@@ -704,6 +704,24 @@ rl.on("line", (line) => {
       if (prevTools === undefined) delete process.env.AGY_FAST_TOOLS;
       else process.env.AGY_FAST_TOOLS = prevTools;
     }
+
+    // 5. verifyStagedPlugin strips mixed/lowercase agy_fast_tools variants too (Windows env case-insensitivity)
+    const savedToolsEntries = Object.entries(process.env).filter(
+      ([k]) => k.toUpperCase() === "AGY_FAST_TOOLS",
+    );
+    for (const [k] of savedToolsEntries) delete process.env[k];
+    process.env.agy_fast_tools = "batch_search,quick_outline,run_checks";
+    try {
+      const lowerAmbientCheck = await verifyStagedPlugin(ambientStage);
+      assert.equal(lowerAmbientCheck.ok, true, lowerAmbientCheck.reason);
+    } finally {
+      for (const k of Object.keys(process.env)) {
+        if (k.toUpperCase() === "AGY_FAST_TOOLS") delete process.env[k];
+      }
+      for (const [k, v] of savedToolsEntries) {
+        if (v !== undefined) process.env[k] = v;
+      }
+    }
   });
 
   it("hardens GitHub API fallbacks (no release->main downgrade on error, sanitized html_url, cross-platform home dir)", async () => {
@@ -1667,6 +1685,87 @@ rl.on("line", (line) => {
     assert.equal(requireMissing.status, "error");
     assert.match(requireMissing.message, /AGY_FAST_REQUIRE_CHECKSUMS=1/);
     assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
+
+    // AGY_FAST_REQUIRE_CHECKSUMS=1 and opts.checksumsText also enforce on channel: "main" and untagged release fallback
+    const untaggedBare = path.join(rootTmp, "hijack-untagged-origin.git");
+    const untaggedWork = path.join(rootTmp, "hijack-untagged-work");
+    await fs.mkdir(untaggedBare, { recursive: true });
+    await fs.mkdir(untaggedWork, { recursive: true });
+    git(untaggedBare, ["init", "--bare"]);
+    const untaggedRepoUrl = pathToFileURL(untaggedBare).href;
+
+    git(untaggedWork, ["init", "-b", "main"]);
+    git(untaggedWork, ["config", "user.email", "test@example.com"]);
+    git(untaggedWork, ["config", "user.name", "Test"]);
+    git(untaggedWork, ["remote", "add", "origin", untaggedRepoUrl]);
+    await copyRuntimeFixture(untaggedWork, "0.5.0", "untagged-0.5.0");
+    git(untaggedWork, ["add", "."]);
+    git(untaggedWork, ["commit", "-m", "main without tags"]);
+    git(untaggedWork, ["push", "origin", "main"]);
+    const untaggedCommit = git(untaggedWork, ["rev-parse", "HEAD"]).trim();
+
+    const untaggedHome = path.join(rootTmp, "hijack-untagged-home");
+    const untaggedPlugin = path.join(untaggedHome, ".gemini", "config", "plugins", "agy-fast");
+    await copyRuntimeFixture(untaggedPlugin, "0.2.0", "installed-0.2.0");
+    const untaggedEnv: NodeJS.ProcessEnv = {
+      ...hijackEnv,
+      HOME: untaggedHome,
+      USERPROFILE: untaggedHome,
+      AGY_FAST_CACHE_DIR: path.join(untaggedHome, ".gemini", "cache", "agy-fast"),
+      AGY_FAST_REPO: untaggedRepoUrl,
+    };
+
+    const untaggedMainSumLines = ["# agy-fast release checksums", `# commit: ${untaggedCommit}`];
+    for (const rel of UPDATER_RUNTIME_FILES) {
+      const digest = crypto
+        .createHash("sha256")
+        .update(await fs.readFile(path.join(untaggedWork, rel)))
+        .digest("hex");
+      untaggedMainSumLines.push(`${digest}  ${rel}`);
+    }
+    const mainValidSums = `${untaggedMainSumLines.join("\n")}\n`;
+    const mainTamperedSums = mainValidSums.replace(
+      /^[0-9a-f]{64}  dist\/mcp-server\.mjs$/m,
+      `${"0".repeat(64)}  dist/mcp-server.mjs`,
+    );
+
+    const requireMain = await runPluginUpdate({
+      pluginDir: untaggedPlugin,
+      channel: "main",
+      env: { ...untaggedEnv, AGY_FAST_REQUIRE_CHECKSUMS: "1" },
+    });
+    assert.equal(requireMain.status, "error");
+    assert.match(requireMain.message, /AGY_FAST_REQUIRE_CHECKSUMS=1/);
+    assert.equal(await readInstalledVersion(untaggedPlugin), "0.2.0");
+
+    const requireUntaggedRelease = await runPluginUpdate({
+      pluginDir: untaggedPlugin,
+      channel: "release",
+      env: { ...untaggedEnv, AGY_FAST_REQUIRE_CHECKSUMS: "1" },
+    });
+    assert.equal(requireUntaggedRelease.status, "error");
+    assert.match(requireUntaggedRelease.message, /AGY_FAST_REQUIRE_CHECKSUMS=1/);
+    assert.equal(await readInstalledVersion(untaggedPlugin), "0.2.0");
+
+    const mainTampered = await runPluginUpdate({
+      pluginDir: untaggedPlugin,
+      channel: "main",
+      env: untaggedEnv,
+      checksumsText: mainTamperedSums,
+    });
+    assert.equal(mainTampered.status, "error");
+    assert.match(mainTampered.message, /checksum mismatch/i);
+    assert.equal(await readInstalledVersion(untaggedPlugin), "0.2.0");
+
+    const mainVerified = await runPluginUpdate({
+      pluginDir: untaggedPlugin,
+      channel: "main",
+      env: untaggedEnv,
+      checksumsText: mainValidSums,
+    });
+    assert.equal(mainVerified.status, "updated");
+    assert.equal(mainVerified.checksumVerified, true);
+    assert.equal(await readInstalledVersion(untaggedPlugin), "0.5.0");
 
     // Valid checksums pass end-to-end even when host git config sets core.autocrlf=true (Windows default)
     const crlfHome = path.join(rootTmp, "hijack-valid-home");

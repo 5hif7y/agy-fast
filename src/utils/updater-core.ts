@@ -1369,7 +1369,13 @@ export async function verifyStagedPlugin(stagingDir: string): Promise<{
   // Live MCP handshake smoke test on staged bundle before replacing live files
   const mcpPath = path.join(stagingDir, "dist", "mcp-server.mjs");
   const cleanMcpEnv = { ...process.env };
-  delete cleanMcpEnv.AGY_FAST_TOOLS;
+  if (process.platform === "win32") {
+    for (const key of Object.keys(cleanMcpEnv)) {
+      if (key.toUpperCase() === "AGY_FAST_TOOLS") delete cleanMcpEnv[key];
+    }
+  } else {
+    delete cleanMcpEnv.AGY_FAST_TOOLS;
+  }
   const smokeOk = await new Promise<boolean>((resolve) => {
     const child = spawn(process.execPath, [mcpPath], {
       stdio: ["pipe", "pipe", "ignore"],
@@ -1823,10 +1829,15 @@ export async function runPluginUpdate(
 
     let checksumVerified = false;
     const requireChecksums = isChecksumsRequired(env);
-    if (remote.version !== null) {
-      let checksumsText: string | null = null;
-      if (typeof opts.checksumsText === "string") {
-        checksumsText = opts.checksumsText;
+    let checksumsText: string | null =
+      typeof opts.checksumsText === "string" ? opts.checksumsText : null;
+    if (checksumsText === null) {
+      if (remote.version === null) {
+        if (requireChecksums) {
+          throw new Error(
+            `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1), but ref '${remote.ref}' has no release tag or SHA256SUMS.txt asset.`,
+          );
+        }
       } else if (extractGithubSlug(safeRepoUrl)) {
         const assetRes = await fetchReleaseChecksumsAsset({
           repoUrl: safeRepoUrl,
@@ -1848,19 +1859,19 @@ export async function runPluginUpdate(
           `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1), but update source '${safeRepoUrl}' does not publish GitHub release checksums.`,
         );
       }
+    }
 
-      if (checksumsText !== null) {
-        const sumCheck = await verifyStagedChecksums(stagingDir, checksumsText, {
-          tag: remote.ref,
-          commitSha: effectiveCommitSha,
-        });
-        if (!sumCheck.ok) {
-          throw new Error(
-            `Security check failed: ${sumCheck.reason || "SHA256SUMS.txt verification failed"}`,
-          );
-        }
-        checksumVerified = true;
+    if (checksumsText !== null) {
+      const sumCheck = await verifyStagedChecksums(stagingDir, checksumsText, {
+        ...(remote.version !== null ? { tag: remote.ref } : {}),
+        commitSha: effectiveCommitSha,
+      });
+      if (!sumCheck.ok) {
+        throw new Error(
+          `Security check failed: ${sumCheck.reason || "SHA256SUMS.txt verification failed"}`,
+        );
       }
+      checksumVerified = true;
     }
 
     const stagedCheck = await verifyStagedPlugin(stagingDir);
