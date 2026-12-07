@@ -10,13 +10,16 @@ import {
   analyzeTranscriptSessions,
   classifySessionKind,
   collectTranscriptFiles,
+  evaluateBenchmarkDiagnostics,
   filterStepsByTime,
   formatCompareMarkdown,
+  formatDiagnosticsMarkdown,
   formatMetricsMarkdown,
   formatUsageSplitMarkdown,
   loadSessionsFromFiles,
   parseTranscriptJsonl,
   parseTranscriptJsonlFile,
+  type BenchmarkMetrics,
   type SkippedTranscriptFile,
   type TranscriptStep,
 } from "../src/benchmark-core.js";
@@ -3677,5 +3680,173 @@ describe("benchmark analyzer & CLI", () => {
       await fs.chmod(lockedSubDir, 0o755).catch(() => {});
       await fs.chmod(lockedFile, 0o644).catch(() => {});
     }
+  });
+
+  it("evaluates dual-condition volume+rate actionable diagnostics without false-positive alerts (#171, Refs #169)", () => {
+    const base: BenchmarkMetrics = analyzeTranscriptSessions([]);
+
+    // 1. Converged healthy high-volume slice (20/137 = 14.6%) emits 0 warnings; low-volume (2/2 = 100%) emits 0 warnings
+    assert.deepEqual(
+      evaluateBenchmarkDiagnostics({
+        ...base,
+        sessions: 10,
+        editFileCalls: 137,
+        redundantSameTurnEditFileCalls: 20,
+      }),
+      [],
+    );
+    assert.deepEqual(
+      evaluateBenchmarkDiagnostics({
+        ...base,
+        sessions: 2,
+        editFileCalls: 2,
+        redundantSameTurnEditFileCalls: 2,
+      }),
+      [],
+    );
+    // Boundary hit: 3/12 (25.0%) triggers redundant-edit-file
+    const editHit = evaluateBenchmarkDiagnostics({
+      ...base,
+      sessions: 5,
+      editFileCalls: 12,
+      redundantSameTurnEditFileCalls: 3,
+    });
+    assert.deepEqual(editHit.map((d) => d.code), ["redundant-edit-file"]);
+
+    // 2. run_checks readonly-info full-mode calls never trigger build-test overuse warning
+    assert.deepEqual(
+      evaluateBenchmarkDiagnostics({
+        ...base,
+        sessions: 5,
+        agyFastToolCalls: { ...base.agyFastToolCalls, run_checks: 10 },
+        runChecksFullModeCalls: 10,
+        runChecksFullModeReadonlyCalls: 10,
+        runChecksFullModeBuildTestCalls: 0,
+      }),
+      [],
+    );
+    // 4/10 build-test full-mode + 5/10 single-command triggers both run_checks warnings
+    const rcHit = evaluateBenchmarkDiagnostics({
+      ...base,
+      sessions: 5,
+      agyFastToolCalls: { ...base.agyFastToolCalls, run_checks: 10 },
+      runChecksFullModeCalls: 4,
+      runChecksFullModeBuildTestCalls: 4,
+      runChecksSingleCommandCalls: 5,
+    });
+    assert.deepEqual(
+      rcHit.map((d) => d.code),
+      ["run-checks-full-overuse", "run-checks-single-cmd"],
+    );
+
+    // 3. Swarm coverage dual-condition boundary: 2 sessions (1/2 = 50% and 0/2) stay quiet; 1/3 triggers; 2/3 stays quiet
+    assert.deepEqual(
+      evaluateBenchmarkDiagnostics({
+        ...base,
+        swarmWorkerSessions: 2,
+        swarmWorkerSessionsWithAgyFast: 0,
+      }),
+      [],
+    );
+    assert.deepEqual(
+      evaluateBenchmarkDiagnostics({
+        ...base,
+        swarmWorkerSessions: 3,
+        swarmWorkerSessionsWithAgyFast: 2,
+      }),
+      [],
+    );
+    const swarmHit = evaluateBenchmarkDiagnostics({
+      ...base,
+      swarmWorkerSessions: 3,
+      swarmWorkerSessionsWithAgyFast: 1,
+    });
+    assert.deepEqual(swarmHit.map((d) => d.code), ["swarm-low-coverage"]);
+
+    // 4. Markdown formatters omit Actionable Diagnostics when healthy and render it only when triggered
+    const healthyMd = formatMetricsMarkdown({ ...base, sessions: 1, editFileCalls: 10, redundantSameTurnEditFileCalls: 1 });
+    assert.doesNotMatch(healthyMd, /## Actionable Diagnostics/);
+    assert.equal(formatDiagnosticsMarkdown([]), "");
+
+    const noisyMetrics: BenchmarkMetrics = {
+      ...base,
+      sessions: 5,
+      editFileCalls: 12,
+      redundantSameTurnEditFileCalls: 3,
+      swarmWorkerSessions: 4,
+      swarmWorkerSessionsWithAgyFast: 1,
+    };
+    const noisyMd = formatMetricsMarkdown(noisyMetrics);
+    assert.match(noisyMd, /## Actionable Diagnostics/);
+    assert.match(noisyMd, /- \[warn\] Redundant same-turn edit_file calls: 3\/12 \(25\.0%\)/);
+    assert.match(noisyMd, /- \[warn\] Swarm worker agy-fast coverage is 1\/4 \(25\.0%\)/);
+
+    const healthySplitMd = formatUsageSplitMarkdown({
+      overall: {
+        ...base,
+        sessions: 6,
+        editFileCalls: 12,
+        redundantSameTurnEditFileCalls: 3,
+        swarmWorkerSessions: 4,
+        swarmWorkerSessionsWithAgyFast: 3,
+      },
+      withAgyFast: {
+        ...base,
+        sessions: 4,
+        editFileCalls: 10,
+        redundantSameTurnEditFileCalls: 1,
+        swarmWorkerSessions: 3,
+        swarmWorkerSessionsWithAgyFast: 3,
+      },
+      withoutAgyFast: {
+        ...base,
+        sessions: 2,
+        editFileCalls: 2,
+        redundantSameTurnEditFileCalls: 2,
+        swarmWorkerSessions: 1,
+        swarmWorkerSessionsWithAgyFast: 0,
+      },
+    });
+    assert.doesNotMatch(healthySplitMd, /## Actionable Diagnostics/);
+
+    // In real usage splits, withAgyFast always has 100% swarm coverage inside its own bucket;
+    // swarm-low-coverage must evaluate against `overall` while tool hygiene evaluates on `withAgyFast`.
+    const realisticLowSwarmSplitMd = formatUsageSplitMarkdown({
+      overall: {
+        ...base,
+        sessions: 5,
+        editFileCalls: 10,
+        redundantSameTurnEditFileCalls: 1,
+        swarmWorkerSessions: 4,
+        swarmWorkerSessionsWithAgyFast: 1,
+      },
+      withAgyFast: {
+        ...base,
+        sessions: 2,
+        editFileCalls: 10,
+        redundantSameTurnEditFileCalls: 1,
+        swarmWorkerSessions: 1,
+        swarmWorkerSessionsWithAgyFast: 1,
+      },
+      withoutAgyFast: {
+        ...base,
+        sessions: 3,
+        swarmWorkerSessions: 3,
+        swarmWorkerSessionsWithAgyFast: 0,
+      },
+    });
+    assert.match(realisticLowSwarmSplitMd, /## Actionable Diagnostics/);
+    assert.match(
+      realisticLowSwarmSplitMd,
+      /- \[warn\] Swarm worker agy-fast coverage is 1\/4 \(25\.0%\)/,
+    );
+    assert.doesNotMatch(realisticLowSwarmSplitMd, /- \[warn\] Redundant same-turn edit_file/);
+
+    const noisySplitMd = formatUsageSplitMarkdown({
+      overall: noisyMetrics,
+      withAgyFast: noisyMetrics,
+      withoutAgyFast: { ...base, sessions: 1 },
+    });
+    assert.match(noisySplitMd, /## Actionable Diagnostics/);
   });
 });

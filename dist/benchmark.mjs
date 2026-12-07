@@ -2831,6 +2831,52 @@ async function analyzePathsByUsage(inputs, options = {}) {
     }
   };
 }
+function evaluateBenchmarkDiagnostics(m, options) {
+  const diagnostics = [];
+  if (m.editFileCalls >= 4 && m.redundantSameTurnEditFileCalls >= 3 && m.redundantSameTurnEditFileCalls / m.editFileCalls >= 0.25) {
+    const rate = m.redundantSameTurnEditFileCalls / m.editFileCalls;
+    diagnostics.push({
+      code: "redundant-edit-file",
+      severity: "warn",
+      message: `Redundant same-turn edit_file calls: ${m.redundantSameTurnEditFileCalls}/${m.editFileCalls} (${pct(rate)}); batch multi-hunk/multi-file edits into apply_edits (or --cli edit in Swarm workers).`
+    });
+  }
+  const rcTotal = m.agyFastToolCalls.run_checks ?? 0;
+  if (rcTotal >= 4 && m.runChecksFullModeBuildTestCalls >= 3 && m.runChecksFullModeBuildTestCalls / rcTotal >= 0.35) {
+    const rate = m.runChecksFullModeBuildTestCalls / rcTotal;
+    diagnostics.push({
+      code: "run-checks-full-overuse",
+      severity: "warn",
+      message: `run_checks full-mode on build/test checks: ${m.runChecksFullModeBuildTestCalls}/${rcTotal} (${pct(rate)}); omit outputMode to default to "compact" unless inspecting exit-0 warnings.`
+    });
+  }
+  if (rcTotal >= 4 && m.runChecksSingleCommandCalls >= 3 && m.runChecksSingleCommandCalls / rcTotal >= 0.5) {
+    const rate = m.runChecksSingleCommandCalls / rcTotal;
+    diagnostics.push({
+      code: "run-checks-single-cmd",
+      severity: "warn",
+      message: `Single-command run_checks calls: ${m.runChecksSingleCommandCalls}/${rcTotal} (${pct(rate)}); route standalone single commands and stdout probes to run_command.`
+    });
+  }
+  const cov = options?.coverageMetrics ?? m;
+  if (cov.swarmWorkerSessions >= 3 && cov.swarmWorkerSessions - cov.swarmWorkerSessionsWithAgyFast >= 2 && cov.swarmWorkerSessionsWithAgyFast / cov.swarmWorkerSessions < 0.5) {
+    const rate = cov.swarmWorkerSessionsWithAgyFast / cov.swarmWorkerSessions;
+    diagnostics.push({
+      code: "swarm-low-coverage",
+      severity: "warn",
+      message: `Swarm worker agy-fast coverage is ${cov.swarmWorkerSessionsWithAgyFast}/${cov.swarmWorkerSessions} (${pct(rate)}); include agy-fast swarm-brief --cli guidance in coordinator briefs.`
+    });
+  }
+  return diagnostics;
+}
+function formatDiagnosticsMarkdown(diagnostics) {
+  if (diagnostics.length === 0) return "";
+  return [
+    "## Actionable Diagnostics",
+    "",
+    ...diagnostics.map((d) => `- [${d.severity}] ${d.message}`)
+  ].join("\n");
+}
 function formatRunChecksHygieneCell(m) {
   const rc = m.agyFastToolCalls.run_checks ?? 0;
   if (rc === 0) return "-";
@@ -2848,7 +2894,7 @@ function formatMetricsMarkdown(m) {
   const editRedundancy = m.editFileCalls > 0 ? pct(m.redundantSameTurnEditFileCalls / m.editFileCalls) : "0.0%";
   const readonlyShellRatio = m.runCommandCalls > 0 ? pct(m.readonlySearchRunCommandCalls / m.runCommandCalls) : "0.0%";
   const multimodalCell = m.mediaLoadedCount > 0 ? `${m.multimodalHighCtxTurns} (tool:${m.multimodalHighCtxToolTurns}, user-only:${m.multimodalHighCtxUserOnlyTurns}; ${m.mediaLoadedCount} media: user:${m.userMediaCount}, tool:${m.toolMediaCount})` : `${m.multimodalHighCtxTurns} (${m.mediaLoadedCount} media)`;
-  return [
+  const rows = [
     "# agy-fast Transcript Benchmark",
     "",
     "| Metric | Value |",
@@ -2898,7 +2944,9 @@ function formatMetricsMarkdown(m) {
     ] : [],
     `| Parallel batching leaks (same-MCP (diff-MCP) / multi-run_command) | ${m.multiSameMcpTurns} (${m.multiDiffMcpTurns}) / ${m.multiRunCommandTurns} |`,
     `| Multimodal >=180k turns (media loaded) | ${multimodalCell} |`
-  ].join("\n");
+  ];
+  const diagBlock = formatDiagnosticsMarkdown(evaluateBenchmarkDiagnostics(m));
+  return (diagBlock ? [...rows, "", diagBlock] : rows).join("\n");
 }
 function formatCacheMissRows(a) {
   const rows = [];
@@ -3074,6 +3122,14 @@ function formatUsageSplitMarkdown(split) {
   appendSessionKindTable("## Main Sessions Only (Apples-to-Apples)", split.bySessionKind?.main);
   appendSessionKindTable("## Subagent Sessions Only", split.bySessionKind?.subagent);
   appendSessionKindTable("## Swarm Worker Sessions Only", split.bySessionKind?.swarm);
+  if (wf.sessions > 0) {
+    const wfDiagBlock = formatDiagnosticsMarkdown(
+      evaluateBenchmarkDiagnostics(wf, { coverageMetrics: overall })
+    );
+    if (wfDiagBlock) {
+      lines.push("", wfDiagBlock);
+    }
+  }
   return lines.join("\n");
 }
 
