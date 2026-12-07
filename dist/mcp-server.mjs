@@ -16814,7 +16814,8 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
         files: [],
         totalMatches: 0,
         truncated,
-        ...rgTimedOut ? { budgetExceeded: true } : {}
+        ...rgTimedOut ? { budgetExceeded: true } : {},
+        ...rgPermissionDenied ? { permissionDenied: true } : {}
       };
     }
   }

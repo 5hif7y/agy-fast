@@ -1371,6 +1371,7 @@ async function runTextOrRegexWithRg(
         totalMatches: 0,
         truncated,
         ...(rgTimedOut ? { budgetExceeded: true } : {}),
+        ...(rgPermissionDenied ? { permissionDenied: true } : {}),
       };
     }
   }

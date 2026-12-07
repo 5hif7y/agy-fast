@@ -335,7 +335,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | **Direct CLI mode** *(for Swarm workers & non-MCP scripts)* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **Standalone MCP stdio server** *(standard MCP hosts; forwards `--tools`, `--schema-compat=minimal`, `--cli`)* | `npx -y agy-fast mcp` *(or `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`)* |
 | **Generate MCP config / generic rules** *(`--host mcp-only\|json\|generic\|antigravity`, `--tools`, `--rules`)* | `npx -y agy-fast mcp-config --rules` *(or `node .../scripts/install.mjs mcp-config`)* |
-| **Print worker / Swarm `--cli` brief** *(OS-aware paths, supports `--tools`, `--target`)* | `npx -y agy-fast swarm-brief` *(or `node .../scripts/install.mjs swarm-brief`)* |
+| **Print worker / Swarm `--cli` brief** *(OS-aware paths, supports `--tools`, `--profile`, `--target`)* | `npx -y agy-fast swarm-brief` *(or `node .../scripts/install.mjs swarm-brief`)* |
 | **Uninstall cleanly** | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` |
 
 > From a local repository clone, `./install.sh <command>` (macOS/Linux) and `.\install.ps1 <command>` (Windows) accept the same subcommands (`doctor`, `update`, `config`, `uninstall`).
@@ -364,6 +364,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | `AGY_FAST_HOST` | e.g. `cli@1.5.14`, `ide@2.7.0`, `desktop@2.34.0` | Overrides auto-detected Antigravity host surface & version |
 | `AGY_FAST_TOOLS` | Comma-separated tool names *(default: all 5)* | Exposes only the specified MCP tool subset (also `--tools <list>`; e.g. `batch_search,quick_outline,read_slices` for read-only mode) |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *(default)* \| `minimal` | Strips numeric/array range keywords (`minimum`/`maximum`/`minItems`/`maxItems`) from `tools/list` for strict JSON Schema subset hosts (also `--schema-compat=minimal`; runtime validation stays unchanged) |
+| `AGY_FAST_SEARCH_ENGINE` | `auto` *(default)* \| `rg` \| `node` | Selects the `batch_search` content engine (`node` forces the pure-Node engine; `auto` and `rg` prefer `ripgrep` with automatic Node fallback when unavailable) |
 
 **Applying updates:** Updated `rules/AGENTS.md` and `dist/session-start.mjs` take effect automatically on the next new session. In Antigravity Desktop 2.0 / IDE, reload or restart the window once to refresh the resident MCP server process.
 

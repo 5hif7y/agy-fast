@@ -335,7 +335,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | **直接 CLI モード** *（Swarm ワーカーや非 MCP スクリプト向け）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **スタンドアロン MCP stdio サーバー** *（標準 MCP ホスト。`--tools`、`--schema-compat=minimal`、`--cli` を転送）* | `npx -y agy-fast mcp` *（または `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
 | **MCP 設定／汎用ルールの生成** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `npx -y agy-fast mcp-config --rules` *（または `node .../scripts/install.mjs mcp-config`）* |
-| **Worker / Swarm 向け `--cli` ブリーフ出力** *（OS・パス自動対応、`--tools`・`--target` 対応）* | `npx -y agy-fast swarm-brief` *（または `node .../scripts/install.mjs swarm-brief`）* |
+| **Worker / Swarm 向け `--cli` ブリーフ出力** *（OS・パス自動対応、`--tools`・`--profile`・`--target` 対応）* | `npx -y agy-fast swarm-brief` *（または `node .../scripts/install.mjs swarm-brief`）* |
 | **クリーンなアンインストール** | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` |
 
 > ローカルリポジトリのクローンからは、`./install.sh <command>`（macOS/Linux）と `.\install.ps1 <command>`（Windows）が同じサブコマンド（`doctor`、`update`、`config`、`uninstall`）を受け付けます。
@@ -364,6 +364,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | `AGY_FAST_HOST` | 例：`cli@1.5.14`、`ide@2.7.0`、`desktop@2.34.0` | 自動検出された Antigravity のホストサーフェスとバージョンを上書き |
 | `AGY_FAST_TOOLS` | カンマ区切りのツール名 *（デフォルト：全5つ）* | 指定した MCP ツールのサブセットだけを公開（`--tools <list>` でも可。例：読み取り専用モードの `batch_search,quick_outline,read_slices`） |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *（デフォルト）* \| `minimal` | 厳格な JSON Schema サブセットホスト向けに、`tools/list` から数値／配列の範囲キーワード（`minimum`／`maximum`／`minItems`／`maxItems`）を除去（`--schema-compat=minimal` でも可。ランタイム検証は不変） |
+| `AGY_FAST_SEARCH_ENGINE` | `auto` *（デフォルト）* \| `rg` \| `node` | `batch_search` の検索エンジンを指定（`node` は純 Node エンジンを強制、`auto` と `rg` は `ripgrep` を優先し利用不可時は自動で Node にフォールバック） |
 
 **更新の適用：** 更新された `rules/AGENTS.md` と `dist/session-start.mjs` は、次の新しいセッションで自動的に有効になります。Antigravity Desktop 2.0 / IDE では、常駐する MCP サーバープロセスをリフレッシュするために、ウィンドウを1回リロードまたは再起動してください。
 

@@ -333,7 +333,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | **CLI 直調模式** *（供 Swarm Worker 及無 MCP 環境透過 `run_command` 呼叫）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **獨立 MCP Stdio 服務** *（供標準 MCP 用戶端掛載；透傳 `--tools`、`--schema-compat=minimal`、`--cli`）* | `npx -y agy-fast mcp` *（或 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
 | **產生 MCP 設定 / 通用規則** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `npx -y agy-fast mcp-config --rules` *（或 `node .../scripts/install.mjs mcp-config`）* |
-| **輸出 Worker / Swarm `--cli` 簡報範本** *（自動適配目前路徑與作業系統，支援 `--tools`、`--target`）* | `npx -y agy-fast swarm-brief` *（或 `node .../scripts/install.mjs swarm-brief`）* |
+| **輸出 Worker / Swarm `--cli` 簡報範本** *（自動適配目前路徑與作業系統，支援 `--tools`、`--profile`、`--target`）* | `npx -y agy-fast swarm-brief` *（或 `node .../scripts/install.mjs swarm-brief`）* |
 | **一鍵乾淨解除安裝** | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` |
 
 > 在本機複製目錄中，也可直接使用 `./install.sh <子指令>`（macOS/Linux）或 `.\install.ps1 <子指令>`（Windows）執行相同的外掛管理子指令（`doctor`、`update`、`config`、`uninstall`）。
@@ -362,6 +362,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | `AGY_FAST_HOST` | 如 `cli@1.5.14`、`ide@2.7.0`、`desktop@2.34.0` | 手動覆蓋自動探測到的 Antigravity 宿主端型別與版本 |
 | `AGY_FAST_TOOLS` | 逗號分隔工具名 *（預設全部 5 個）* | 僅暴露指定的 MCP 工具子集（亦支援 `--tools <列表>`；如 `batch_search,quick_outline,read_slices` 純唯讀模式） |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *（預設）* \| `minimal` | 從 `tools/list` 剝離數值/陣列範圍約束關鍵字（`minimum`/`maximum`/`minItems`/`maxItems`），配合嚴格 JSON Schema 子集宿主（亦支援 `--schema-compat=minimal`，執行階段驗證不受影響） |
+| `AGY_FAST_SEARCH_ENGINE` | `auto` *（預設）* \| `rg` \| `node` | 指定 `batch_search` 內容檢索引擎（`node` 強制走純 Node 引擎；`auto` 與 `rg` 優先使用 `ripgrep`，不可用時自動回退至 Node） |
 
 **更新生效提示：** 新版 `rules/AGENTS.md` 與 `dist/session-start.mjs` 在下一次開啟新工作階段時自動生效；Antigravity Desktop 2.0 / IDE 若需立即重新整理常駐 MCP 伺服器，重新載入視窗或重啟一次即可。
 

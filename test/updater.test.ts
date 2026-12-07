@@ -46,6 +46,18 @@ describe("updater optional files", () => {
   it("includes README.ja.md in the optional updater file set", () => {
     assert.ok(UPDATER_OPTIONAL_FILES.includes("README.ja.md"));
   });
+
+  it("includes docs/TERMUX.md and sponsor SVGs in both installer and updater optional file sets", async () => {
+    const installSrc = await fs.readFile(INSTALL_SCRIPT, "utf8");
+    for (const rel of [
+      "docs/TERMUX.md",
+      "assets/sponsor-qoder-light.svg",
+      "assets/sponsor-qoder-dark.svg",
+    ] as const) {
+      assert.ok(UPDATER_OPTIONAL_FILES.includes(rel), `UPDATER_OPTIONAL_FILES missing ${rel}`);
+      assert.ok(installSrc.includes(`"${rel}"`), `scripts/install.mjs OPTIONAL_DOC_FILES missing ${rel}`);
+    }
+  });
 });
 
 function makeNoGitEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
