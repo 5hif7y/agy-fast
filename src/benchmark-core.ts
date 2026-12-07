@@ -3566,6 +3566,83 @@ export async function analyzePathsByUsage(
   };
 }
 
+export interface BenchmarkDiagnostic {
+  code:
+    | "redundant-edit-file"
+    | "run-checks-full-overuse"
+    | "run-checks-single-cmd"
+    | "swarm-low-coverage";
+  severity: "warn";
+  message: string;
+}
+
+export function evaluateBenchmarkDiagnostics(
+  m: BenchmarkMetrics,
+): BenchmarkDiagnostic[] {
+  const diagnostics: BenchmarkDiagnostic[] = [];
+  if (
+    m.editFileCalls >= 4 &&
+    m.redundantSameTurnEditFileCalls >= 3 &&
+    m.redundantSameTurnEditFileCalls / m.editFileCalls >= 0.25
+  ) {
+    const rate = m.redundantSameTurnEditFileCalls / m.editFileCalls;
+    diagnostics.push({
+      code: "redundant-edit-file",
+      severity: "warn",
+      message: `Redundant same-turn edit_file calls: ${m.redundantSameTurnEditFileCalls}/${m.editFileCalls} (${pct(rate)}); batch multi-hunk/multi-file edits into apply_edits (or --cli edit in Swarm workers).`,
+    });
+  }
+  const rcTotal = m.agyFastToolCalls.run_checks ?? 0;
+  if (
+    rcTotal >= 4 &&
+    m.runChecksFullModeBuildTestCalls >= 3 &&
+    m.runChecksFullModeBuildTestCalls / rcTotal >= 0.35
+  ) {
+    const rate = m.runChecksFullModeBuildTestCalls / rcTotal;
+    diagnostics.push({
+      code: "run-checks-full-overuse",
+      severity: "warn",
+      message: `run_checks full-mode on build/test checks: ${m.runChecksFullModeBuildTestCalls}/${rcTotal} (${pct(rate)}); omit outputMode to default to "compact" unless inspecting exit-0 warnings.`,
+    });
+  }
+  if (
+    rcTotal >= 4 &&
+    m.runChecksSingleCommandCalls >= 3 &&
+    m.runChecksSingleCommandCalls / rcTotal >= 0.5
+  ) {
+    const rate = m.runChecksSingleCommandCalls / rcTotal;
+    diagnostics.push({
+      code: "run-checks-single-cmd",
+      severity: "warn",
+      message: `Single-command run_checks calls: ${m.runChecksSingleCommandCalls}/${rcTotal} (${pct(rate)}); route standalone single commands and stdout probes to run_command.`,
+    });
+  }
+  if (
+    m.swarmWorkerSessions >= 3 &&
+    m.swarmWorkerSessions - m.swarmWorkerSessionsWithAgyFast >= 2 &&
+    m.swarmWorkerSessionsWithAgyFast / m.swarmWorkerSessions < 0.5
+  ) {
+    const rate = m.swarmWorkerSessionsWithAgyFast / m.swarmWorkerSessions;
+    diagnostics.push({
+      code: "swarm-low-coverage",
+      severity: "warn",
+      message: `Swarm worker agy-fast coverage is ${m.swarmWorkerSessionsWithAgyFast}/${m.swarmWorkerSessions} (${pct(rate)}); include agy-fast swarm-brief --cli guidance in coordinator briefs.`,
+    });
+  }
+  return diagnostics;
+}
+
+export function formatDiagnosticsMarkdown(
+  diagnostics: readonly BenchmarkDiagnostic[],
+): string {
+  if (diagnostics.length === 0) return "";
+  return [
+    "## Actionable Diagnostics",
+    "",
+    ...diagnostics.map((d) => `- [${d.severity}] ${d.message}`),
+  ].join("\n");
+}
+
 function formatRunChecksHygieneCell(m: BenchmarkMetrics): string {
   const rc = m.agyFastToolCalls.run_checks ?? 0;
   if (rc === 0) return "-";
@@ -3601,7 +3678,7 @@ export function formatMetricsMarkdown(m: BenchmarkMetrics): string {
       ? `${m.multimodalHighCtxTurns} (tool:${m.multimodalHighCtxToolTurns}, user-only:${m.multimodalHighCtxUserOnlyTurns}; ${m.mediaLoadedCount} media: user:${m.userMediaCount}, tool:${m.toolMediaCount})`
       : `${m.multimodalHighCtxTurns} (${m.mediaLoadedCount} media)`;
 
-  return [
+  const rows: string[] = [
     "# agy-fast Transcript Benchmark",
     "",
     "| Metric | Value |",
@@ -3673,7 +3750,9 @@ export function formatMetricsMarkdown(m: BenchmarkMetrics): string {
       : []),
     `| Parallel batching leaks (same-MCP (diff-MCP) / multi-run_command) | ${m.multiSameMcpTurns} (${m.multiDiffMcpTurns}) / ${m.multiRunCommandTurns} |`,
     `| Multimodal >=180k turns (media loaded) | ${multimodalCell} |`,
-  ].join("\n");
+  ];
+  const diagBlock = formatDiagnosticsMarkdown(evaluateBenchmarkDiagnostics(m));
+  return (diagBlock ? [...rows, "", diagBlock] : rows).join("\n");
 }
 
 function formatCacheMissRows(a: CacheMissAttribution): string[] {
@@ -3921,6 +4000,13 @@ export function formatUsageSplitMarkdown(split: UsageSplitMetrics): string {
   appendSessionKindTable("## Main Sessions Only (Apples-to-Apples)", split.bySessionKind?.main);
   appendSessionKindTable("## Subagent Sessions Only", split.bySessionKind?.subagent);
   appendSessionKindTable("## Swarm Worker Sessions Only", split.bySessionKind?.swarm);
+
+  if (wf.sessions > 0) {
+    const wfDiagBlock = formatDiagnosticsMarkdown(evaluateBenchmarkDiagnostics(wf));
+    if (wfDiagBlock) {
+      lines.push("", wfDiagBlock);
+    }
+  }
 
   return lines.join("\n");
 }
