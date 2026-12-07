@@ -20145,6 +20145,13 @@ $ ${displayCmd}
   };
   const fullModeTip = '\nTip: omit outputMode (defaults to "compact") for pass/fail checks to preserve failure logs.';
   const fullModeTipBytes = Buffer.byteLength(fullModeTip, "utf8");
+  const rawTotalOutputBytes = outcomes.reduce(
+    (sum, o) => sum + (o.result ? Buffer.byteLength(o.result.stdout, "utf8") + Buffer.byteLength(o.result.stderr, "utf8") : 0),
+    0
+  );
+  const allPassedCleanly = outcomes.length > 0 && outcomes.every(
+    (o) => o.passed && !o.skippedByFailFast && !o.cancelledByFailFast
+  );
   const fullPreparedEntries = outputMode === "full" ? outcomes.map(({ spec, result, passed, skippedByFailFast, cancelledByFailFast }) => {
     if (skippedByFailFast) {
       const headerLine2 = `- [SKIPPED] ${spec.name}`;
@@ -20218,6 +20225,8 @@ ${watchHint}` : baseBody;
   const hasPassingOutputInFullMode = outputMode === "full" && fullPreparedEntries !== null && fullPreparedEntries.some(
     (entry, idx) => Boolean(outcomes[idx]?.passed) && !entry.notRun && entry.rawBody !== "(no output)"
   );
+  const cleanUsageTip = !allPassedCleanly ? null : outcomes.length === 1 && outputMode === "full" && hasPassingOutputInFullMode ? '\nTip: use run_command for 1 command or stdout probes; omit outputMode ("compact") for pass/fail checks.' : outcomes.length > 1 && outputMode === "full" && hasPassingOutputInFullMode ? '\nTip: omit outputMode (defaults to "compact") for pass/fail checks; reserve "full" for exit-0 warnings.' : outcomes.length === 1 && outputMode !== "full" && rawTotalOutputBytes <= 10240 ? "\nTip: for 1 lightweight command, prefer run_command; reserve run_checks for >=2 commands or >10KB noisy logs." : null;
+  const cleanTipBytes = cleanUsageTip ? Buffer.byteLength(cleanUsageTip, "utf8") : 0;
   let compactPassPrepared = null;
   let compactFailPrepared = null;
   if (outputMode !== "full") {
@@ -20592,6 +20601,8 @@ ${watchHint}` } : rawPrepared;
     let assembled = `${summaryHeader}${separator}${fittedBlocks}`;
     if (appendFullTip && assembled.length + fullModeTip.length <= targetMaxChars && Buffer.byteLength(assembled, "utf8") + fullModeTipBytes <= targetMaxBytes) {
       assembled = `${assembled}${fullModeTip}`;
+    } else if (cleanUsageTip !== null && !truncated && bodyBudget >= 400 + cleanUsageTip.length && bodyByteBudget >= 400 + cleanTipBytes && assembled.length + cleanUsageTip.length <= targetMaxChars && Buffer.byteLength(assembled, "utf8") + cleanTipBytes <= targetMaxBytes) {
+      assembled = `${assembled}${cleanUsageTip}`;
     }
     let text = truncateWithNotice(assembled, targetMaxChars);
     if (text !== assembled) truncated = true;
@@ -23610,7 +23621,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "run_checks",
-        description: `Batch >=2 independent non-interactive shell commands concurrently (for 1 lightweight command, prefer run_command). Defaults CI=1 when unset (override with empty CI=). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps all passing stdout. concurrency default 4; failFast aborts remaining cmds on first failure. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; unstarted cmds are marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+        description: `Batch >=2 independent non-interactive shell commands concurrently (for 1 command or stdout inspection, use run_command). Defaults CI=1 when unset (override with empty CI=). outputMode defaults to 'compact' (1-line pass summary + failures); use 'full' ONLY to inspect passing (exit-0) warnings. concurrency default 4; failFast aborts remaining cmds on first failure. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; unstarted cmds marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
         inputSchema: {
           type: "object",
           properties: {
