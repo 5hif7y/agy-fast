@@ -471,6 +471,10 @@ export interface WalkDirEntry {
 }
 
 const DEFAULT_MAX_DIR_CACHE_ENTRIES = 10_000;
+const sharedDirCachePermissionDenied = new WeakMap<
+  Map<string, Promise<WalkDirEntry[] | null>>,
+  Set<string>
+>();
 
 export interface WalkOptions {
   maxFiles?: number;
@@ -493,6 +497,7 @@ export interface WalkResult {
   truncated: boolean;
   timedOut?: boolean;
   dirsTruncated?: boolean;
+  permissionDeniedCount?: number;
 }
 
 export async function walkFiles(
@@ -531,6 +536,18 @@ export async function walkFiles(
   let filesTruncated = false;
   let timedOut = false;
   let dirsTruncated = false;
+  let permissionDeniedCount = 0;
+  let permissionDeniedDirs: Set<string>;
+  if (dirCache) {
+    let shared = sharedDirCachePermissionDenied.get(dirCache);
+    if (!shared) {
+      shared = new Set<string>();
+      sharedDirCachePermissionDenied.set(dirCache, shared);
+    }
+    permissionDeniedDirs = shared;
+  } else {
+    permissionDeniedDirs = new Set<string>();
+  }
   let visitedDirs = 0;
 
   // Global concurrency semaphore caps simultaneous fs.readdir calls across all
@@ -588,6 +605,7 @@ export async function walkFiles(
 
   type ReadDirOutcome =
     | { status: "scanned"; entries: WalkDirEntry[] }
+    | { status: "eacces" }
     | { status: "error" }
     | { status: "dirs_limit" }
     | { status: "timed_out" }
@@ -603,6 +621,7 @@ export async function walkFiles(
   };
 
   const consumeCached = async (
+    dir: string,
     cached: Promise<WalkDirEntry[] | null>,
   ): Promise<ReadDirOutcome> => {
     visitedDirs++;
@@ -610,7 +629,10 @@ export async function walkFiles(
       drainWaiters();
     }
     const entries = await cached;
-    return entries === null ? { status: "error" } : { status: "scanned", entries };
+    if (entries === null) {
+      return permissionDeniedDirs.has(dir) ? { status: "eacces" } : { status: "error" };
+    }
+    return { status: "scanned", entries };
   };
 
   const readDirBounded = async (dir: string): Promise<ReadDirOutcome> => {
@@ -620,7 +642,7 @@ export async function walkFiles(
     }
     const initialCached = dirCache?.get(dir);
     if (initialCached !== undefined) {
-      return consumeCached(initialCached);
+      return consumeCached(dir, initialCached);
     }
     while (activeReaddirs >= MAX_CONCURRENT_READDIRS) {
       await new Promise<void>((resolve) => waitQueue.push(resolve));
@@ -630,7 +652,7 @@ export async function walkFiles(
       }
       const waitedCached = dirCache?.get(dir);
       if (waitedCached !== undefined) {
-        const outcomePromise = consumeCached(waitedCached);
+        const outcomePromise = consumeCached(dir, waitedCached);
         wakeNextWaiter();
         return outcomePromise;
       }
@@ -641,6 +663,8 @@ export async function walkFiles(
     }
     activeReaddirs++;
     try {
+      const willCache = Boolean(dirCache && dirCache.size < maxDirCacheEntries);
+      let fetchPermDenied = false;
       const fetchPromise: Promise<WalkDirEntry[] | null> = fs
         .readdir(dir, { withFileTypes: true })
         .then((dirents) => {
@@ -652,12 +676,26 @@ export async function walkFiles(
           mapped.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
           return mapped;
         })
-        .catch(() => null);
-      if (dirCache && dirCache.size < maxDirCacheEntries) {
+        .catch((err) => {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if (code === "EACCES" || code === "EPERM") {
+            fetchPermDenied = true;
+            if (willCache) {
+              permissionDeniedDirs.add(dir);
+            }
+          }
+          return null;
+        });
+      if (willCache && dirCache) {
         dirCache.set(dir, fetchPromise);
       }
       const entries = await fetchPromise;
-      return entries === null ? { status: "error" } : { status: "scanned", entries };
+      if (entries === null) {
+        return fetchPermDenied || permissionDeniedDirs.has(dir)
+          ? { status: "eacces" }
+          : { status: "error" };
+      }
+      return { status: "scanned", entries };
     } finally {
       activeReaddirs--;
       wakeNextWaiter();
@@ -665,7 +703,7 @@ export async function walkFiles(
   };
 
   interface DirScanResult {
-    status: "scanned" | "error" | "dirs_limit" | "timed_out" | "stopped";
+    status: "scanned" | "eacces" | "error" | "dirs_limit" | "timed_out" | "stopped";
     localFiles: string[];
     subdirs: Array<{ abs: string; rel: string }>;
   }
@@ -736,6 +774,10 @@ export async function walkFiles(
     if (res.status === "stopped") {
       return false;
     }
+    if (res.status === "eacces") {
+      permissionDeniedCount++;
+      return true;
+    }
     if (res.status === "error") {
       return true;
     }
@@ -799,5 +841,6 @@ export async function walkFiles(
     truncated,
     ...(timedOut ? { timedOut: true } : {}),
     ...(dirsTruncated ? { dirsTruncated: true } : {}),
+    ...(permissionDeniedCount > 0 ? { permissionDeniedCount } : {}),
   };
 }

@@ -484,6 +484,7 @@ function splitBraceAlternatives(inner) {
   return parts;
 }
 var DEFAULT_MAX_DIR_CACHE_ENTRIES = 1e4;
+var sharedDirCachePermissionDenied = /* @__PURE__ */ new WeakMap();
 async function walkFiles(rootDir, options = {}) {
   const resolvedRoot = path.resolve(rootDir);
   const maxFiles = Math.max(0, Math.trunc(options.maxFiles ?? 5e3));
@@ -501,6 +502,18 @@ async function walkFiles(rootDir, options = {}) {
   let filesTruncated = false;
   let timedOut = false;
   let dirsTruncated = false;
+  let permissionDeniedCount = 0;
+  let permissionDeniedDirs;
+  if (dirCache) {
+    let shared = sharedDirCachePermissionDenied.get(dirCache);
+    if (!shared) {
+      shared = /* @__PURE__ */ new Set();
+      sharedDirCachePermissionDenied.set(dirCache, shared);
+    }
+    permissionDeniedDirs = shared;
+  } else {
+    permissionDeniedDirs = /* @__PURE__ */ new Set();
+  }
   let visitedDirs = 0;
   const MAX_CONCURRENT_READDIRS = 16;
   const DEFAULT_BATCH_SIZE = 8;
@@ -554,13 +567,16 @@ async function walkFiles(rootDir, options = {}) {
       if (next) next();
     }
   };
-  const consumeCached = async (cached) => {
+  const consumeCached = async (dir, cached) => {
     visitedDirs++;
     if (maxDirs !== null && visitedDirs >= maxDirs) {
       drainWaiters();
     }
     const entries = await cached;
-    return entries === null ? { status: "error" } : { status: "scanned", entries };
+    if (entries === null) {
+      return permissionDeniedDirs.has(dir) ? { status: "eacces" } : { status: "error" };
+    }
+    return { status: "scanned", entries };
   };
   const readDirBounded = async (dir) => {
     if (!canStartRead()) return { status: stoppedStatus() };
@@ -569,7 +585,7 @@ async function walkFiles(rootDir, options = {}) {
     }
     const initialCached = dirCache?.get(dir);
     if (initialCached !== void 0) {
-      return consumeCached(initialCached);
+      return consumeCached(dir, initialCached);
     }
     while (activeReaddirs >= MAX_CONCURRENT_READDIRS) {
       await new Promise((resolve) => waitQueue.push(resolve));
@@ -579,7 +595,7 @@ async function walkFiles(rootDir, options = {}) {
       }
       const waitedCached = dirCache?.get(dir);
       if (waitedCached !== void 0) {
-        const outcomePromise = consumeCached(waitedCached);
+        const outcomePromise = consumeCached(dir, waitedCached);
         wakeNextWaiter();
         return outcomePromise;
       }
@@ -590,6 +606,8 @@ async function walkFiles(rootDir, options = {}) {
     }
     activeReaddirs++;
     try {
+      const willCache = Boolean(dirCache && dirCache.size < maxDirCacheEntries);
+      let fetchPermDenied = false;
       const fetchPromise = fs.readdir(dir, { withFileTypes: true }).then((dirents) => {
         const mapped = dirents.map((entry) => ({
           name: entry.name,
@@ -598,12 +616,24 @@ async function walkFiles(rootDir, options = {}) {
         }));
         mapped.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
         return mapped;
-      }).catch(() => null);
-      if (dirCache && dirCache.size < maxDirCacheEntries) {
+      }).catch((err) => {
+        const code = err?.code;
+        if (code === "EACCES" || code === "EPERM") {
+          fetchPermDenied = true;
+          if (willCache) {
+            permissionDeniedDirs.add(dir);
+          }
+        }
+        return null;
+      });
+      if (willCache && dirCache) {
         dirCache.set(dir, fetchPromise);
       }
       const entries = await fetchPromise;
-      return entries === null ? { status: "error" } : { status: "scanned", entries };
+      if (entries === null) {
+        return fetchPermDenied || permissionDeniedDirs.has(dir) ? { status: "eacces" } : { status: "error" };
+      }
+      return { status: "scanned", entries };
     } finally {
       activeReaddirs--;
       wakeNextWaiter();
@@ -662,6 +692,10 @@ async function walkFiles(rootDir, options = {}) {
     if (res.status === "stopped") {
       return false;
     }
+    if (res.status === "eacces") {
+      permissionDeniedCount++;
+      return true;
+    }
     if (res.status === "error") {
       return true;
     }
@@ -718,7 +752,8 @@ async function walkFiles(rootDir, options = {}) {
     files,
     truncated,
     ...timedOut ? { timedOut: true } : {},
-    ...dirsTruncated ? { dirsTruncated: true } : {}
+    ...dirsTruncated ? { dirsTruncated: true } : {},
+    ...permissionDeniedCount > 0 ? { permissionDeniedCount } : {}
   };
 }
 
@@ -16539,6 +16574,31 @@ function isNoiseExcludedBasename(basename, flags) {
   }
   return false;
 }
+var RG_FATAL_STDERR_RE = /(?:regex parse error|error parsing glob|flag .+ requires|^rg:\s*(?:unrecognized|invalid\b|not a valid))/i;
+var RG_ENOENT_STDERR_RE = /(?:\bos error (?:2|3)\b|\b(?:ENOENT|ERROR_PATH_NOT_FOUND)\b|no such file or directory|cannot find the (?:file|path))/i;
+var RG_PERMISSION_STDERR_RE = /(?:\bos error (?:1|5|13)\b|\b(?:EACCES|EPERM|ERROR_ACCESS_DENIED)\b|permission denied|access is denied)/i;
+var PERMISSION_DENIED_WARNING = "\n[warning: skipped unreadable file(s)/dir(s) due to permission denied]";
+function classifyRgExit2Stderr(stderrText) {
+  const lines = String(stderrText || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) {
+    return { kind: "empty" };
+  }
+  let hasPermissionDenied = false;
+  let hasNotFound = false;
+  for (const line of lines) {
+    if (RG_FATAL_STDERR_RE.test(line)) {
+      return { kind: "fatal" };
+    }
+    const isPerm = RG_PERMISSION_STDERR_RE.test(line);
+    const isNotFound = RG_ENOENT_STDERR_RE.test(line);
+    if (!isPerm && !isNotFound) {
+      return { kind: "fatal" };
+    }
+    if (isPerm) hasPermissionDenied = true;
+    if (isNotFound) hasNotFound = true;
+  }
+  return { kind: "recoverable", hasPermissionDenied, hasNotFound };
+}
 async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternOverride) {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
   const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
@@ -16625,6 +16685,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
   }
   const rgBin = resolveRipgrepBinary() ?? "rg";
   let rgTimedOut = false;
+  let rgPermissionDenied = false;
   const rgPattern = patternOverride ?? query.pattern;
   const runRg = async (runArgs, opts) => {
     const remainingMs = getRemainingMs(budget.callDeadline);
@@ -16651,20 +16712,31 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
     if (res.error) {
       throw new Error(`rg spawn error: ${res.error}`);
     }
-    if (res.exitCode === 2 && !(opts?.allowPartialError && !res.stderr.trim())) {
+    if (res.exitCode === 2) {
+      const cls = classifyRgExit2Stderr(res.stderr);
+      if (opts?.allowPartialError && cls.kind === "empty") {
+        return res;
+      }
+      if (opts?.allowPartialError && cls.kind === "recoverable") {
+        if (cls.hasPermissionDenied) rgPermissionDenied = true;
+        return res;
+      }
       throw new Error(res.stderr.trim() || `rg failed for pattern: ${query.pattern}`);
     }
     return res;
   };
   const cutShort = (res) => res.truncated || res.timedOut || res.exitCode === null;
   if (summary) {
-    const res = await runRg([
-      ...args,
-      ...query.outputMode === "count" ? [query.multiline ? "--count-matches" : "--count", "--with-filename", "--null"] : ["--files-with-matches", "--null"],
-      "--",
-      rgPattern,
-      rgSearchTarget
-    ]);
+    const res = await runRg(
+      [
+        ...args,
+        ...query.outputMode === "count" ? [query.multiline ? "--count-matches" : "--count", "--with-filename", "--null"] : ["--files-with-matches", "--null"],
+        "--",
+        rgPattern,
+        rgSearchTarget
+      ],
+      { allowPartialError: !isFileTarget }
+    );
     const files2 = [];
     const out = res.stdout;
     let pos = 0;
@@ -16690,7 +16762,8 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
       files: files2.slice(0, maxResults),
       totalMatches: 0,
       truncated: files2.length > maxResults || cutShort(res),
-      ...rgTimedOut ? { budgetExceeded: true } : {}
+      ...rgTimedOut ? { budgetExceeded: true } : {},
+      ...rgPermissionDenied ? { permissionDenied: true } : {}
     };
   }
   const maxCountArgs = query.multiline ? [] : ["--max-count", String(perFileCap + 1)];
@@ -16705,16 +16778,19 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
       }
     ];
   } else {
-    const counts = await runRg([
-      ...args,
-      ...maxCountArgs,
-      "--count",
-      "--with-filename",
-      "--null",
-      "--",
-      rgPattern,
-      rgSearchTarget
-    ]);
+    const counts = await runRg(
+      [
+        ...args,
+        ...maxCountArgs,
+        "--count",
+        "--with-filename",
+        "--null",
+        "--",
+        rgPattern,
+        rgSearchTarget
+      ],
+      { allowPartialError: !isFileTarget }
+    );
     const counted = [];
     for (const record of counts.stdout.split("\n").slice(0, -1)) {
       const sep = record.lastIndexOf("\0");
@@ -16916,7 +16992,8 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
     files,
     totalMatches,
     truncated,
-    ...rgTimedOut ? { budgetExceeded: true } : {}
+    ...rgTimedOut ? { budgetExceeded: true } : {},
+    ...rgPermissionDenied ? { permissionDenied: true } : {}
   };
 }
 function* multilineMatches(content, regex) {
@@ -17017,6 +17094,7 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
   const perFileCap = stat.isFile() ? maxResults : Math.min(maxResults, 50);
   let targetFiles;
   let discoveryBudgetExceeded = false;
+  let permissionDeniedCount = 0;
   if (stat.isFile()) {
     const relPosix = toPosixPath(path9.relative(baseCwd, searchRoot)) || path9.basename(searchRoot);
     targetFiles = globMatchesFile(relPosix, true) ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
@@ -17048,6 +17126,9 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
       discoveryBudgetExceeded = true;
+    }
+    if (walked.permissionDeniedCount) {
+      permissionDeniedCount += walked.permissionDeniedCount;
     }
     const rootRel = toPosixPath(path9.relative(baseCwd, searchRoot));
     const useFastPrefix = Boolean(
@@ -17191,7 +17272,11 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
             fileTruncated,
             encoding: decoded.encoding
           };
-        } catch {
+        } catch (err) {
+          const code = err?.code;
+          if (code === "EACCES" || code === "EPERM") {
+            permissionDeniedCount++;
+          }
           return null;
         }
       })
@@ -17232,7 +17317,8 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     files,
     totalMatches,
     truncated: truncated || anyFileTruncated || discoveryTruncated,
-    ...discoveryBudgetExceeded || scanTimedOut ? { budgetExceeded: true } : {}
+    ...discoveryBudgetExceeded || scanTimedOut ? { budgetExceeded: true } : {},
+    ...permissionDeniedCount > 0 ? { permissionDenied: true, permissionDeniedCount } : {}
   };
 }
 function buildGlobFallbackPlan(pattern) {
@@ -18124,6 +18210,17 @@ ${line.formatted}`);
   }
   return null;
 }
+function wrapCustomFitWithPermNote(customFit, permNote) {
+  if (!customFit || !permNote) return customFit;
+  const noteBytes = Buffer.byteLength(permNote, "utf8");
+  return (charBudget, byteBudget) => {
+    if (charBudget <= permNote.length || byteBudget <= noteBytes) {
+      return customFit(charBudget, byteBudget);
+    }
+    const fitted = customFit(charBudget - permNote.length, byteBudget - noteBytes);
+    return fitted !== null ? `${fitted}${permNote}` : null;
+  };
+}
 async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
   const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${query.path ? ` (in ${query.path})` : ""}`;
   try {
@@ -18274,6 +18371,7 @@ ${out}` };
       } : query.enclosing && !summaryMode ? { ...query, contextLines: 0 } : query;
       const res = await runContentSearch(execQuery, searchRoot);
       const budgetNote = res.budgetExceeded ? "; scan budget reached \u2014 narrow 'path' or 'glob'" : "";
+      const permNote = res.permissionDenied ? PERMISSION_DENIED_WARNING : "";
       if (summaryMode) {
         const body = res.files.map((fm) => {
           const displayFile = formatMatchedFileHeader(fm);
@@ -18282,7 +18380,7 @@ ${out}` };
         const footer = res.truncated && res.files.length > 0 ? `
 ... [truncated; showing ${res.files.length} files${budgetNote}]` : "";
         return { header, text: `${header}
-${body}${footer}` };
+${body}${footer}${permNote}` };
       }
       if (query.enclosing) {
         const sec = await buildEnclosingSection({
@@ -18300,7 +18398,11 @@ ${body}${footer}` };
           scanTruncated: res.truncated,
           budgetExceeded: res.budgetExceeded
         });
-        return { header, text: sec.text, customFit: sec.customFit };
+        return {
+          header,
+          text: `${sec.text}${permNote}`,
+          customFit: wrapCustomFitWithPermNote(sec.customFit, permNote)
+        };
       }
       if (isSymbol) {
         const sec = buildSymbolSection({
@@ -18313,11 +18415,15 @@ ${body}${footer}` };
           budgetExceeded: res.budgetExceeded,
           formatSnippet: formatLineSnippet
         });
-        return { header, text: sec.text, customFit: sec.customFit };
+        return {
+          header,
+          text: `${sec.text}${permNote}`,
+          customFit: wrapCustomFitWithPermNote(sec.customFit, permNote)
+        };
       }
       const formattedBody = res.files.length === 0 && res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : formatFileMatches(res.files, res.totalMatches, res.truncated) + (res.budgetExceeded && res.files.length > 0 ? "\n... [scan budget reached \u2014 narrow 'path' or 'glob']" : "");
       const text = `${header}
-${formattedBody}`;
+${formattedBody}${permNote}`;
       return {
         header,
         text,
@@ -18325,7 +18431,8 @@ ${formattedBody}`;
           files: res.files,
           totalMatches: res.totalMatches,
           truncated: res.truncated,
-          contextLines: clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0)
+          contextLines: clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0),
+          ...res.permissionDenied ? { permissionDenied: true } : {}
         } : void 0
       };
     }
@@ -18482,16 +18589,21 @@ async function runBatchSearch(input, options = {}) {
         if (!ex.contentResult) {
           return ex.text;
         }
+        const permNote = ex.contentResult.permissionDenied ? PERMISSION_DENIED_WARNING : "";
+        const permNoteBytes = permNote ? Buffer.byteLength(permNote, "utf8") : 0;
+        const reservePerm = Boolean(
+          permNote && charBudget > permNote.length && byteBudget > permNoteBytes
+        );
         const budgeted = formatBudgetedContentSection({
           header: ex.header,
           files: ex.contentResult.files,
           totalMatches: ex.contentResult.totalMatches,
           maxResultsTruncated: ex.contentResult.truncated,
           contextLines: ex.contentResult.contextLines,
-          charBudget,
-          byteBudget
+          charBudget: reservePerm ? charBudget - permNote.length : charBudget,
+          byteBudget: reservePerm ? byteBudget - permNoteBytes : byteBudget
         });
-        if (budgeted !== null) return budgeted;
+        if (budgeted !== null) return reservePerm ? `${budgeted}${permNote}` : budgeted;
         if (ex.contentResult.contextLines > 0) {
           const matchOnlyFiles = ex.contentResult.files.map((fm) => ({
             ...fm,
@@ -18503,7 +18615,7 @@ ${formatFileMatches(
               matchOnlyFiles,
               ex.contentResult.totalMatches,
               ex.contentResult.truncated
-            )}`;
+            )}${permNote}`;
           }
         }
         return ex.text;
