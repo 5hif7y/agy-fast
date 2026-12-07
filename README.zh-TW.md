@@ -333,6 +333,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | **CLI 直調模式** *（供 Swarm Worker 及無 MCP 環境透過 `run_command` 呼叫）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **獨立 MCP Stdio 服務** *（供標準 MCP 用戶端掛載；透傳 `--tools`、`--schema-compat=minimal`、`--cli`）* | `npx -y agy-fast mcp` *（或 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
 | **產生 MCP 設定 / 通用規則** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `npx -y agy-fast mcp-config --rules` *（或 `node .../scripts/install.mjs mcp-config`）* |
+| **輸出 Worker / Swarm `--cli` 簡報範本** *（自動適配目前路徑與作業系統，支援 `--tools`、`--target`）* | `npx -y agy-fast swarm-brief` *（或 `node .../scripts/install.mjs swarm-brief`）* |
 | **一鍵乾淨解除安裝** | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` |
 
 > 在本機複製目錄中，也可直接使用 `./install.sh <子指令>`（macOS/Linux）或 `.\install.ps1 <子指令>`（Windows）執行相同的外掛管理子指令（`doctor`、`update`、`config`、`uninstall`）。

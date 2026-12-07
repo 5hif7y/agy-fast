@@ -123,6 +123,14 @@ test("explicit and installed shell invocations forward mcp and mcp-config withou
     assert.equal(mcpRes.status, 0, mcpRes.stderr);
     assert.deepEqual(JSON.parse(mcpRes.stdout), ["mcp", "--schema-compat=minimal"]);
 
+    const swarmBriefRes = spawnSync("sh", [localShell, "swarm-brief", "--profile", "readonly", "--quiet"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(swarmBriefRes.status, 0, swarmBriefRes.stderr);
+    assert.deepEqual(JSON.parse(swarmBriefRes.stdout), ["swarm-brief", "--profile", "readonly", "--quiet"]);
+
     // Non-subcommand invocations must still default to `install`
     const flagRes = spawnSync("sh", [localShell, "--project", project], {
       cwd: project,
