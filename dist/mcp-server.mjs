@@ -18447,6 +18447,13 @@ ${formattedBody}${permNote}`;
 ERROR: ${err instanceof Error ? err.message : String(err)}` };
   }
 }
+function parseSearchEngineMode(raw) {
+  const norm = (raw ?? "").trim().toLowerCase();
+  if (norm === "node" || norm === "rg" || norm === "auto") {
+    return norm;
+  }
+  return "auto";
+}
 async function runBatchSearch(input, options = {}) {
   const parsedQueries = parseMaybeJsonArray(input?.queries);
   if (!parsedQueries.ok) {
@@ -18527,7 +18534,8 @@ async function runBatchSearch(input, options = {}) {
   const needsTextSearch = queries.some(
     (q) => q.type === "text" || q.type === "regex" || q.type === "symbol" || q.type === "related"
   );
-  const useRg = needsTextSearch && !options.forceNodeFallback && await isRipgrepAvailable();
+  const engineMode = parseSearchEngineMode(process.env.AGY_FAST_SEARCH_ENGINE);
+  const useRg = engineMode !== "node" && needsTextSearch && !options.forceNodeFallback && await isRipgrepAvailable();
   const callTimeoutMs = options.callTimeoutMs !== void 0 && Number.isFinite(options.callTimeoutMs) && options.callTimeoutMs > 0 ? Math.max(1, Math.trunc(options.callTimeoutMs)) : DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS;
   const walkTimeoutMs = options.walkTimeoutMs !== void 0 && Number.isFinite(options.walkTimeoutMs) && options.walkTimeoutMs > 0 ? Math.max(1, Math.trunc(options.walkTimeoutMs)) : DEFAULT_WALK_TIMEOUT_MS;
   const walkMaxDirs = options.walkMaxDirs !== void 0 && Number.isFinite(options.walkMaxDirs) && options.walkMaxDirs > 0 ? Math.max(1, Math.trunc(options.walkMaxDirs)) : DEFAULT_WALK_MAX_DIRS;

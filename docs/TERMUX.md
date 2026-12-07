@@ -10,7 +10,7 @@ Install Node.js and `ripgrep` via Termux packages:
 pkg install nodejs ripgrep
 ```
 
-When `rg` is available on `PATH`, `batch_search` uses it by default and falls back automatically to the pure-Node engine if `rg` is not installed or cannot be spawned.
+When `rg` is available on `PATH`, `batch_search` uses it by default and falls back automatically to the pure-Node engine if `rg` is not installed or cannot be spawned. Set `AGY_FAST_SEARCH_ENGINE=node` to force the pure-Node engine (default: `auto`, which along with `rg` prefers `rg` and falls back to Node when unavailable).
 
 ## 2. Shell Command Execution (`run_checks`)
 

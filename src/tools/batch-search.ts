@@ -3438,6 +3438,20 @@ async function executeSingleQuery(
   }
 }
 
+export type SearchEngineMode = "auto" | "rg" | "node";
+
+/**
+ * Normalizes `AGY_FAST_SEARCH_ENGINE` (`auto` | `rg` | `node`).
+ * Unset or unrecognized values fail open to `"auto"`.
+ */
+export function parseSearchEngineMode(raw: string | undefined): SearchEngineMode {
+  const norm = (raw ?? "").trim().toLowerCase();
+  if (norm === "node" || norm === "rg" || norm === "auto") {
+    return norm;
+  }
+  return "auto";
+}
+
 export async function runBatchSearch(
   input: BatchSearchInput,
   options: BatchSearchRuntimeOptions = {},
@@ -3535,8 +3549,12 @@ export async function runBatchSearch(
       q.type === "symbol" ||
       q.type === "related",
   );
+  const engineMode = parseSearchEngineMode(process.env.AGY_FAST_SEARCH_ENGINE);
   const useRg =
-    needsTextSearch && !options.forceNodeFallback && (await isRipgrepAvailable());
+    engineMode !== "node" &&
+    needsTextSearch &&
+    !options.forceNodeFallback &&
+    (await isRipgrepAvailable());
 
   const callTimeoutMs =
     options.callTimeoutMs !== undefined &&

@@ -10,6 +10,7 @@ import {
   DEFAULT_MINIFIED_EXCLUDES,
   DEFAULT_SOURCEMAP_EXCLUDES,
   MAX_CONTEXT_LINES,
+  parseSearchEngineMode,
   patternTargetsHiddenPath,
   runBatchSearch,
   sanitizeRgIdentityEscapes,
@@ -3461,6 +3462,124 @@ describe("batch_search", () => {
       assert.equal(await fs.access(markerProc).then(() => true, () => false), false);
     } finally {
       await fs.rm(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  it("routes AGY_FAST_SEARCH_ENGINE=auto|rg|node keeping ripgrep default for single-file and multi-file regex", async () => {
+    assert.equal(parseSearchEngineMode(undefined), "auto");
+    assert.equal(parseSearchEngineMode(""), "auto");
+    assert.equal(parseSearchEngineMode("  AUTO "), "auto");
+    assert.equal(parseSearchEngineMode("rg"), "rg");
+    assert.equal(parseSearchEngineMode(" NODE "), "node");
+    assert.equal(parseSearchEngineMode("unknown"), "auto");
+
+    const engDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-engine-routing-"));
+    const prevEngine = process.env.AGY_FAST_SEARCH_ENGINE;
+    const prevPath = process.env.PATH;
+    const prevRgPath = process.env.AGY_FAST_RG_PATH;
+    try {
+      await fs.writeFile(path.join(engDir, "single.ts"), 'export const val = "FOO_BAR";\n', "utf8");
+      await fs.writeFile(path.join(engDir, "other.ts"), 'export const other = "foo_baz";\n', "utf8");
+
+      const hasRg = await isRipgrepAvailable();
+
+      // 1. auto (default), rg, and unknown (fail-open to auto) keep ripgrep as default for single-file and multi-file searches
+      for (const mode of [undefined, "auto", "rg", "invalid-mode"] as const) {
+        if (mode === undefined) delete process.env.AGY_FAST_SEARCH_ENGINE;
+        else process.env.AGY_FAST_SEARCH_ENGINE = mode;
+
+        if (hasRg) {
+          const singleRegex = await runBatchSearch({
+            cwd: engDir,
+            queries: [{ type: "regex", pattern: "(?i)foo", path: "single.ts" }],
+          });
+          assert.equal(singleRegex.isError, false);
+          assert.match(singleRegex.text, /single\.ts/);
+          assert.match(singleRegex.text, /FOO_BAR/);
+
+          const multiRegex = await runBatchSearch({
+            cwd: engDir,
+            queries: [{ type: "regex", pattern: "(?i)foo", outputMode: "files_with_matches" }],
+          });
+          assert.equal(multiRegex.isError, false);
+          assert.match(multiRegex.text, /single\.ts/);
+          assert.match(multiRegex.text, /other\.ts/);
+        } else {
+          const singleRegex = await runBatchSearch({
+            cwd: engDir,
+            queries: [{ type: "regex", pattern: "FOO_BAR", path: "single.ts" }],
+          });
+          assert.equal(singleRegex.isError, false);
+          assert.match(singleRegex.text, /single\.ts/);
+          assert.match(singleRegex.text, /FOO_BAR/);
+
+          const multiRegex = await runBatchSearch({
+            cwd: engDir,
+            queries: [{ type: "regex", pattern: "foo_baz|FOO_BAR", outputMode: "files_with_matches" }],
+          });
+          assert.equal(multiRegex.isError, false);
+          assert.match(multiRegex.text, /single\.ts/);
+          assert.match(multiRegex.text, /other\.ts/);
+        }
+
+        // Invalid regex preserves error behavior
+        const badRegex = await runBatchSearch({
+          cwd: engDir,
+          queries: [{ type: "regex", pattern: "[unclosed", path: "single.ts" }],
+        });
+        assert.match(badRegex.text, /ERROR:/);
+      }
+
+      // 2. Explicit Node engine configuration forces Node.js (even when rg is available)
+      process.env.AGY_FAST_SEARCH_ENGINE = "node";
+      const nodeText = await runBatchSearch({
+        cwd: engDir,
+        queries: [
+          { type: "text", pattern: "FOO_BAR", path: "single.ts" },
+          { type: "regex", pattern: "foo_baz", outputMode: "files_with_matches" },
+        ],
+      });
+      assert.equal(nodeText.isError, false);
+      assert.match(nodeText.text, /single\.ts/);
+      assert.match(nodeText.text, /other\.ts/);
+
+      // Rust-only inline (?i) fails under JS RegExp, proving AGY_FAST_SEARCH_ENGINE=node bypassed rg
+      const nodeRustRegex = await runBatchSearch({
+        cwd: engDir,
+        queries: [{ type: "regex", pattern: "(?i)foo", path: "single.ts" }],
+      });
+      assert.match(nodeRustRegex.text, /ERROR:/);
+
+      const nodeBadRegex = await runBatchSearch({
+        cwd: engDir,
+        queries: [{ type: "regex", pattern: "[unclosed", path: "single.ts" }],
+      });
+      assert.match(nodeBadRegex.text, /ERROR:/);
+
+      // 3. Missing rg executable falls back cleanly to Node.js in auto and rg modes
+      process.env.PATH = "";
+      delete process.env.AGY_FAST_RG_PATH;
+      for (const fallbackMode of ["auto", "rg"] as const) {
+        process.env.AGY_FAST_SEARCH_ENGINE = fallbackMode;
+        const missingRg = await runBatchSearch({
+          cwd: engDir,
+          queries: [
+            { type: "text", pattern: "FOO_BAR", path: "single.ts" },
+            { type: "regex", pattern: "foo_baz", outputMode: "files_with_matches" },
+          ],
+        });
+        assert.equal(missingRg.isError, false);
+        assert.match(missingRg.text, /single\.ts/);
+        assert.match(missingRg.text, /other\.ts/);
+      }
+    } finally {
+      if (prevEngine === undefined) delete process.env.AGY_FAST_SEARCH_ENGINE;
+      else process.env.AGY_FAST_SEARCH_ENGINE = prevEngine;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevRgPath === undefined) delete process.env.AGY_FAST_RG_PATH;
+      else process.env.AGY_FAST_RG_PATH = prevRgPath;
+      await fs.rm(engDir, { recursive: true, force: true });
     }
   });
 
