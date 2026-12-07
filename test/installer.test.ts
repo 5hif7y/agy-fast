@@ -1637,6 +1637,14 @@ describe("installer", () => {
         { env, encoding: "utf8" },
       );
       assert.match(docOut, /Storage\s+:.*conversations:.*1 DBs.*1 brain dirs; 1 session\(s\) older than 60d/);
+      const expectedInstalledScript = path
+        .join(stgHome, ".gemini", "config", "plugins", "agy-fast", "scripts", "install.mjs")
+        .split(path.sep)
+        .join("/");
+      assert.ok(
+        docOut.includes(expectedInstalledScript),
+        "doctor Swarm brief hint must prefer installed targetDir script over REPO_ROOT",
+      );
 
       // Also detects antigravity-acp storage and skips storage scan during install hot path
       const acpConvDir = path.join(stgHome, ".gemini", "antigravity-acp", "conversations");
@@ -3462,6 +3470,120 @@ describe("installer", () => {
       assert.doesNotMatch(offOut, /Updates \(manual\/notify\)/);
     } finally {
       await fs.rm(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("prints compact host-agnostic Swarm worker --cli brief via swarm-brief and falls back cleanly in doctor", async () => {
+    const sbHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-swarm-brief-"));
+    try {
+      const env = makeIsolatedEnv(sbHome);
+      const customTarget = path.join(sbHome, "plugin-root");
+      const expectedPosix = path.join(customTarget, "dist", "mcp-server.mjs").split(path.sep).join("/");
+
+      const briefOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "swarm-brief", "--quiet", "--target", customTarget],
+        { env, encoding: "utf8" },
+      );
+      assert.match(briefOut, /Worker CLI Tooling \(agy-fast --cli\)/);
+      assert.doesNotMatch(briefOut, /SessionStart|read_file|>150k/);
+      assert.ok(briefOut.includes(expectedPosix), "swarm-brief must embed resolved dist/mcp-server.mjs path");
+      assert.match(briefOut, /--cli <search\|outline\|slice\|edit\|check>/);
+      assert.match(briefOut, /`--cli slice src\/a\.ts:1-60,90-120` \(positional `path:s-e`, NOT `--lineRanges`\)/);
+      assert.match(briefOut, /--cli edit --best-effort --from-file edits\.json/);
+      assert.match(briefOut, /--cli check --compact/);
+      assert.ok(Buffer.byteLength(briefOut, "utf8") <= 1024, "swarm-brief must remain compact <= 1 KB");
+
+      const subsetOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "swarm-brief", "--quiet", "--tools", "batch_search,run_checks", "--target", customTarget],
+        { env, encoding: "utf8" },
+      );
+      assert.match(subsetOut, /--cli <search\|check>/);
+      assert.doesNotMatch(subsetOut, /`edit`:/);
+      assert.doesNotMatch(subsetOut, /`slice`:/);
+
+      const readonlyOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "swarm-brief", "--quiet", "--profile", "readonly", "--target", customTarget],
+        { env, encoding: "utf8" },
+      );
+      assert.match(readonlyOut, /--cli <search\|outline\|slice>/);
+      assert.doesNotMatch(readonlyOut, /`edit`:/);
+      assert.doesNotMatch(readonlyOut, /`check`:/);
+
+      assert.throws(
+        () =>
+          execFileSync(
+            process.execPath,
+            [INSTALL_SCRIPT, "swarm-brief", "--profile", "readonly", "--tools", "batch_search"],
+            { env, encoding: "utf8" },
+          ),
+        /Cannot combine --profile and --tools/,
+      );
+
+      assert.throws(
+        () =>
+          execFileSync(
+            process.execPath,
+            [INSTALL_SCRIPT, "swarm-brief", "--host", "generic"],
+            { env, encoding: "utf8" },
+          ),
+        /only supported with the 'mcp-config' command/,
+      );
+
+      assert.throws(
+        () =>
+          execFileSync(
+            process.execPath,
+            [INSTALL_SCRIPT, "swarm-brief", "--no-acp"],
+            { env, encoding: "utf8" },
+          ),
+        /--no-acp is not supported with the 'swarm-brief' command/,
+      );
+
+      // Verify doctor preserves --target on custom target installations
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp", "--target", customTarget],
+        { env, encoding: "utf8" },
+      );
+      const customDocOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--no-acp", "--target", customTarget],
+        { env, encoding: "utf8" },
+      );
+      const customTargetPosix = customTarget.split(path.sep).join("/");
+      const customScriptPosix = path.join(customTarget, "scripts", "install.mjs").split(path.sep).join("/");
+      assert.ok(
+        customDocOut.includes(`- Swarm brief : node "${customScriptPosix}" swarm-brief --target "${customTargetPosix}"`),
+        `doctor Swarm brief hint for --target must include --target flag, got:\n${customDocOut}`,
+      );
+
+      // Verify install.ps1 forwards swarm-brief without injecting install
+      const ps1Source = await fs.readFile(INSTALL_PS1, "utf8");
+      assert.match(ps1Source, /\$subcommands\s*=\s*@\([^)]*"swarm-brief"/);
+
+      // Verify doctor falls back to npx -y agy-fast swarm-brief when targetDir/scripts/install.mjs is absent
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"], {
+        env,
+        encoding: "utf8",
+      });
+      const installedDir = path.join(sbHome, ".gemini", "config", "plugins", "agy-fast");
+      await fs.rm(path.join(installedDir, "scripts", "install.mjs"), { force: true });
+      const fallbackDocOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(fallbackDocOut, /- Swarm brief : npx -y agy-fast swarm-brief/);
+      const repoPosix = path.resolve(process.cwd()).split(path.sep).join("/");
+      assert.ok(
+        !fallbackDocOut.includes(repoPosix),
+        "doctor Swarm brief fallback must not hardcode REPO_ROOT",
+      );
+    } finally {
+      await fs.rm(sbHome, { recursive: true, force: true });
     }
   });
 });

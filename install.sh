@@ -51,7 +51,7 @@ for arg in "$@"; do
       ;;
     -*)
       ;;
-    install|update|config|mcp|mcp-config|uninstall|status|doctor)
+    install|update|config|mcp|mcp-config|swarm-brief|uninstall|status|doctor)
       HAS_SUBCMD=1
       SUBCMD="${arg}"
       break

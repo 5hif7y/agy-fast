@@ -67,6 +67,7 @@ const KNOWN_COMMANDS = new Set([
   "update",
   "config",
   "mcp-config",
+  "swarm-brief",
   "uninstall",
   "status",
   "doctor",
@@ -921,12 +922,14 @@ function validateCommandOptions(opts) {
     throw new Error(`Unknown command: ${opts.command}. Run with --help for usage.`);
   }
 
-  if (
-    opts.command !== "mcp-config" &&
-    (opts.mcpHost || opts.mcpToolsRaw !== null || opts.schemaCompat || opts.printRules)
-  ) {
+  const isMcpCfgFlag =
+    opts.mcpHost ||
+    opts.schemaCompat ||
+    opts.printRules ||
+    (opts.mcpToolsRaw !== null && opts.command !== "swarm-brief");
+  if (opts.command !== "mcp-config" && isMcpCfgFlag) {
     throw new Error(
-      "--host, --tools, --schema-compat, and --rules are only supported with the 'mcp-config' command.",
+      "--host, --tools, --schema-compat, and --rules are only supported with the 'mcp-config' command (swarm-brief also accepts --tools).",
     );
   }
 
@@ -981,10 +984,10 @@ function validateCommandOptions(opts) {
   }
   if (
     opts.toolProfile &&
-    !["install", "update", "config", "mcp-config"].includes(opts.command)
+    !["install", "update", "config", "mcp-config", "swarm-brief"].includes(opts.command)
   ) {
     throw new Error(
-      "--profile is only supported with 'install', 'update', 'config', or 'mcp-config'.",
+      "--profile is only supported with 'install', 'update', 'config', 'mcp-config', or 'swarm-brief'.",
     );
   }
   if (opts.toolProfile && opts.mcpToolsRaw !== null) {
@@ -1008,7 +1011,7 @@ function validateCommandOptions(opts) {
     opts.skipAcp &&
     !["install", "update", "config", "uninstall", "status", "doctor"].includes(opts.command)
   ) {
-    throw new Error("--no-acp is not supported with the 'mcp-config' command.");
+    throw new Error(`--no-acp is not supported with the '${opts.command}' command.`);
   }
   if (opts.json && !["doctor", "status", "config"].includes(opts.command)) {
     throw new Error(
@@ -1036,6 +1039,7 @@ Commands:
   update       Check for and apply plugin updates from GitHub releases
   config       View, persist, or reset preferences
   mcp-config   Print standard MCP JSON config snippet (or generic rules via --rules)
+  swarm-brief  Print compact agy-fast --cli snippet for worker / Swarm briefs
   uninstall    Remove installed agy-fast plugin
   status       Check installation and run live health checks
   doctor       Alias for status
@@ -1068,7 +1072,7 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --host <target>               (mcp-config) Target JSON format: mcp-only | json | generic | antigravity
   --schema-compat standard|minimal
                                 (mcp-config) Include --schema-compat=minimal in emitted args
-  --tools <list>                (mcp-config) Comma-separated tool subset for server args and rules
+  --tools <list>                (mcp-config/swarm-brief) Comma-separated tool subset for args, rules, or brief
   --rules                       (mcp-config) Print host-agnostic Markdown routing rules
   -h, --help                    Show this help
 `);
@@ -4167,6 +4171,24 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
         }
       }
     }
+    if (doctorOpts.checkStorage) {
+      const installedScript = path.join(targetDir, "scripts", "install.mjs");
+      const installedScriptPosix = installedScript.split(path.sep).join("/");
+      const scriptRef =
+        process.platform === "win32"
+          ? installedScriptPosix
+          : escapePosixDoubleQuoted(installedScriptPosix);
+      const targetPosix = targetDir.split(path.sep).join("/");
+      const targetRef =
+        process.platform === "win32"
+          ? targetPosix
+          : escapePosixDoubleQuoted(targetPosix);
+      const briefTargetFlag = isNonGlobalTarget ? ` --target "${targetRef}"` : "";
+      const swarmBriefCmd = (await pathExists(installedScript))
+        ? `node "${scriptRef}" swarm-brief${briefTargetFlag}`
+        : `npx -y agy-fast swarm-brief${briefTargetFlag}`;
+      console.log(`  - Swarm brief : ${swarmBriefCmd}`);
+    }
   }
 
   return { ok, report };
@@ -5167,6 +5189,71 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   ].join("\n");
 }
 
+function renderSwarmBrief(selectedTools, mcpEntryPosix, platform = process.platform) {
+  const enabled = new Set(selectedTools || EXPECTED_MCP_TOOLS);
+  const cliMap = [
+    ["batch_search", "search"],
+    ["quick_outline", "outline"],
+    ["read_slices", "slice"],
+    ["apply_edits", "edit"],
+    ["run_checks", "check"],
+  ];
+  const cliSubcmds = cliMap
+    .filter(([tool]) => enabled.has(tool))
+    .map(([, sub]) => sub);
+  const entryRef =
+    platform === "win32" ? mcpEntryPosix : escapePosixDoubleQuoted(mcpEntryPosix);
+  const lines = [
+    "## Worker CLI Tooling (agy-fast --cli)",
+    "- When MCP tools/rules are not mounted in worker agents, read known ranges in parallel with native file reads and batch multi-op calls via:",
+    `  \`node "${entryRef}" --cli <${cliSubcmds.join("|")}> ...\``,
+  ];
+  if (enabled.has("batch_search")) {
+    lines.push(
+      "- `search`: `--cli search --path src --text \"foo\" --git \"status --short\"` (per-query modifiers precede the query)",
+    );
+  }
+  if (enabled.has("quick_outline")) {
+    lines.push("- `outline`: `--cli outline src/a.ts src/b.ts`");
+  }
+  if (enabled.has("read_slices")) {
+    lines.push(
+      "- `slice`: `--cli slice src/a.ts:1-60,90-120` (positional `path:s-e`, NOT `--lineRanges`)",
+    );
+  }
+  if (enabled.has("apply_edits")) {
+    const jsonHint =
+      platform === "win32"
+        ? "UTF-8 JSON `{\"edits\":[...]}` via `--from-file`; omit `startLine`/`endLine` on unique blocks"
+        : "UTF-8 JSON `{\"edits\":[...]}` via `--from-file` or `--stdin`; omit `startLine`/`endLine` on unique blocks";
+    lines.push(`- \`edit\`: \`--cli edit --best-effort --from-file edits.json\` (${jsonHint})`);
+  }
+  if (enabled.has("run_checks")) {
+    lines.push(
+      "- `check`: `--cli check --compact \"cmd1\" \"cmd2\"` (default `--compact`; `--full` only for exit-0 stdout)",
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+async function runSwarmBrief(opts) {
+  if (opts.toolProfile && opts.mcpToolsRaw !== null) {
+    throw new Error("Cannot combine --profile and --tools; specify one or the other.");
+  }
+  const tools = opts.toolProfile
+    ? opts.toolProfile === "full"
+      ? null
+      : [...TOOL_PROFILES[opts.toolProfile]]
+    : parseMcpConfigTools(opts.mcpToolsRaw);
+  const entry = await resolveMcpEntryPosix(opts);
+  if (!entry.exists && !opts.quiet) {
+    console.error(
+      `Warning: MCP server entrypoint not found at ${entry.posix} (run 'install' or 'npm run build' first).`,
+    );
+  }
+  process.stdout.write(renderSwarmBrief(tools, entry.posix, process.platform));
+}
+
 async function runMcpConfig(opts) {
   const host = opts.mcpHost || "mcp-only";
   if (opts.toolProfile && opts.mcpToolsRaw !== null) {
@@ -5238,6 +5325,9 @@ async function main() {
       break;
     case "mcp-config":
       await runMcpConfig(opts);
+      break;
+    case "swarm-brief":
+      await runSwarmBrief(opts);
       break;
     case "uninstall":
       await runUninstall(opts);
