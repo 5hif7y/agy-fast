@@ -1870,4 +1870,90 @@ describe("session-start hook", () => {
       await fs.rm(repoDir, { recursive: true, force: true });
     }
   });
+
+  it("anchors pyproject.toml and Cargo.toml table detection against prefix and comment false positives", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-toml-anchors-"));
+    try {
+      await fs.writeFile(
+        path.join(tmpDir, "pyproject.toml"),
+        [
+          "[project]",
+          'name = "false-pos-demo"',
+          "",
+          "# [tool.ruff]",
+          "# [tool.pytest.ini_options]",
+          "[tool.uvicorn]",
+          "port = 8000",
+          "",
+          "[tool.uvloop]",
+          "enabled = true",
+          "",
+          "[tool.pytest-cov]",
+          "branch = true",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(tmpDir, "Cargo.toml"),
+        [
+          "[package]",
+          'name = "demo"',
+          "# [workspace]",
+          'note = "mentions [workspace] inline"',
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const falsePosSnap = await buildWorkspaceSnapshot(tmpDir, { scanTimeoutMs: 5000 });
+      assert.ok(falsePosSnap);
+      assert.match(falsePosSnap, /^  - pyproject\.toml$/m);
+      assert.match(falsePosSnap, /^  - Cargo\.toml$/m);
+      assert.doesNotMatch(falsePosSnap, /pyproject\.toml \(|Cargo\.toml \(workspace\)|test: pytest/);
+
+      await fs.writeFile(
+        path.join(tmpDir, "pyproject.toml"),
+        [
+          "[project]",
+          'name = "real-tables-demo"',
+          "",
+          "[tool.pytest.ini_options]",
+          'testpaths = ["tests"]',
+          "",
+          "[tool.ruff]",
+          "line-length = 100",
+          "",
+          "[tool.mypy]",
+          "strict = true",
+          "",
+          "[tool.poetry]",
+          'version = "1.0.0"',
+          "",
+          "[[tool.uv.index]]",
+          'url = "https://pypi.org/simple"',
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(tmpDir, "Cargo.toml"),
+        [
+          "# leading comment",
+          "  [workspace]",
+          'members = ["crates/*"]',
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const truePosSnap = await buildWorkspaceSnapshot(tmpDir, { scanTimeoutMs: 5000 });
+      assert.ok(truePosSnap);
+      assert.match(truePosSnap, /pyproject\.toml \(pytest, ruff, mypy, poetry, uv\)/);
+      assert.match(truePosSnap, /test: pytest/);
+      assert.match(truePosSnap, /Cargo\.toml \(workspace\)/);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
