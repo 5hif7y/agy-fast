@@ -1066,11 +1066,13 @@ export type RgExit2Classification =
   | { kind: "fatal" };
 
 const RG_FATAL_STDERR_RE =
-  /(?:regex parse error|error parsing glob|unrecognized|invalid\b|not a valid|flag .+ requires)/i;
+  /(?:regex parse error|error parsing glob|flag .+ requires|^rg:\s*(?:unrecognized|invalid\b|not a valid))/i;
 const RG_ENOENT_STDERR_RE =
-  /(?:\bos error 2\b|\bENOENT\b|no such file or directory|cannot find the file)/i;
+  /(?:\bos error (?:2|3)\b|\b(?:ENOENT|ERROR_PATH_NOT_FOUND)\b|no such file or directory|cannot find the (?:file|path))/i;
 const RG_PERMISSION_STDERR_RE =
   /(?:\bos error (?:1|5|13)\b|\b(?:EACCES|EPERM|ERROR_ACCESS_DENIED)\b|permission denied|access is denied)/i;
+const PERMISSION_DENIED_WARNING =
+  "\n[warning: skipped unreadable file(s)/dir(s) due to permission denied]";
 
 /**
  * Classifies ripgrep exit code 2 stderr output into empty (`--no-messages`),
@@ -3149,6 +3151,22 @@ interface ExecutedQuerySection {
     totalMatches: number;
     truncated: boolean;
     contextLines: number;
+    permissionDenied?: boolean;
+  };
+}
+
+function wrapCustomFitWithPermNote(
+  customFit: ExecutedQuerySection["customFit"],
+  permNote: string,
+): ExecutedQuerySection["customFit"] {
+  if (!customFit || !permNote) return customFit;
+  const noteBytes = Buffer.byteLength(permNote, "utf8");
+  return (charBudget, byteBudget) => {
+    if (charBudget <= permNote.length || byteBudget <= noteBytes) {
+      return customFit(charBudget, byteBudget);
+    }
+    const fitted = customFit(charBudget - permNote.length, byteBudget - noteBytes);
+    return fitted !== null ? `${fitted}${permNote}` : null;
   };
 }
 
@@ -3331,7 +3349,7 @@ async function executeSingleQuery(
           : query;
       const res = await runContentSearch(execQuery, searchRoot);
       const budgetNote = res.budgetExceeded ? "; scan budget reached — narrow 'path' or 'glob'" : "";
-      const permNote = res.permissionDenied ? "\n[warning: skipped unreadable file(s)/dir(s) due to permission denied]" : "";
+      const permNote = res.permissionDenied ? PERMISSION_DENIED_WARNING : "";
       if (summaryMode) {
         const body = res.files.map((fm) => {
           const displayFile = formatMatchedFileHeader(fm);
@@ -3362,7 +3380,11 @@ async function executeSingleQuery(
           scanTruncated: res.truncated,
           budgetExceeded: res.budgetExceeded,
         });
-        return { header, text: sec.text, customFit: sec.customFit };
+        return {
+          header,
+          text: `${sec.text}${permNote}`,
+          customFit: wrapCustomFitWithPermNote(sec.customFit, permNote),
+        };
       }
       if (isSymbol) {
         const sec = buildSymbolSection({
@@ -3375,7 +3397,11 @@ async function executeSingleQuery(
           budgetExceeded: res.budgetExceeded,
           formatSnippet: formatLineSnippet,
         });
-        return { header, text: sec.text, customFit: sec.customFit };
+        return {
+          header,
+          text: `${sec.text}${permNote}`,
+          customFit: wrapCustomFitWithPermNote(sec.customFit, permNote),
+        };
       }
       const formattedBody =
         res.files.length === 0 && res.budgetExceeded
@@ -3395,6 +3421,7 @@ async function executeSingleQuery(
                 totalMatches: res.totalMatches,
                 truncated: res.truncated,
                 contextLines: clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0),
+                ...(res.permissionDenied ? { permissionDenied: true } : {}),
               }
             : undefined,
       };
@@ -3613,16 +3640,21 @@ export async function runBatchSearch(
         if (!ex.contentResult) {
           return ex.text;
         }
+        const permNote = ex.contentResult.permissionDenied ? PERMISSION_DENIED_WARNING : "";
+        const permNoteBytes = permNote ? Buffer.byteLength(permNote, "utf8") : 0;
+        const reservePerm = Boolean(
+          permNote && charBudget > permNote.length && byteBudget > permNoteBytes,
+        );
         const budgeted = formatBudgetedContentSection({
           header: ex.header,
           files: ex.contentResult.files,
           totalMatches: ex.contentResult.totalMatches,
           maxResultsTruncated: ex.contentResult.truncated,
           contextLines: ex.contentResult.contextLines,
-          charBudget,
-          byteBudget,
+          charBudget: reservePerm ? charBudget - permNote.length : charBudget,
+          byteBudget: reservePerm ? byteBudget - permNoteBytes : byteBudget,
         });
-        if (budgeted !== null) return budgeted;
+        if (budgeted !== null) return reservePerm ? `${budgeted}${permNote}` : budgeted;
         if (ex.contentResult.contextLines > 0) {
           const matchOnlyFiles: FileMatches[] = ex.contentResult.files
             .map((fm) => ({
@@ -3635,7 +3667,7 @@ export async function runBatchSearch(
               matchOnlyFiles,
               ex.contentResult.totalMatches,
               ex.contentResult.truncated,
-            )}`;
+            )}${permNote}`;
           }
         }
         return ex.text;

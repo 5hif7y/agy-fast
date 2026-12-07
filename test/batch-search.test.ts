@@ -3524,7 +3524,25 @@ describe("batch_search", () => {
       { kind: "recoverable", hasPermissionDenied: true, hasNotFound: true },
     );
 
+    // Paths containing "invalid" or "unrecognized" must not misclassify recoverable OS errors as fatal
+    assert.deepEqual(
+      classifyRgExit2Stderr("src/invalid/secret.ts: Permission denied (os error 13)"),
+      { kind: "recoverable", hasPermissionDenied: true, hasNotFound: false },
+    );
+    assert.deepEqual(
+      classifyRgExit2Stderr("test/unrecognized/broken.ts: No such file or directory (os error 2)"),
+      { kind: "recoverable", hasPermissionDenied: false, hasNotFound: true },
+    );
+    assert.deepEqual(
+      classifyRgExit2Stderr("missing-dir\\file.ts: The system cannot find the path specified. (os error 3)"),
+      { kind: "recoverable", hasPermissionDenied: false, hasNotFound: true },
+    );
+
     // Fatal errors (and mixed recoverable + fatal) must not be swallowed
+    assert.deepEqual(
+      classifyRgExit2Stderr("rg: invalid value 'ENOENT' for '--type'"),
+      { kind: "fatal" },
+    );
     assert.deepEqual(
       classifyRgExit2Stderr("regex parse error:\n    (\n    ^"),
       { kind: "fatal" },
@@ -3657,6 +3675,62 @@ describe("batch_search", () => {
       assert.match(secs[1]!, /\.github\/workflows\/ci\.yml/);
     } finally {
       await fs.rm(ghDir, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates shared dirCache EACCES warnings across concurrent, symbol, enclosing, and budgeted queries", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) {
+      return;
+    }
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-shared-eacces-"));
+    try {
+      const repeated = Array.from({ length: 40 }, (_, i) => `  const item_${i} = "SHARED_EACCES_TOK_${i}";`).join("\n");
+      await fs.writeFile(
+        path.join(dir, "sample.ts"),
+        `export function sharedEaccesFn() {\n${repeated}\n  return "SHARED_EACCES_TOK_END";\n}\n`,
+        "utf8",
+      );
+      await fs.mkdir(path.join(dir, "blocked_only_dir"), { recursive: true });
+      await fs.writeFile(path.join(dir, "blocked_only_dir", "hidden.ts"), "SHARED_EACCES_TOK_HIDDEN\n", "utf8");
+      await fs.chmod(path.join(dir, "blocked_only_dir"), 0o000);
+
+      // 1. Directory-only EACCES (no unreadable file) across concurrent queries sharing dirCache,
+      // including symbol and enclosing modes
+      const res = await runBatchSearch(
+        {
+          cwd: dir,
+          queries: [
+            { type: "text", pattern: "SHARED_EACCES_TOK_END", outputMode: "files_with_matches" },
+            { type: "text", pattern: "SHARED_EACCES_TOK_END", outputMode: "count" },
+            { type: "symbol", pattern: "sharedEaccesFn" },
+            { type: "text", pattern: "SHARED_EACCES_TOK_END", enclosing: true },
+          ],
+        },
+        { forceNodeFallback: true },
+      );
+      assert.equal(res.isError, false);
+      const sections = res.text.split("\n\n");
+      assert.equal(sections.length, 4);
+      for (const sec of sections) {
+        assert.match(sec, /sample\.ts/);
+        assert.match(sec, /\[warning: skipped unreadable file\(s\)\/dir\(s\) due to permission denied\]/);
+      }
+
+      // 2. Budgeted content truncation still retains permission-denied warning
+      const budgetedRes = await runBatchSearch(
+        {
+          cwd: dir,
+          maxChars: 600,
+          queries: [{ type: "text", pattern: "SHARED_EACCES_TOK_" }],
+        },
+        { forceNodeFallback: true },
+      );
+      assert.equal(budgetedRes.isError, false);
+      assert.match(budgetedRes.text, /sample\.ts/);
+      assert.match(budgetedRes.text, /\[warning: skipped unreadable file\(s\)\/dir\(s\) due to permission denied\]/);
+    } finally {
+      await fs.chmod(path.join(dir, "blocked_only_dir"), 0o755).catch(() => {});
+      await fs.rm(dir, { recursive: true, force: true });
     }
   });
 });

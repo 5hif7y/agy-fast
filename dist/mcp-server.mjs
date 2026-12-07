@@ -484,6 +484,7 @@ function splitBraceAlternatives(inner) {
   return parts;
 }
 var DEFAULT_MAX_DIR_CACHE_ENTRIES = 1e4;
+var sharedDirCachePermissionDenied = /* @__PURE__ */ new WeakMap();
 async function walkFiles(rootDir, options = {}) {
   const resolvedRoot = path.resolve(rootDir);
   const maxFiles = Math.max(0, Math.trunc(options.maxFiles ?? 5e3));
@@ -502,7 +503,17 @@ async function walkFiles(rootDir, options = {}) {
   let timedOut = false;
   let dirsTruncated = false;
   let permissionDeniedCount = 0;
-  const permissionDeniedDirs = /* @__PURE__ */ new Set();
+  let permissionDeniedDirs;
+  if (dirCache) {
+    let shared = sharedDirCachePermissionDenied.get(dirCache);
+    if (!shared) {
+      shared = /* @__PURE__ */ new Set();
+      sharedDirCachePermissionDenied.set(dirCache, shared);
+    }
+    permissionDeniedDirs = shared;
+  } else {
+    permissionDeniedDirs = /* @__PURE__ */ new Set();
+  }
   let visitedDirs = 0;
   const MAX_CONCURRENT_READDIRS = 16;
   const DEFAULT_BATCH_SIZE = 8;
@@ -595,6 +606,8 @@ async function walkFiles(rootDir, options = {}) {
     }
     activeReaddirs++;
     try {
+      const willCache = Boolean(dirCache && dirCache.size < maxDirCacheEntries);
+      let fetchPermDenied = false;
       const fetchPromise = fs.readdir(dir, { withFileTypes: true }).then((dirents) => {
         const mapped = dirents.map((entry) => ({
           name: entry.name,
@@ -606,16 +619,19 @@ async function walkFiles(rootDir, options = {}) {
       }).catch((err) => {
         const code = err?.code;
         if (code === "EACCES" || code === "EPERM") {
-          permissionDeniedDirs.add(dir);
+          fetchPermDenied = true;
+          if (willCache) {
+            permissionDeniedDirs.add(dir);
+          }
         }
         return null;
       });
-      if (dirCache && dirCache.size < maxDirCacheEntries) {
+      if (willCache && dirCache) {
         dirCache.set(dir, fetchPromise);
       }
       const entries = await fetchPromise;
       if (entries === null) {
-        return permissionDeniedDirs.has(dir) ? { status: "eacces" } : { status: "error" };
+        return fetchPermDenied || permissionDeniedDirs.has(dir) ? { status: "eacces" } : { status: "error" };
       }
       return { status: "scanned", entries };
     } finally {
@@ -16558,9 +16574,10 @@ function isNoiseExcludedBasename(basename, flags) {
   }
   return false;
 }
-var RG_FATAL_STDERR_RE = /(?:regex parse error|error parsing glob|unrecognized|invalid\b|not a valid|flag .+ requires)/i;
-var RG_ENOENT_STDERR_RE = /(?:\bos error 2\b|\bENOENT\b|no such file or directory|cannot find the file)/i;
+var RG_FATAL_STDERR_RE = /(?:regex parse error|error parsing glob|flag .+ requires|^rg:\s*(?:unrecognized|invalid\b|not a valid))/i;
+var RG_ENOENT_STDERR_RE = /(?:\bos error (?:2|3)\b|\b(?:ENOENT|ERROR_PATH_NOT_FOUND)\b|no such file or directory|cannot find the (?:file|path))/i;
 var RG_PERMISSION_STDERR_RE = /(?:\bos error (?:1|5|13)\b|\b(?:EACCES|EPERM|ERROR_ACCESS_DENIED)\b|permission denied|access is denied)/i;
+var PERMISSION_DENIED_WARNING = "\n[warning: skipped unreadable file(s)/dir(s) due to permission denied]";
 function classifyRgExit2Stderr(stderrText) {
   const lines = String(stderrText || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (lines.length === 0) {
@@ -18193,6 +18210,17 @@ ${line.formatted}`);
   }
   return null;
 }
+function wrapCustomFitWithPermNote(customFit, permNote) {
+  if (!customFit || !permNote) return customFit;
+  const noteBytes = Buffer.byteLength(permNote, "utf8");
+  return (charBudget, byteBudget) => {
+    if (charBudget <= permNote.length || byteBudget <= noteBytes) {
+      return customFit(charBudget, byteBudget);
+    }
+    const fitted = customFit(charBudget - permNote.length, byteBudget - noteBytes);
+    return fitted !== null ? `${fitted}${permNote}` : null;
+  };
+}
 async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
   const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${query.path ? ` (in ${query.path})` : ""}`;
   try {
@@ -18343,7 +18371,7 @@ ${out}` };
       } : query.enclosing && !summaryMode ? { ...query, contextLines: 0 } : query;
       const res = await runContentSearch(execQuery, searchRoot);
       const budgetNote = res.budgetExceeded ? "; scan budget reached \u2014 narrow 'path' or 'glob'" : "";
-      const permNote = res.permissionDenied ? "\n[warning: skipped unreadable file(s)/dir(s) due to permission denied]" : "";
+      const permNote = res.permissionDenied ? PERMISSION_DENIED_WARNING : "";
       if (summaryMode) {
         const body = res.files.map((fm) => {
           const displayFile = formatMatchedFileHeader(fm);
@@ -18370,7 +18398,11 @@ ${body}${footer}${permNote}` };
           scanTruncated: res.truncated,
           budgetExceeded: res.budgetExceeded
         });
-        return { header, text: sec.text, customFit: sec.customFit };
+        return {
+          header,
+          text: `${sec.text}${permNote}`,
+          customFit: wrapCustomFitWithPermNote(sec.customFit, permNote)
+        };
       }
       if (isSymbol) {
         const sec = buildSymbolSection({
@@ -18383,7 +18415,11 @@ ${body}${footer}${permNote}` };
           budgetExceeded: res.budgetExceeded,
           formatSnippet: formatLineSnippet
         });
-        return { header, text: sec.text, customFit: sec.customFit };
+        return {
+          header,
+          text: `${sec.text}${permNote}`,
+          customFit: wrapCustomFitWithPermNote(sec.customFit, permNote)
+        };
       }
       const formattedBody = res.files.length === 0 && res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : formatFileMatches(res.files, res.totalMatches, res.truncated) + (res.budgetExceeded && res.files.length > 0 ? "\n... [scan budget reached \u2014 narrow 'path' or 'glob']" : "");
       const text = `${header}
@@ -18395,7 +18431,8 @@ ${formattedBody}${permNote}`;
           files: res.files,
           totalMatches: res.totalMatches,
           truncated: res.truncated,
-          contextLines: clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0)
+          contextLines: clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0),
+          ...res.permissionDenied ? { permissionDenied: true } : {}
         } : void 0
       };
     }
@@ -18552,16 +18589,21 @@ async function runBatchSearch(input, options = {}) {
         if (!ex.contentResult) {
           return ex.text;
         }
+        const permNote = ex.contentResult.permissionDenied ? PERMISSION_DENIED_WARNING : "";
+        const permNoteBytes = permNote ? Buffer.byteLength(permNote, "utf8") : 0;
+        const reservePerm = Boolean(
+          permNote && charBudget > permNote.length && byteBudget > permNoteBytes
+        );
         const budgeted = formatBudgetedContentSection({
           header: ex.header,
           files: ex.contentResult.files,
           totalMatches: ex.contentResult.totalMatches,
           maxResultsTruncated: ex.contentResult.truncated,
           contextLines: ex.contentResult.contextLines,
-          charBudget,
-          byteBudget
+          charBudget: reservePerm ? charBudget - permNote.length : charBudget,
+          byteBudget: reservePerm ? byteBudget - permNoteBytes : byteBudget
         });
-        if (budgeted !== null) return budgeted;
+        if (budgeted !== null) return reservePerm ? `${budgeted}${permNote}` : budgeted;
         if (ex.contentResult.contextLines > 0) {
           const matchOnlyFiles = ex.contentResult.files.map((fm) => ({
             ...fm,
@@ -18573,7 +18615,7 @@ ${formatFileMatches(
               matchOnlyFiles,
               ex.contentResult.totalMatches,
               ex.contentResult.truncated
-            )}`;
+            )}${permNote}`;
           }
         }
         return ex.text;

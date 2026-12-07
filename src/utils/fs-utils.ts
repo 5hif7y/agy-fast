@@ -471,6 +471,10 @@ export interface WalkDirEntry {
 }
 
 const DEFAULT_MAX_DIR_CACHE_ENTRIES = 10_000;
+const sharedDirCachePermissionDenied = new WeakMap<
+  Map<string, Promise<WalkDirEntry[] | null>>,
+  Set<string>
+>();
 
 export interface WalkOptions {
   maxFiles?: number;
@@ -533,7 +537,17 @@ export async function walkFiles(
   let timedOut = false;
   let dirsTruncated = false;
   let permissionDeniedCount = 0;
-  const permissionDeniedDirs = new Set<string>();
+  let permissionDeniedDirs: Set<string>;
+  if (dirCache) {
+    let shared = sharedDirCachePermissionDenied.get(dirCache);
+    if (!shared) {
+      shared = new Set<string>();
+      sharedDirCachePermissionDenied.set(dirCache, shared);
+    }
+    permissionDeniedDirs = shared;
+  } else {
+    permissionDeniedDirs = new Set<string>();
+  }
   let visitedDirs = 0;
 
   // Global concurrency semaphore caps simultaneous fs.readdir calls across all
@@ -649,6 +663,8 @@ export async function walkFiles(
     }
     activeReaddirs++;
     try {
+      const willCache = Boolean(dirCache && dirCache.size < maxDirCacheEntries);
+      let fetchPermDenied = false;
       const fetchPromise: Promise<WalkDirEntry[] | null> = fs
         .readdir(dir, { withFileTypes: true })
         .then((dirents) => {
@@ -663,16 +679,21 @@ export async function walkFiles(
         .catch((err) => {
           const code = (err as NodeJS.ErrnoException | undefined)?.code;
           if (code === "EACCES" || code === "EPERM") {
-            permissionDeniedDirs.add(dir);
+            fetchPermDenied = true;
+            if (willCache) {
+              permissionDeniedDirs.add(dir);
+            }
           }
           return null;
         });
-      if (dirCache && dirCache.size < maxDirCacheEntries) {
+      if (willCache && dirCache) {
         dirCache.set(dir, fetchPromise);
       }
       const entries = await fetchPromise;
       if (entries === null) {
-        return permissionDeniedDirs.has(dir) ? { status: "eacces" } : { status: "error" };
+        return fetchPermDenied || permissionDeniedDirs.has(dir)
+          ? { status: "eacces" }
+          : { status: "error" };
       }
       return { status: "scanned", entries };
     } finally {
