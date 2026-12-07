@@ -1259,14 +1259,11 @@ async function detectManifestsInDir(
       if (!hasFile("pyproject.toml")) return;
       try {
         const raw = await fs.readFile(path.join(dirPath, "pyproject.toml"), "utf8");
-        const tools: string[] = [];
-        if (/\[tool\.pytest/.test(raw)) tools.push("pytest");
-        if (/\[tool\.ruff/.test(raw)) tools.push("ruff");
-        if (/\[tool\.mypy/.test(raw)) tools.push("mypy");
-        if (/\[tool\.poetry/.test(raw)) tools.push("poetry");
-        if (/\[tool\.uv/.test(raw)) tools.push("uv");
+        const tools = (["pytest", "ruff", "mypy", "poetry", "uv"] as const).filter((tool) =>
+          new RegExp(`^\\s*\\[{1,2}tool\\.${tool}(?:\\s*\\]|\\.)`, "m").test(raw),
+        );
         if (
-          /^\s*\[tool\.pytest\b/m.test(raw) ||
+          tools.includes("pytest") ||
           /^\s*pytest\s*=/m.test(raw) ||
           /["']pytest(?:[\s"'<>=!~;\[]|$)/m.test(raw)
         ) {
@@ -1287,7 +1284,7 @@ async function detectManifestsInDir(
       if (!hasFile("Cargo.toml")) return;
       try {
         const raw = await fs.readFile(path.join(dirPath, "Cargo.toml"), "utf8");
-        const isWorkspace = /\[workspace\]/.test(raw);
+        const isWorkspace = /^\s*\[workspace\]/m.test(raw);
         hints.push(
           isWorkspace ? `${prefix}Cargo.toml (workspace)` : `${prefix}Cargo.toml`,
         );
