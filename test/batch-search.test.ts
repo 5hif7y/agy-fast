@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
+  classifyRgExit2Stderr,
   DEFAULT_LOCKFILE_EXCLUDES,
   DEFAULT_MINIFIED_EXCLUDES,
   DEFAULT_SOURCEMAP_EXCLUDES,
@@ -3460,6 +3461,202 @@ describe("batch_search", () => {
       assert.equal(await fs.access(markerProc).then(() => true, () => false), false);
     } finally {
       await fs.rm(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies ripgrep exit code 2 stderr across locales, OS codes, and fatal errors", () => {
+    assert.deepEqual(classifyRgExit2Stderr(""), { kind: "empty" });
+    assert.deepEqual(classifyRgExit2Stderr("  \n  "), { kind: "empty" });
+
+    // Broken symlinks / vanished files (ENOENT / os error 2)
+    assert.deepEqual(
+      classifyRgExit2Stderr("broken.ts: No such file or directory (os error 2)"),
+      { kind: "recoverable", hasPermissionDenied: false, hasNotFound: true },
+    );
+    assert.deepEqual(
+      classifyRgExit2Stderr("vanished.ts: ENOENT"),
+      { kind: "recoverable", hasPermissionDenied: false, hasNotFound: true },
+    );
+
+    // Linux permission errors (EACCES / EPERM / os error 13 / os error 1)
+    assert.deepEqual(
+      classifyRgExit2Stderr("secret.ts: Permission denied (os error 13)"),
+      { kind: "recoverable", hasPermissionDenied: true, hasNotFound: false },
+    );
+    assert.deepEqual(
+      classifyRgExit2Stderr("locked.ts: Operation not permitted (os error 1)"),
+      { kind: "recoverable", hasPermissionDenied: true, hasNotFound: false },
+    );
+    assert.deepEqual(
+      classifyRgExit2Stderr("dir/: EACCES\nother/: EPERM"),
+      { kind: "recoverable", hasPermissionDenied: true, hasNotFound: false },
+    );
+
+    // Windows permission errors (ERROR_ACCESS_DENIED / os error 5)
+    assert.deepEqual(
+      classifyRgExit2Stderr("secret.ts: Access is denied. (os error 5)"),
+      { kind: "recoverable", hasPermissionDenied: true, hasNotFound: false },
+    );
+    assert.deepEqual(
+      classifyRgExit2Stderr("secret.ts: ERROR_ACCESS_DENIED"),
+      { kind: "recoverable", hasPermissionDenied: true, hasNotFound: false },
+    );
+
+    // Localized OS error messages (Chinese, German)
+    assert.deepEqual(
+      classifyRgExit2Stderr("secret.ts: 拒绝访问。 (os error 5)"),
+      { kind: "recoverable", hasPermissionDenied: true, hasNotFound: false },
+    );
+    assert.deepEqual(
+      classifyRgExit2Stderr("missing.ts: 系统找不到指定的文件。 (os error 2)"),
+      { kind: "recoverable", hasPermissionDenied: false, hasNotFound: true },
+    );
+    assert.deepEqual(
+      classifyRgExit2Stderr("secret.ts: Keine Berechtigung (os error 13)"),
+      { kind: "recoverable", hasPermissionDenied: true, hasNotFound: false },
+    );
+
+    // Mixed recoverable ENOENT + EACCES
+    assert.deepEqual(
+      classifyRgExit2Stderr(
+        "missing.ts: 系统找不到指定的文件。 (os error 2)\nsecret.ts: 拒绝访问。 (os error 5)",
+      ),
+      { kind: "recoverable", hasPermissionDenied: true, hasNotFound: true },
+    );
+
+    // Fatal errors (and mixed recoverable + fatal) must not be swallowed
+    assert.deepEqual(
+      classifyRgExit2Stderr("regex parse error:\n    (\n    ^"),
+      { kind: "fatal" },
+    );
+    assert.deepEqual(
+      classifyRgExit2Stderr("error parsing glob '[abc': unclosed character class"),
+      { kind: "fatal" },
+    );
+    assert.deepEqual(
+      classifyRgExit2Stderr("unexpected rg failure without os error code"),
+      { kind: "fatal" },
+    );
+    assert.deepEqual(
+      classifyRgExit2Stderr(
+        "secret.ts: Permission denied (os error 13)\nregex parse error: unclosed group",
+      ),
+      { kind: "fatal" },
+    );
+  });
+
+  for (const forceNodeFallback of [false, true]) {
+    it(`preserves partial results on broken symlinks and unreadable files (forceNodeFallback=${forceNodeFallback})`, async () => {
+      const scanDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-partial-scan-"));
+      try {
+        await fs.writeFile(path.join(scanDir, "ok.ts"), 'export const ok = "PARTIAL_SCAN_TOK";\n', "utf8");
+        try {
+          await fs.symlink(path.join(scanDir, "does-not-exist.ts"), path.join(scanDir, "broken.ts"));
+        } catch {
+          // Windows without Developer Mode may disallow symlinks; continue with remaining checks.
+        }
+
+        const symlinkRes = await runBatchSearch(
+          {
+            cwd: scanDir,
+            queries: [
+              { type: "text", pattern: "PARTIAL_SCAN_TOK", outputMode: "files_with_matches" },
+              { type: "text", pattern: "PARTIAL_SCAN_TOK", outputMode: "count" },
+              { type: "text", pattern: "PARTIAL_SCAN_TOK" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(symlinkRes.isError, false);
+        for (const sec of symlinkRes.text.split("\n\n")) {
+          assert.match(sec, /ok\.ts/);
+          assert.doesNotMatch(sec, /ERROR:/);
+        }
+
+        if (process.platform !== "win32" && process.getuid?.() !== 0) {
+          await fs.mkdir(path.join(scanDir, "unreadable_dir"), { recursive: true });
+          await fs.writeFile(path.join(scanDir, "secret.ts"), 'export const s = "PARTIAL_SCAN_TOK";\n', "utf8");
+          await fs.writeFile(path.join(scanDir, "unreadable_dir", "x.ts"), 'export const x = "PARTIAL_SCAN_TOK";\n', "utf8");
+          await fs.chmod(path.join(scanDir, "secret.ts"), 0o000);
+          await fs.chmod(path.join(scanDir, "unreadable_dir"), 0o000);
+
+          const permRes = await runBatchSearch(
+            {
+              cwd: scanDir,
+              queries: [
+                { type: "text", pattern: "PARTIAL_SCAN_TOK", outputMode: "files_with_matches" },
+                { type: "text", pattern: "PARTIAL_SCAN_TOK", outputMode: "count" },
+                { type: "text", pattern: "PARTIAL_SCAN_TOK" },
+              ],
+            },
+            { forceNodeFallback },
+          );
+          assert.equal(permRes.isError, false);
+          for (const sec of permRes.text.split("\n\n")) {
+            assert.match(sec, /ok\.ts/);
+            assert.doesNotMatch(sec, /secret\.ts/);
+            assert.doesNotMatch(sec, /ERROR:/);
+            if (forceNodeFallback) {
+              assert.match(sec, /\[warning: skipped unreadable file\(s\)\/dir\(s\) due to permission denied\]/);
+            }
+          }
+        }
+
+        // Invalid regex must still fail fast (exit code 2 is not blindly treated as success)
+        const badRegex = await runBatchSearch(
+          {
+            cwd: scanDir,
+            queries: [{ type: "regex", pattern: "[unclosed" }],
+          },
+          { forceNodeFallback },
+        );
+        assert.match(badRegex.text, /ERROR:/);
+      } finally {
+        await fs.chmod(path.join(scanDir, "secret.ts"), 0o644).catch(() => {});
+        await fs.chmod(path.join(scanDir, "unreadable_dir"), 0o755).catch(() => {});
+        await fs.rm(scanDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("supports hidden searchRoot (.github) with non-hidden user globs (*.yml) in rg and Node", async () => {
+    const ghDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-gh-glob-"));
+    try {
+      await fs.mkdir(path.join(ghDir, ".github", "workflows"), { recursive: true });
+      await fs.writeFile(
+        path.join(ghDir, ".github", "workflows", "ci.yml"),
+        "name: CI\nruns-on: ubuntu-latest\n",
+        "utf8",
+      );
+      await fs.writeFile(path.join(ghDir, ".github", "CODEOWNERS"), "* @owner\n", "utf8");
+
+      const rgRes = await runBatchSearch(
+        {
+          cwd: ghDir,
+          queries: [
+            { type: "text", pattern: "ubuntu-latest", path: ".github", glob: "*.yml", outputMode: "files_with_matches" },
+            { type: "text", pattern: "ubuntu-latest", path: ".github", glob: "**/*.yml", outputMode: "files_with_matches" },
+          ],
+        },
+        { forceNodeFallback: false },
+      );
+      const nodeRes = await runBatchSearch(
+        {
+          cwd: ghDir,
+          queries: [
+            { type: "text", pattern: "ubuntu-latest", path: ".github", glob: "*.yml", outputMode: "files_with_matches" },
+            { type: "text", pattern: "ubuntu-latest", path: ".github", glob: "**/*.yml", outputMode: "files_with_matches" },
+          ],
+        },
+        { forceNodeFallback: true },
+      );
+      assert.equal(rgRes.isError, false);
+      assert.equal(rgRes.text, nodeRes.text);
+      const secs = rgRes.text.split("\n\n");
+      assert.match(secs[0]!, /\.github\/workflows\/ci\.yml/);
+      assert.match(secs[1]!, /\.github\/workflows\/ci\.yml/);
+    } finally {
+      await fs.rm(ghDir, { recursive: true, force: true });
     }
   });
 });
