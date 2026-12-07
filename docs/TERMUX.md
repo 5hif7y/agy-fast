@@ -28,4 +28,11 @@ node scripts/test.mjs
 
 ## 4. Preserving Local Rule Overrides
 
-Place Termux-specific agent routing rules in `rules/AGENTS.local.md` (gitignored and preserved across plugin updates).
+Place Termux-specific agent routing rules in `rules/AGENTS.local.md` (gitignored and preserved across plugin updates) with the YAML frontmatter required by Antigravity:
+
+```markdown
+---
+trigger: always_on
+---
+```
+
