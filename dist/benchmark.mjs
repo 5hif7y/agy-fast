@@ -2831,7 +2831,7 @@ async function analyzePathsByUsage(inputs, options = {}) {
     }
   };
 }
-function evaluateBenchmarkDiagnostics(m) {
+function evaluateBenchmarkDiagnostics(m, options) {
   const diagnostics = [];
   if (m.editFileCalls >= 4 && m.redundantSameTurnEditFileCalls >= 3 && m.redundantSameTurnEditFileCalls / m.editFileCalls >= 0.25) {
     const rate = m.redundantSameTurnEditFileCalls / m.editFileCalls;
@@ -2858,12 +2858,13 @@ function evaluateBenchmarkDiagnostics(m) {
       message: `Single-command run_checks calls: ${m.runChecksSingleCommandCalls}/${rcTotal} (${pct(rate)}); route standalone single commands and stdout probes to run_command.`
     });
   }
-  if (m.swarmWorkerSessions >= 3 && m.swarmWorkerSessions - m.swarmWorkerSessionsWithAgyFast >= 2 && m.swarmWorkerSessionsWithAgyFast / m.swarmWorkerSessions < 0.5) {
-    const rate = m.swarmWorkerSessionsWithAgyFast / m.swarmWorkerSessions;
+  const cov = options?.coverageMetrics ?? m;
+  if (cov.swarmWorkerSessions >= 3 && cov.swarmWorkerSessions - cov.swarmWorkerSessionsWithAgyFast >= 2 && cov.swarmWorkerSessionsWithAgyFast / cov.swarmWorkerSessions < 0.5) {
+    const rate = cov.swarmWorkerSessionsWithAgyFast / cov.swarmWorkerSessions;
     diagnostics.push({
       code: "swarm-low-coverage",
       severity: "warn",
-      message: `Swarm worker agy-fast coverage is ${m.swarmWorkerSessionsWithAgyFast}/${m.swarmWorkerSessions} (${pct(rate)}); include agy-fast swarm-brief --cli guidance in coordinator briefs.`
+      message: `Swarm worker agy-fast coverage is ${cov.swarmWorkerSessionsWithAgyFast}/${cov.swarmWorkerSessions} (${pct(rate)}); include agy-fast swarm-brief --cli guidance in coordinator briefs.`
     });
   }
   return diagnostics;
@@ -3122,7 +3123,9 @@ function formatUsageSplitMarkdown(split) {
   appendSessionKindTable("## Subagent Sessions Only", split.bySessionKind?.subagent);
   appendSessionKindTable("## Swarm Worker Sessions Only", split.bySessionKind?.swarm);
   if (wf.sessions > 0) {
-    const wfDiagBlock = formatDiagnosticsMarkdown(evaluateBenchmarkDiagnostics(wf));
+    const wfDiagBlock = formatDiagnosticsMarkdown(
+      evaluateBenchmarkDiagnostics(wf, { coverageMetrics: overall })
+    );
     if (wfDiagBlock) {
       lines.push("", wfDiagBlock);
     }

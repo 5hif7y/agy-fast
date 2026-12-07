@@ -3782,11 +3782,65 @@ describe("benchmark analyzer & CLI", () => {
     assert.match(noisyMd, /- \[warn\] Swarm worker agy-fast coverage is 1\/4 \(25\.0%\)/);
 
     const healthySplitMd = formatUsageSplitMarkdown({
-      overall: noisyMetrics,
-      withAgyFast: { ...base, sessions: 2, editFileCalls: 10, redundantSameTurnEditFileCalls: 1 },
-      withoutAgyFast: noisyMetrics,
+      overall: {
+        ...base,
+        sessions: 6,
+        editFileCalls: 12,
+        redundantSameTurnEditFileCalls: 3,
+        swarmWorkerSessions: 4,
+        swarmWorkerSessionsWithAgyFast: 3,
+      },
+      withAgyFast: {
+        ...base,
+        sessions: 4,
+        editFileCalls: 10,
+        redundantSameTurnEditFileCalls: 1,
+        swarmWorkerSessions: 3,
+        swarmWorkerSessionsWithAgyFast: 3,
+      },
+      withoutAgyFast: {
+        ...base,
+        sessions: 2,
+        editFileCalls: 2,
+        redundantSameTurnEditFileCalls: 2,
+        swarmWorkerSessions: 1,
+        swarmWorkerSessionsWithAgyFast: 0,
+      },
     });
     assert.doesNotMatch(healthySplitMd, /## Actionable Diagnostics/);
+
+    // In real usage splits, withAgyFast always has 100% swarm coverage inside its own bucket;
+    // swarm-low-coverage must evaluate against `overall` while tool hygiene evaluates on `withAgyFast`.
+    const realisticLowSwarmSplitMd = formatUsageSplitMarkdown({
+      overall: {
+        ...base,
+        sessions: 5,
+        editFileCalls: 10,
+        redundantSameTurnEditFileCalls: 1,
+        swarmWorkerSessions: 4,
+        swarmWorkerSessionsWithAgyFast: 1,
+      },
+      withAgyFast: {
+        ...base,
+        sessions: 2,
+        editFileCalls: 10,
+        redundantSameTurnEditFileCalls: 1,
+        swarmWorkerSessions: 1,
+        swarmWorkerSessionsWithAgyFast: 1,
+      },
+      withoutAgyFast: {
+        ...base,
+        sessions: 3,
+        swarmWorkerSessions: 3,
+        swarmWorkerSessionsWithAgyFast: 0,
+      },
+    });
+    assert.match(realisticLowSwarmSplitMd, /## Actionable Diagnostics/);
+    assert.match(
+      realisticLowSwarmSplitMd,
+      /- \[warn\] Swarm worker agy-fast coverage is 1\/4 \(25\.0%\)/,
+    );
+    assert.doesNotMatch(realisticLowSwarmSplitMd, /- \[warn\] Redundant same-turn edit_file/);
 
     const noisySplitMd = formatUsageSplitMarkdown({
       overall: noisyMetrics,
