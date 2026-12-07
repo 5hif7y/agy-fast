@@ -3472,26 +3472,46 @@ describe("batch_search", () => {
       await fs.writeFile(path.join(engDir, "single.ts"), 'export const val = "FOO_BAR";\n', "utf8");
       await fs.writeFile(path.join(engDir, "other.ts"), 'export const other = "foo_baz";\n', "utf8");
 
-      // 1. auto (default) and rg keep ripgrep as default for both single-file and multi-file Rust regex (?i)foo
+      const hasRg = await isRipgrepAvailable();
+
+      // 1. auto (default) and rg keep ripgrep as default for both single-file and multi-file searches
       for (const mode of [undefined, "auto", "rg"] as const) {
         if (mode === undefined) delete process.env.AGY_FAST_SEARCH_ENGINE;
         else process.env.AGY_FAST_SEARCH_ENGINE = mode;
 
-        const singleRegex = await runBatchSearch({
-          cwd: engDir,
-          queries: [{ type: "regex", pattern: "(?i)foo", path: "single.ts" }],
-        });
-        assert.equal(singleRegex.isError, false);
-        assert.match(singleRegex.text, /single\.ts/);
-        assert.match(singleRegex.text, /FOO_BAR/);
+        if (hasRg) {
+          const singleRegex = await runBatchSearch({
+            cwd: engDir,
+            queries: [{ type: "regex", pattern: "(?i)foo", path: "single.ts" }],
+          });
+          assert.equal(singleRegex.isError, false);
+          assert.match(singleRegex.text, /single\.ts/);
+          assert.match(singleRegex.text, /FOO_BAR/);
 
-        const multiRegex = await runBatchSearch({
-          cwd: engDir,
-          queries: [{ type: "regex", pattern: "(?i)foo", outputMode: "files_with_matches" }],
-        });
-        assert.equal(multiRegex.isError, false);
-        assert.match(multiRegex.text, /single\.ts/);
-        assert.match(multiRegex.text, /other\.ts/);
+          const multiRegex = await runBatchSearch({
+            cwd: engDir,
+            queries: [{ type: "regex", pattern: "(?i)foo", outputMode: "files_with_matches" }],
+          });
+          assert.equal(multiRegex.isError, false);
+          assert.match(multiRegex.text, /single\.ts/);
+          assert.match(multiRegex.text, /other\.ts/);
+        } else {
+          const singleRegex = await runBatchSearch({
+            cwd: engDir,
+            queries: [{ type: "regex", pattern: "FOO_BAR", path: "single.ts" }],
+          });
+          assert.equal(singleRegex.isError, false);
+          assert.match(singleRegex.text, /single\.ts/);
+          assert.match(singleRegex.text, /FOO_BAR/);
+
+          const multiRegex = await runBatchSearch({
+            cwd: engDir,
+            queries: [{ type: "regex", pattern: "foo_baz|FOO_BAR", outputMode: "files_with_matches" }],
+          });
+          assert.equal(multiRegex.isError, false);
+          assert.match(multiRegex.text, /single\.ts/);
+          assert.match(multiRegex.text, /other\.ts/);
+        }
 
         // Invalid regex preserves error behavior
         const badRegex = await runBatchSearch({
