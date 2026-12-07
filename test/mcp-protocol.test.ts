@@ -2775,4 +2775,38 @@ describe("MCP Stdio Server end-to-end", () => {
       assert.doesNotMatch(callText, /hello \$\{name\}/);
     }
   });
+
+  it("steers run_checks tool description toward run_command for single/stdout calls and keeps schemas <= 1280B (#169)", async () => {
+    const MAX_TOOL_SCHEMA_BYTES = 1280;
+    for (const compat of ["standard", "minimal"] as const) {
+      const res = await sendMessagesToServer(
+        [
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-03-26",
+              capabilities: {},
+              clientInfo: { name: "test", version: "1.0.0" },
+            },
+          }) + "\n",
+          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) + "\n",
+        ],
+        {},
+        [`--schema-compat=${compat}`],
+      );
+      assert.equal(res.code, 0, res.stderr);
+      const lines = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
+      const tools = lines.find((l) => l.id === 2)?.result?.tools as Array<{
+        name: string;
+        description: string;
+      }>;
+      const rc = tools.find((tool) => tool.name === "run_checks")!;
+      const bytes = Buffer.byteLength(JSON.stringify(rc), "utf8");
+      assert.ok(bytes <= MAX_TOOL_SCHEMA_BYTES, `run_checks (${compat}) is ${bytes}B > ${MAX_TOOL_SCHEMA_BYTES}B`);
+      assert.match(rc.description, /for 1 command or stdout inspection, use run_command/);
+      assert.match(rc.description, /use 'full' ONLY to inspect passing \(exit-0\) warnings/);
+    }
+  });
 });

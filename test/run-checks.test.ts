@@ -2442,6 +2442,96 @@ describe("run_checks", () => {
     }
   });
 
+  it("nudges clean untruncated 1-command and full-mode run_checks calls without affecting noisy, failing, or tight-budget runs (#169)", async () => {
+    const nodeBin = JSON.stringify(process.execPath);
+    const prevSpill = process.env.AGY_FAST_SPILL;
+    process.env.AGY_FAST_SPILL = "off";
+    try {
+      // 1. Untruncated single-command full mode with stdout -> steers to run_command / compact
+      const singleFull = await runChecks({
+        outputMode: "full",
+        commands: [{ name: "probe", command: `${nodeBin} -e "console.log('PROBE_OK')"` }],
+      });
+      assert.equal(singleFull.isError, false);
+      assert.match(singleFull.text, /PROBE_OK/);
+      assert.match(
+        singleFull.text,
+        /Tip: use run_command for 1 command or stdout probes; omit outputMode \("compact"\) for pass\/fail checks\./,
+      );
+
+      // 2. Untruncated multi-command full mode with passing stdout -> steers to compact / exit-0 warnings only
+      const multiFull = await runChecks({
+        outputMode: "full",
+        commands: [
+          { name: "c1", command: `${nodeBin} -e "console.log('OUT_1')"` },
+          { name: "c2", command: `${nodeBin} -e "console.log('OUT_2')"` },
+        ],
+      });
+      assert.equal(multiFull.isError, false);
+      assert.match(multiFull.text, /OUT_1/);
+      assert.match(
+        multiFull.text,
+        /Tip: omit outputMode \(defaults to "compact"\) for pass\/fail checks; reserve "full" for exit-0 warnings\./,
+      );
+
+      // 3. Single lightweight command in compact mode (<=10 KB) -> steers to run_command
+      const singleCompactLight = await runChecks({
+        outputMode: "compact",
+        commands: [{ name: "short", command: `${nodeBin} -e "console.log('LIGHT_OK')"` }],
+      });
+      assert.equal(singleCompactLight.isError, false);
+      assert.match(
+        singleCompactLight.text,
+        /Tip: for 1 lightweight command, prefer run_command; reserve run_checks for >=2 commands or >10KB noisy logs\./,
+      );
+
+      // 4. Single noisy command in compact mode (>10 KB raw stdout) is legitimate -> no nudge
+      const singleCompactNoisy = await runChecks({
+        outputMode: "compact",
+        commands: [{ name: "noisy", command: `${nodeBin} -e "console.log('X'.repeat(11000))"` }],
+      });
+      assert.equal(singleCompactNoisy.isError, false);
+      assert.doesNotMatch(singleCompactNoisy.text, /Tip: for 1 lightweight command/);
+
+      // 5. Failing commands, ANSI-only full pass, and failFast skip never emit clean usage tip
+      const failingSingle = await runChecks({
+        outputMode: "full",
+        commands: [{ name: "fail", command: `${nodeBin} -e "console.error('BOOM'); process.exit(1)"` }],
+      });
+      assert.doesNotMatch(failingSingle.text, /Tip:/);
+
+      const ansiPass = await runChecks({
+        outputMode: "full",
+        commands: [{ name: "ansi", command: `${nodeBin} -e "process.stdout.write('\\x1b[0m')"` }],
+      });
+      assert.doesNotMatch(ansiPass.text, /Tip:/);
+
+      const failFastRes = await runChecks({
+        outputMode: "full",
+        failFast: true,
+        concurrency: 1,
+        commands: [
+          { name: "f", command: `${nodeBin} -e "process.exit(1)"` },
+          { name: "s", command: `${nodeBin} -e "console.log('NEVER')"` },
+        ],
+      });
+      assert.doesNotMatch(failFastRes.text, /Tip:/);
+
+      // 6. Tight maxChars budget skips tip rather than overflowing or truncating
+      const tightBudget = await runChecks({
+        outputMode: "compact",
+        maxChars: 500,
+        commands: [{ name: "tight", command: `${nodeBin} -e "console.log('TIGHT_OK')"` }],
+      });
+      assert.equal(tightBudget.isError, false);
+      assert.ok(tightBudget.text.length <= 500);
+      assert.doesNotMatch(tightBudget.text, /Tip: for 1 lightweight command/);
+    } finally {
+      if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
+      else process.env.AGY_FAST_SPILL = prevSpill;
+    }
+  });
+
   it("extracts compact pass summaries, shrinks all-PASS overflow with spill footer, and enforces <= 8800B multibyte clamp", async () => {
     const loneSurrogateRe =
       /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
@@ -3114,10 +3204,11 @@ describe("run_checks", () => {
       });
       assert.equal(passRes.isError, false);
       const passLines = passRes.text.trim().split("\n");
-      // Header + blank separator + 1 single-line PASS bullet
-      assert.equal(passLines.length, 3, `Expected 1-line PASS bullet, got:\n${passRes.text}`);
-      assert.ok(passLines[2]!.length < 350, `Expected compact PASS bullet < 350 chars, got ${passLines[2]!.length}`);
-      assert.match(passLines[2]!, /INLINE_OK/);
+      const passContentLines = passLines.filter((l) => !l.startsWith("Tip: "));
+      // Header + blank separator + 1 single-line PASS bullet (+ optional 1-line #169 single-cmd tip)
+      assert.equal(passContentLines.length, 3, `Expected 1-line PASS bullet, got:\n${passRes.text}`);
+      assert.ok(passContentLines[2]!.length < 350, `Expected compact PASS bullet < 350 chars, got ${passContentLines[2]!.length}`);
+      assert.match(passContentLines[2]!, /INLINE_OK/);
 
       // Long failing inline script must cap its echoed command in pass1Block measurement so
       // it does NOT waste ~1,300+ chars of water-fill budget at a sibling failure's expense.
