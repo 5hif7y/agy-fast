@@ -18420,7 +18420,8 @@ async function runBatchSearch(input, options = {}) {
   const needsTextSearch = queries.some(
     (q) => q.type === "text" || q.type === "regex" || q.type === "symbol" || q.type === "related"
   );
-  const useRg = needsTextSearch && !options.forceNodeFallback && await isRipgrepAvailable();
+  const engineOverride = (process.env.AGY_FAST_SEARCH_ENGINE || "auto").trim().toLowerCase();
+  const useRg = engineOverride !== "node" && needsTextSearch && !options.forceNodeFallback && await isRipgrepAvailable();
   const callTimeoutMs = options.callTimeoutMs !== void 0 && Number.isFinite(options.callTimeoutMs) && options.callTimeoutMs > 0 ? Math.max(1, Math.trunc(options.callTimeoutMs)) : DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS;
   const walkTimeoutMs = options.walkTimeoutMs !== void 0 && Number.isFinite(options.walkTimeoutMs) && options.walkTimeoutMs > 0 ? Math.max(1, Math.trunc(options.walkTimeoutMs)) : DEFAULT_WALK_TIMEOUT_MS;
   const walkMaxDirs = options.walkMaxDirs !== void 0 && Number.isFinite(options.walkMaxDirs) && options.walkMaxDirs > 0 ? Math.max(1, Math.trunc(options.walkMaxDirs)) : DEFAULT_WALK_MAX_DIRS;

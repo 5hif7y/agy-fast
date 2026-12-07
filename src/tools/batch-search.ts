@@ -3439,8 +3439,12 @@ export async function runBatchSearch(
       q.type === "symbol" ||
       q.type === "related",
   );
+  const engineOverride = (process.env.AGY_FAST_SEARCH_ENGINE || "auto").trim().toLowerCase();
   const useRg =
-    needsTextSearch && !options.forceNodeFallback && (await isRipgrepAvailable());
+    engineOverride !== "node" &&
+    needsTextSearch &&
+    !options.forceNodeFallback &&
+    (await isRipgrepAvailable());
 
   const callTimeoutMs =
     options.callTimeoutMs !== undefined &&
