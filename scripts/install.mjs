@@ -5227,8 +5227,8 @@ function renderSwarmBrief(selectedTools, mcpEntryPosix, platform = process.platf
   if (enabled.has("apply_edits")) {
     const jsonHint =
       platform === "win32"
-        ? "UTF-8 JSON `{\"edits\":[...]}` via `--from-file`; omit `startLine`/`endLine` on unique blocks"
-        : "UTF-8 JSON `{\"edits\":[...]}` via `--from-file` or `--stdin`; omit `startLine`/`endLine` on unique blocks";
+        ? "inline `--path f --old a --new b`, or UTF-8 JSON via `--from-file` / `--json-b64`; omit `startLine`/`endLine` on unique blocks"
+        : "inline `--path f --old a --new b`, or UTF-8 JSON via `--from-file` / `--json` / `--json-b64` / `--stdin`; omit `startLine`/`endLine` on unique blocks";
     lines.push(`- \`edit\`: \`--cli edit --best-effort --from-file edits.json\` (${jsonHint})`);
   }
   if (enabled.has("run_checks")) {

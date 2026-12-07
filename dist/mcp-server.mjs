@@ -20777,10 +20777,14 @@ function formatCliUsage() {
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all; one --path per query scope)",
     "  check   | run_checks    <cmd...> [--compact|--full] [--output-mode compact|full] [--fail-fast] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
     "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>]",
-    "                          [--verify-timeout <sec>] [--max-verify-chars <N>] --from-file <edits.json> | --json '<json>' | --stdin",
+    "                          [--verify-timeout <sec>] [--max-verify-chars <N>]",
+    "                          --path <file> --old <target> --new <replacement> [--replace-all] [--start-line <N>] [--end-line <N>]",
+    "                          | --from-file <edits.json> | --json '<json>' | --json-b64 <base64> | --stdin",
+    "                          (e.g. --cli edit --path src/a.ts --old 'v1' --new 'v2')",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
     "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
+    "  --json-b64 <base64>     Pass Base64-encoded UTF-8 JSON payload inline (safe for Windows/PowerShell quoting)",
     "  --file|--from-file <p>  Read tool arguments JSON from a UTF-8 file",
     "  --stdin                 Read tool arguments JSON from stdin (or pipe/heredoc with no positional args)",
     "  --cwd <dir>             Override working directory (defaults to shell CWD)",
@@ -20907,6 +20911,43 @@ function parseJsonPayload(rawText, tool) {
   }
   throw new Error(`JSON input for '${tool}' must be an object (or shorthand array).`);
 }
+function decodeJsonBase64Payload(raw, tool) {
+  const cleaned = raw.replace(/\s+/g, "");
+  if (!cleaned) {
+    throw new Error("'--json-b64' payload cannot be empty.");
+  }
+  if (cleaned.length % 4 === 1 || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(cleaned) || cleaned.includes("=") && cleaned.length % 4 !== 0) {
+    throw new Error("Invalid base64 payload in '--json-b64'.");
+  }
+  const padCount = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+  const normalized = cleaned.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = normalized.length % 4 === 0 ? normalized : normalized + "=".repeat(4 - normalized.length % 4);
+  const expectedDecodedBytes = Math.floor(padded.length * 3 / 4) - padCount;
+  if (expectedDecodedBytes > MAX_CLI_STDIN_BYTES) {
+    throw new Error(`--json-b64 payload exceeds ${MAX_CLI_STDIN_BYTES} bytes limit`);
+  }
+  const buf = Buffer.from(padded, "base64");
+  if (buf.length > MAX_CLI_STDIN_BYTES) {
+    throw new Error(`--json-b64 payload exceeds ${MAX_CLI_STDIN_BYTES} bytes limit`);
+  }
+  const utf16 = detectUtf16Bom(buf);
+  if (utf16) {
+    throw new Error(
+      `--json-b64 payload is encoded as ${utf16}; encode UTF-8 JSON instead.`
+    );
+  }
+  let decodedText;
+  try {
+    decodedText = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    throw new Error("Invalid UTF-8 bytes inside '--json-b64' payload.");
+  }
+  const trimmed = decodedText.replace(/^\uFEFF/, "").trim();
+  if (!trimmed) {
+    throw new Error("'--json-b64' payload is empty.");
+  }
+  return parseJsonPayload(trimmed, tool);
+}
 function applySearchModifiers(q, mods) {
   return {
     ...q,
@@ -20935,6 +20976,7 @@ var BATCH_SEARCH_VALUE_LONG_FLAGS = /* @__PURE__ */ new Set([
   "--cwd",
   "--max-chars",
   "--json",
+  "--json-b64",
   "--file",
   "--from-file",
   "--text",
@@ -20964,7 +21006,11 @@ var VALUE_LONG_FLAGS = /* @__PURE__ */ new Set([
   "--timeout",
   "--verify",
   "--verify-timeout",
-  "--max-verify-chars"
+  "--max-verify-chars",
+  "--old",
+  "--new",
+  "--start-line",
+  "--end-line"
 ]);
 var BATCH_SEARCH_SHORT_FLAGS = /* @__PURE__ */ new Set([
   "-h",
@@ -21027,10 +21073,10 @@ var MISUSED_FLAG_HINTS = {
     "--files": "Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts)."
   },
   apply_edits: {
-    "--edits": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
-    "--hunks": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
-    "--path": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
-    "--target": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin."
+    "--edits": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', --json-b64 <base64>, or --stdin (or inline --path <file> --old <target> --new <replacement>).",
+    "--hunks": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', --json-b64 <base64>, or --stdin (or inline --path <file> --old <target> --new <replacement>).",
+    "--target": "Use --old <target> --new <replacement> after --path <file> (or pass JSON via --from-file / --json / --json-b64 / --stdin).",
+    "--replacement": "Use --new <replacement> after --old <target> (or pass JSON via --from-file / --json / --json-b64 / --stdin)."
   },
   run_checks: {
     "--commands": 'Pass commands as positional args instead (e.g. --cli check --compact "cmd1" "cmd2").',
@@ -21045,11 +21091,11 @@ function getMisusedFlagHint(tool, flag) {
   return hint ? ` ${hint}` : "";
 }
 var VALID_FLAGS_HINT = {
-  batch_search: "--cwd --text -t --regex -r --symbol -s --related --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --file --from-file --stdin",
-  quick_outline: "--cwd --skeleton --mode --max-chars --json --file --from-file --stdin",
-  read_slices: "--cwd --outline -o --symbol -s --max-chars --json --file --from-file --stdin",
-  apply_edits: "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
-  run_checks: "--cwd --compact --full --output-mode --fail-fast --concurrency --timeout --max-chars --json --file --from-file --stdin"
+  batch_search: "--cwd --text -t --regex -r --symbol -s --related --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --json-b64 --file --from-file --stdin",
+  quick_outline: "--cwd --skeleton --mode --max-chars --json --json-b64 --file --from-file --stdin",
+  read_slices: "--cwd --outline -o --symbol -s --max-chars --json --json-b64 --file --from-file --stdin",
+  apply_edits: "--cwd --path --old --new --replace-all --start-line --end-line --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --json-b64 --file --from-file --stdin",
+  run_checks: "--cwd --compact --full --output-mode --fail-fast --concurrency --timeout --max-chars --json --json-b64 --file --from-file --stdin"
 };
 function parseToolFlags(tool, rawArgs) {
   const opts = {
@@ -21060,7 +21106,42 @@ function parseToolFlags(tool, rawArgs) {
     implicitTypeQueryIndices: /* @__PURE__ */ new Set(),
     trailingSearchMods: {},
     outlineFiles: [],
-    symbolSpecs: []
+    symbolSpecs: [],
+    inlineEdits: []
+  };
+  let activeEditPath;
+  let activeEditHunks = [];
+  let pendingHunk = null;
+  const flushPendingHunk = () => {
+    if (!pendingHunk) return;
+    if (pendingHunk.replacement === void 0) {
+      throw new Error("'--old' requires a matching '--new <replacement>'.");
+    }
+    activeEditHunks.push({
+      target: pendingHunk.target,
+      replacement: pendingHunk.replacement,
+      ...pendingHunk.replaceAll ? { replaceAll: true } : {},
+      ...pendingHunk.startLine !== void 0 ? { startLine: pendingHunk.startLine } : {},
+      ...pendingHunk.endLine !== void 0 ? { endLine: pendingHunk.endLine } : {}
+    });
+    pendingHunk = null;
+  };
+  const flushActiveEditFile = () => {
+    flushPendingHunk();
+    if (activeEditPath === void 0) return;
+    if (activeEditHunks.length === 0) {
+      throw new Error(
+        `'--path ${activeEditPath}' requires at least one '--old <target> --new <replacement>' hunk.`
+      );
+    }
+    const existing = opts.inlineEdits.find((e) => e.path === activeEditPath);
+    if (existing) {
+      existing.hunks.push(...activeEditHunks);
+    } else {
+      opts.inlineEdits.push({ path: activeEditPath, hunks: activeEditHunks });
+    }
+    activeEditPath = void 0;
+    activeEditHunks = [];
   };
   let pendingMods = {};
   let pendingType;
@@ -21148,6 +21229,13 @@ function parseToolFlags(tool, rawArgs) {
         throw new Error("Cannot pass '--json' more than once.");
       }
       opts.jsonRaw = consumeValue();
+      continue;
+    }
+    if (arg === "--json-b64") {
+      if (opts.jsonB64Raw !== void 0) {
+        throw new Error("Cannot pass '--json-b64' more than once.");
+      }
+      opts.jsonB64Raw = consumeValue();
       continue;
     }
     if (arg === "--file" || arg === "--from-file") {
@@ -21335,6 +21423,51 @@ function parseToolFlags(tool, rawArgs) {
         continue;
       }
     } else if (tool === "apply_edits") {
+      if (arg === "--path") {
+        flushActiveEditFile();
+        const filePath = consumeValue();
+        if (!filePath.trim()) {
+          throw new Error("Missing file path after --path");
+        }
+        activeEditPath = filePath;
+        continue;
+      }
+      if (arg === "--old") {
+        if (activeEditPath === void 0) {
+          throw new Error("'--old' requires a preceding '--path <file>'.");
+        }
+        flushPendingHunk();
+        pendingHunk = { target: consumeValue() };
+        continue;
+      }
+      if (arg === "--new") {
+        if (!pendingHunk || pendingHunk.replacement !== void 0) {
+          throw new Error("'--new' must follow '--old <target>'.");
+        }
+        pendingHunk.replacement = consumeValue();
+        continue;
+      }
+      if (arg === "--replace-all") {
+        if (!pendingHunk) {
+          throw new Error("'--replace-all' requires an active '--old <target>' hunk.");
+        }
+        pendingHunk.replaceAll = true;
+        continue;
+      }
+      if (arg === "--start-line") {
+        if (!pendingHunk) {
+          throw new Error("'--start-line' requires an active '--old <target>' hunk.");
+        }
+        pendingHunk.startLine = parseIntFlag(arg, consumeValue());
+        continue;
+      }
+      if (arg === "--end-line") {
+        if (!pendingHunk) {
+          throw new Error("'--end-line' requires an active '--old <target>' hunk.");
+        }
+        pendingHunk.endLine = parseIntFlag(arg, consumeValue());
+        continue;
+      }
       if (arg === "--best-effort") {
         opts.bestEffort = true;
         continue;
@@ -21371,6 +21504,9 @@ function parseToolFlags(tool, rawArgs) {
     } else {
       opts.positionals.push(rawArg);
     }
+  }
+  if (tool === "apply_edits" && !opts.showHelp) {
+    flushActiveEditFile();
   }
   opts.trailingSearchType = afterDoubleDash && !dashDashConsumed ? dashDashType : pendingType;
   opts.trailingSearchMods = afterDoubleDash && !dashDashConsumed ? dashDashMods : pendingMods;
@@ -21422,24 +21558,29 @@ async function runAgyFastCli(argv, io = {}) {
     stderr.write("Error: '--cwd' must be a non-empty directory path.\n");
     return 1;
   }
-  const hasShorthandArgs = opts.positionals.length > 0 || opts.searchQueries.length > 0 || opts.outlineFiles.length > 0 || opts.trailingSearchType !== void 0 || Object.keys(opts.trailingSearchMods).length > 0 || opts.symbolSpecs.length > 0;
+  const hasShorthandArgs = opts.positionals.length > 0 || opts.searchQueries.length > 0 || opts.outlineFiles.length > 0 || opts.trailingSearchType !== void 0 || Object.keys(opts.trailingSearchMods).length > 0 || opts.symbolSpecs.length > 0 || opts.inlineEdits.length > 0;
   let jsonInput = null;
   try {
     const explicitJsonSources = [
       opts.jsonRaw !== void 0,
+      opts.jsonB64Raw !== void 0,
       opts.inputFile !== void 0,
       opts.explicitStdin
     ].filter(Boolean).length;
     if (explicitJsonSources > 1) {
-      throw new Error("Cannot combine '--json', '--file'/'--from-file', and '--stdin'.");
+      throw new Error(
+        "Cannot combine '--json', '--file'/'--from-file', and '--stdin' (or '--json-b64')."
+      );
     }
     if (explicitJsonSources > 0 && hasShorthandArgs) {
       throw new Error(
-        "Cannot combine JSON input ('--json'/'--file'/'--from-file'/'--stdin') with positional arguments or shorthand query/outline flags."
+        "Cannot combine JSON input ('--json'/'--json-b64'/'--file'/'--from-file'/'--stdin') with positional arguments or shorthand query/outline/edit flags."
       );
     }
     if (opts.jsonRaw !== void 0) {
       jsonInput = parseJsonPayload(opts.jsonRaw.replace(/^\uFEFF/, ""), tool);
+    } else if (opts.jsonB64Raw !== void 0) {
+      jsonInput = decodeJsonBase64Payload(opts.jsonB64Raw, tool);
     } else if (opts.inputFile !== void 0) {
       const trimmedInputFile = opts.inputFile.trim();
       const fileBaseDir = opts.cwd?.trim() ? resolvePath(opts.cwd.trim(), defaultCwd) : defaultCwd;
@@ -21621,16 +21762,23 @@ async function runAgyFastCli(argv, io = {}) {
     }
     result = await runReadSlices(payload);
   } else if (tool === "apply_edits") {
-    if (!jsonInput) {
+    if (opts.inlineEdits.length > 0 && opts.positionals.length > 0) {
       stderr.write(
-        `Error: 'edit' requires JSON input via --from-file <edits.json>, --json '<json>', or --stdin (e.g. {"edits":[...],"bestEffort":true}).
+        `Error: Unexpected positional argument '${opts.positionals[0]}' for 'edit'. Pass target file via '--path <file>'.
+`
+      );
+      return 1;
+    }
+    if (!jsonInput && opts.inlineEdits.length === 0) {
+      stderr.write(
+        `Error: 'edit' requires inline flags (--path <file> --old <target> --new <replacement>) or JSON input via --from-file <edits.json>, --json '<json>', --json-b64 <base64>, or --stdin (e.g. {"edits":[...],"bestEffort":true}).
 `
       );
       return 1;
     }
     const effectiveMaxVerifyChars = opts.maxVerifyChars ?? (opts.maxChars !== void 0 ? Math.max(300, Math.min(7500, opts.maxChars)) : void 0);
     const payload = {
-      ...jsonInput,
+      ...jsonInput ? jsonInput : { edits: opts.inlineEdits },
       cwd: effectiveCwd,
       ...opts.bestEffort !== void 0 ? { bestEffort: opts.bestEffort } : {},
       ...opts.dryRun !== void 0 ? { dryRun: opts.dryRun } : {},
