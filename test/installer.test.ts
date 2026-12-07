@@ -3503,6 +3503,25 @@ describe("installer", () => {
       assert.doesNotMatch(subsetOut, /`edit`:/);
       assert.doesNotMatch(subsetOut, /`slice`:/);
 
+      const readonlyOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "swarm-brief", "--quiet", "--profile", "readonly", "--target", customTarget],
+        { env, encoding: "utf8" },
+      );
+      assert.match(readonlyOut, /--cli <search\|outline\|slice>/);
+      assert.doesNotMatch(readonlyOut, /`edit`:/);
+      assert.doesNotMatch(readonlyOut, /`check`:/);
+
+      assert.throws(
+        () =>
+          execFileSync(
+            process.execPath,
+            [INSTALL_SCRIPT, "swarm-brief", "--profile", "readonly", "--tools", "batch_search"],
+            { env, encoding: "utf8" },
+          ),
+        /Cannot combine --profile and --tools/,
+      );
+
       assert.throws(
         () =>
           execFileSync(
@@ -3512,6 +3531,38 @@ describe("installer", () => {
           ),
         /only supported with the 'mcp-config' command/,
       );
+
+      assert.throws(
+        () =>
+          execFileSync(
+            process.execPath,
+            [INSTALL_SCRIPT, "swarm-brief", "--no-acp"],
+            { env, encoding: "utf8" },
+          ),
+        /--no-acp is not supported with the 'swarm-brief' command/,
+      );
+
+      // Verify doctor preserves --target on custom target installations
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp", "--target", customTarget],
+        { env, encoding: "utf8" },
+      );
+      const customDocOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--no-acp", "--target", customTarget],
+        { env, encoding: "utf8" },
+      );
+      const customTargetPosix = customTarget.split(path.sep).join("/");
+      const customScriptPosix = path.join(customTarget, "scripts", "install.mjs").split(path.sep).join("/");
+      assert.ok(
+        customDocOut.includes(`- Swarm brief : node "${customScriptPosix}" swarm-brief --target "${customTargetPosix}"`),
+        `doctor Swarm brief hint for --target must include --target flag, got:\n${customDocOut}`,
+      );
+
+      // Verify install.ps1 forwards swarm-brief without injecting install
+      const ps1Source = await fs.readFile(INSTALL_PS1, "utf8");
+      assert.match(ps1Source, /\$subcommands\s*=\s*@\([^)]*"swarm-brief"/);
 
       // Verify doctor falls back to npx -y agy-fast swarm-brief when targetDir/scripts/install.mjs is absent
       execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"], {
