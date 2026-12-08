@@ -10,16 +10,31 @@ import {
   analyzeTranscriptSessions,
   classifySessionKind,
   collectTranscriptFiles,
+  evaluateBenchmarkDiagnostics,
   filterStepsByTime,
   formatCompareMarkdown,
+  formatDiagnosticsMarkdown,
   formatMetricsMarkdown,
   formatUsageSplitMarkdown,
   loadSessionsFromFiles,
   parseTranscriptJsonl,
   parseTranscriptJsonlFile,
+  type BenchmarkMetrics,
   type SkippedTranscriptFile,
   type TranscriptStep,
 } from "../src/benchmark-core.js";
+import {
+  discoverLocalBrainDirs,
+  expandHomePath,
+  formatAnalyzeZeroSessionHint,
+  formatSkippedFilesWarning,
+  formatSurfacesZeroSessionHint,
+  getHomeDir,
+  isPermissionDeniedSkipped,
+  parsePositiveInt,
+  parseTimeFilter,
+  resolveSurfaceBrainDirs,
+} from "../src/utils/benchmark-cli-helpers.js";
 
 const BENCHMARK_CLI = path.resolve(process.cwd(), "dist", "benchmark.mjs");
 
@@ -1926,8 +1941,19 @@ describe("benchmark analyzer & CLI", () => {
       withoutAgyFast: m,
       withAgyFast: clean,
     });
-    assert.match(splitMd, /Prompt Cache misses \(non-compact\) \| 7 \| 7 \| 0 \| -100\.0% \|/);
+    // When one split bucket has 0 sessions, deltas stay "-" (matching per-kind subtables).
+    assert.match(splitMd, /Prompt Cache misses \(non-compact\) \| 7 \| 7 \| 0 \| - \|/);
+    assert.match(splitMd, /LLM turns \/ 10 logical ops \| 12\.00 \| 12\.00 \| 0\.00 \| - \|/);
     assert.match(splitMd, /Sustained cache collapse \(>=3 misses\) \| 1 runs \(4t\) \| 1 runs \(4t\) \| 0 runs \(0t\) \|/);
+
+    // When both buckets have >=1 session, delta computes normally.
+    const cleanWithSession = { ...clean, sessions: 1 };
+    const splitWithBoth = formatUsageSplitMarkdown({
+      overall: m,
+      withoutAgyFast: m,
+      withAgyFast: cleanWithSession,
+    });
+    assert.match(splitWithBoth, /Prompt Cache misses \(non-compact\) \| 7 \| 7 \| 0 \| -100\.0% \|/);
   });
 
   it("streams transcript JSONL line-by-line with full parity to parseTranscriptJsonl", async () => {
@@ -2191,8 +2217,11 @@ describe("benchmark analyzer & CLI", () => {
     assert.equal(m.agyCliCalls, 6);
     assert.equal(m.runCommandCalls, 2);
     assert.equal(m.agyCorruptedArgCalls, 1);
-    // Full-mode calls: #1 (eager), #3 (eager corrupted w/ full), #4 (--full), #6 (--output-mode full) = 4
+    // Full-mode calls: #1 (eager npm test -> check), #3 (eager corrupted w/ full -> unknown),
+    // #4 (--full npm test -> check), #6 (--output-mode full npm test -> check) = 4 total (3 check, 0 info)
     assert.equal(m.runChecksFullModeCalls, 4);
+    assert.equal(m.runChecksFullModeBuildTestCalls, 3);
+    assert.equal(m.runChecksFullModeReadonlyCalls, 0);
     // Single-cmd calls: #1 (1), #4 (1 after 2>&1 strip), #6 (1 via json) = 3 (#9 corrupted [false] excluded)
     assert.equal(m.runChecksSingleCommandCalls, 3);
     // Logical ops for 9 run_checks: 1 + 2 + 1(corrupted) + 1 + 2 + 1 + 1(stdin) + 2 + 1(corrupted cli) = 12; plus 2 raw run_command = 14
@@ -2200,15 +2229,61 @@ describe("benchmark analyzer & CLI", () => {
     assert.equal(m.totalLogicalOps, 14);
 
     const md = formatMetricsMarkdown(m);
-    assert.match(md, /run_checks hygiene \(full-mode \/ single-cmd\) \| 4\/9 \(44\.4%\) \/ 3\/9 \(33\.3%\) \|/);
+    assert.match(md, /run_checks hygiene \(full-mode \/ single-cmd\) \| 4\/9 \(44\.4%; check:3, info:0\) \/ 3\/9 \(33\.3%\) \|/);
     const cmpMd = formatCompareMarkdown(analyzeTranscriptSessions([]), m);
-    assert.match(cmpMd, /run_checks hygiene \(full-mode \/ single-cmd\) \| - \| 4\/9 \(44\.4%\) \/ 3\/9 \(33\.3%\) \| - \|/);
+    assert.match(cmpMd, /run_checks hygiene \(full-mode \/ single-cmd\) \| - \| 4\/9 \(44\.4%; check:3, info:0\) \/ 3\/9 \(33\.3%\) \| - \|/);
     const splitMd = formatUsageSplitMarkdown({
       overall: m,
       withAgyFast: m,
       withoutAgyFast: analyzeTranscriptSessions([]),
     });
-    assert.match(splitMd, /run_checks hygiene \(full-mode \/ single-cmd\) \| 4\/9 \(44\.4%\) \/ 3\/9 \(33\.3%\) \| - \| 4\/9 \(44\.4%\) \/ 3\/9 \(33\.3%\) \| - \|/);
+    assert.match(splitMd, /run_checks hygiene \(full-mode \/ single-cmd\) \| 4\/9 \(44\.4%; check:3, info:0\) \/ 3\/9 \(33\.3%\) \| - \| 4\/9 \(44\.4%; check:3, info:0\) \/ 3\/9 \(33\.3%\) \| - \|/);
+
+    // Verify readonly diagnostic full-mode calls classify separately from build/test full-mode calls
+    const mixedSteps = parseTranscriptJsonl(
+      [
+        JSON.stringify({
+          type: "USER_INPUT",
+          created_at: "2026-12-01T01:00:00Z",
+          content: "<USER_REQUEST>inspect env</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-01T01:00:01Z",
+          output_tokens: 150,
+          tool_calls: [
+            {
+              name: "mcp_agy-fast_fast_run_checks",
+              args: {
+                outputMode: "full",
+                commands: [{ command: "ls -la" }, { command: "git status --short" }],
+              },
+            },
+            {
+              name: "mcp_agy-fast_fast_run_checks",
+              args: {
+                outputMode: "full",
+                commands: [{ command: "pnpm run build && pnpm run typecheck" }, { command: "git status" }],
+              },
+            },
+            {
+              name: "run_command",
+              args: {
+                CommandLine: 'node dist/mcp-server.mjs --cli check --full "sw_vers" "uname -a"',
+              },
+            },
+          ],
+        }),
+      ].join("\n"),
+    );
+    const mixed = analyzeTranscriptSessions([mixedSteps]);
+    assert.equal(mixed.runChecksFullModeCalls, 3);
+    assert.equal(mixed.runChecksFullModeBuildTestCalls, 1);
+    assert.equal(mixed.runChecksFullModeReadonlyCalls, 2);
+    assert.match(
+      formatMetricsMarkdown(mixed),
+      /run_checks hygiene \(full-mode \/ single-cmd\) \| 3\/3 \(100\.0%; check:1, info:2\) \/ 0\/3 \(0\.0%\) \|/,
+    );
   });
 
   it("splits multimodal media and >=180k turns between USER_INPUT and tool-loaded GENERIC media (Issue #59)", () => {
@@ -2530,12 +2605,22 @@ describe("benchmark analyzer & CLI", () => {
     assert.equal(split.bySessionKind.swarm.withAgyFast.agyFastLogicalOps, 7);
     assert.equal(split.bySessionKind.swarm.withAgyFast.totalLogicalOps, 8);
 
-    // Verify markdown renders session types, logical ops, turns/10 ops, and Main Sessions Only apples-to-apples table
+    // Verify markdown renders session types, logical ops, turns/10 ops, and per-kind stratified tables
     const md = formatUsageSplitMarkdown(split);
     assert.match(md, /\| Session types \(main \/ subagent \/ swarm\) \| 2 \/ 1 \/ 1 \| 1 \/ 1 \/ 0 \| 1 \/ 0 \/ 1 \| - \|/);
     assert.match(md, /\| Logical ops \(agy-fast avg packing\) \| 30 \(agy-fast: 23, 2\.88x avg\) \| 6 \| 24 \(agy-fast: 23, 2\.88x avg\) \| - \|/);
     assert.match(md, /## Main Sessions Only \(Apples-to-Apples\)/);
     assert.match(md, /\| LLM turns \/ 10 logical ops \| 3\.50 \| 10\.00 \| 1\.88 \| -81\.2% \|/);
+    assert.match(md, /## Subagent Sessions Only/);
+    assert.match(md, /## Swarm Worker Sessions Only/);
+    // Single-sided subagent/swarm buckets must render "-" instead of misleading -100.0%/n/a deltas
+    const subagentSection = md.slice(md.indexOf("## Subagent Sessions Only"), md.indexOf("## Swarm Worker Sessions Only"));
+    assert.match(subagentSection, /\| Sessions \| 1 \| 1 \| 0 \| - \|/);
+    assert.match(subagentSection, /\| LLM turns \/ 10 logical ops \| 5\.00 \| 5\.00 \| 0\.00 \| - \|/);
+    const swarmSection = md.slice(md.indexOf("## Swarm Worker Sessions Only"));
+    assert.match(swarmSection, /\| Sessions \| 1 \| 0 \| 1 \| - \|/);
+    assert.match(swarmSection, /\| Logical ops \(agy-fast avg packing\) \| 8 \(agy-fast: 7, 2\.33x avg\) \| 0 \| 8 \(agy-fast: 7, 2\.33x avg\) \| - \|/);
+    assert.match(swarmSection, /\| LLM turns \/ 10 logical ops \| 1\.25 \| 0\.00 \| 1\.25 \| - \|/);
 
     // Verify CLI --split-usage --json emits bySessionKind end-to-end
     const splitCliJson = JSON.parse(
@@ -2636,6 +2721,48 @@ describe("benchmark analyzer & CLI", () => {
     );
     assert.equal(out.sessions, 4);
     assert.equal(out.totalOutputTokens, 100);
+
+    // --cli slice --symbol / positional path::sym ops counting and MCP symbols ops counting
+    const sliceSymDir = path.join(tmpDir, "slice-symbol-ops");
+    await fs.mkdir(sliceSymDir, { recursive: true });
+    await fs.writeFile(
+      path.join(sliceSymDir, "session.jsonl"),
+      [
+        JSON.stringify({
+          type: "USER_INPUT",
+          created_at: "2026-11-26T05:00:00Z",
+          content: "<USER_REQUEST>Inspect symbols</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-11-26T05:00:01Z",
+          input_tokens: 4_000,
+          cache_read_tokens: 10_000,
+          output_tokens: 150,
+          tool_calls: [
+            {
+              name: "mcp_agy-fast_fast_read_slices",
+              args: { symbols: ["src/a.ts::foo,bar"] },
+            },
+            {
+              name: "run_command",
+              args: {
+                CommandLine:
+                  "agy-fast-mcp --cli slice --symbol src/a.ts::foo,bar src/b.ts#baz lib.rs#Foo,Bar::baz \"src/c#/app.ts:1-2, 3-3\" src/c.ts:1-10",
+              },
+            },
+          ],
+        }),
+        JSON.stringify({ type: "GENERIC", created_at: "2026-11-26T05:00:02Z", content: "ok" }),
+        JSON.stringify({ type: "GENERIC", created_at: "2026-11-26T05:00:03Z", content: "ok" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const symReport = await analyzePathsByUsage([sliceSymDir]);
+    // MCP call packs 2 ops (foo, bar); CLI slice packs 2 (--symbol) + 1 (#baz) + 2 (lib.rs#Foo,Bar::baz) + 2 (spaced c# lineRanges) + 1 (lineRange) = 8 ops -> total 10
+    assert.equal(symReport.overall.agyFastLogicalOps, 10);
+    assert.equal(symReport.overall.agyCliCalls, 1);
+    assert.equal(symReport.overall.agyFastToolCalls.read_slices, 2);
   });
 
   it("excludes leading update_focus/update_steps from inflating streamWaitSec and tracks >=300k context, long SSE, network disconnects, and --query/--paths CLI ops", () => {
@@ -2927,5 +3054,799 @@ describe("benchmark analyzer & CLI", () => {
     assert.equal(qaOnly.totalOutputTokens, 1200);
     assert.equal(qaOnly.activeTimeSec, 0);
     assert.equal(qaOnly.effectiveTps, 0);
+  });
+
+  it("parses relative time windows, validates strict calendar dates, and rejects malformed inputs", () => {
+    const fixedNow = Date.parse("2026-03-01T15:30:00.000Z");
+
+    // Relative offsets (case-insensitive)
+    assert.equal(parseTimeFilter("30m", { nowMs: fixedNow }), fixedNow - 30 * 60_000);
+    assert.equal(parseTimeFilter("24H", { nowMs: fixedNow }), fixedNow - 24 * 3_600_000);
+    assert.equal(parseTimeFilter("7d", { nowMs: fixedNow }), fixedNow - 7 * 86_400_000);
+    assert.equal(parseTimeFilter("2W", { nowMs: fixedNow }), fixedNow - 14 * 86_400_000);
+    assert.equal(parseTimeFilter("36500d", { nowMs: fixedNow }), fixedNow - 36_500 * 86_400_000);
+    assert.equal(parseTimeFilter("now", { nowMs: fixedNow }), fixedNow);
+    assert.equal(parseTimeFilter("NOW", { nowMs: fixedNow }), fixedNow);
+
+    // Local day boundaries for today & yesterday (including month rollover)
+    const nowDate = new Date(fixedNow);
+    const expectedTodayStart = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate(),
+      0,
+      0,
+      0,
+      0,
+    ).getTime();
+    const expectedTodayEnd = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate(),
+      23,
+      59,
+      59,
+      999,
+    ).getTime();
+    const expectedYesterdayStart = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate() - 1,
+      0,
+      0,
+      0,
+      0,
+    ).getTime();
+    const expectedYesterdayEnd = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate() - 1,
+      23,
+      59,
+      59,
+      999,
+    ).getTime();
+    assert.equal(parseTimeFilter("today", { nowMs: fixedNow }), expectedTodayStart);
+    assert.equal(
+      parseTimeFilter("TODAY", { nowMs: fixedNow, endOfDayIfDateOnly: true }),
+      expectedTodayEnd,
+    );
+    assert.equal(parseTimeFilter("yesterday", { nowMs: fixedNow }), expectedYesterdayStart);
+    assert.equal(
+      parseTimeFilter("Yesterday", { nowMs: fixedNow, endOfDayIfDateOnly: true }),
+      expectedYesterdayEnd,
+    );
+
+    // Valid ISO-8601 dates & timestamps (including leap years)
+    assert.equal(parseTimeFilter("2024-02-29"), Date.parse("2024-02-29T00:00:00.000Z"));
+    assert.equal(
+      parseTimeFilter("2024-02-29", { endOfDayIfDateOnly: true }),
+      Date.parse("2024-02-29T23:59:59.999Z"),
+    );
+    assert.equal(parseTimeFilter("2000-02-29"), Date.parse("2000-02-29T00:00:00.000Z"));
+    assert.equal(
+      parseTimeFilter("2026-11-19T12:51:00+08:00"),
+      Date.parse("2026-11-19T12:51:00+08:00"),
+    );
+    assert.equal(
+      parseTimeFilter("2026-11-19 12:51:00.123456Z"),
+      Date.parse("2026-11-19T12:51:00.123Z"),
+    );
+    assert.equal(
+      parseTimeFilter("2026-11-19T12:51-0530"),
+      Date.parse("2026-11-19T12:51:00-05:30"),
+    );
+    assert.equal(
+      parseTimeFilter("2026-11-19 12:51:00"),
+      Date.parse("2026-11-19T12:51:00"),
+    );
+    assert.equal(
+      parseTimeFilter("2026-11-30 09:12:01 +08:00"),
+      Date.parse("2026-11-30T09:12:01+08:00"),
+    );
+    assert.equal(
+      parseTimeFilter("2026-11-30 09:12:01 +0800"),
+      Date.parse("2026-11-30T09:12:01+08:00"),
+    );
+    assert.equal(
+      parseTimeFilter("2026-11-30 09:12:01 Z"),
+      Date.parse("2026-11-30T09:12:01Z"),
+    );
+
+    // Reject impossible calendar dates (must never silently roll over!) and invalid times/relative inputs
+    for (const bad of [
+      "2026-02-31",
+      "2026-02-29",
+      "2026-02-29T12:00:00Z",
+      "1900-02-29",
+      "2026-13-01",
+      "2026-00-15",
+      "2026-04-31",
+      "2026-06-31",
+      "2026-01-00",
+      "2026-11-19T24:00:00Z",
+      "2026-11-19T12:60:00Z",
+      "2026-11-19T12:00:60Z",
+      "2026-11-19T12:00:00+25:00",
+      "2026-11-19T",
+      "2026-11-19 garbage",
+      "0m",
+      "0h",
+      "0d",
+      "0w",
+      "-7d",
+      "36501d",
+      "999999d",
+      "7.5d",
+      "7x",
+      "tomorrow",
+      "--json",
+      "",
+      "   ",
+      "7d\n",
+      "2026-11-19\0",
+      `${"9".repeat(10_000)}d`,
+    ]) {
+      assert.equal(parseTimeFilter(bad, { nowMs: fixedNow }), null, `expected null for ${JSON.stringify(bad)}`);
+    }
+
+    assert.equal(parsePositiveInt("7", 3650), 7);
+    assert.equal(parsePositiveInt("3650", 3650), 3650);
+    assert.equal(parsePositiveInt("3651", 3650), null);
+    assert.equal(parsePositiveInt("0", 3650), null);
+    assert.equal(parsePositiveInt("-5", 3650), null);
+    assert.equal(parsePositiveInt("--json", 3650), null);
+  });
+
+  it("handles Windows HOMEDRIVE+HOMEPATH, tilde expansion, antigravity-acp discovery, control-char rejection, and zero-session hints", async () => {
+    // 1. getHomeDir Windows fallback chain: USERPROFILE -> HOMEDRIVE+HOMEPATH -> HOME
+    assert.equal(
+      getHomeDir({ USERPROFILE: "C:\\Users\\Alice", HOMEDRIVE: "D:", HOMEPATH: "\\Users\\Bob" }, "win32"),
+      "C:\\Users\\Alice",
+    );
+    assert.equal(
+      getHomeDir({ HOMEDRIVE: "D:", HOMEPATH: "\\Users\\Bob", HOME: "/fallback" }, "win32"),
+      "D:\\Users\\Bob",
+    );
+    assert.equal(
+      getHomeDir({ HOME: "E:\\Home" }, "win32"),
+      "E:\\Home",
+    );
+    assert.equal(
+      getHomeDir({ HOME: "/home/alice", USERPROFILE: "/other" }, "linux"),
+      "/home/alice",
+    );
+
+    // 2. expandHomePath expands ~, ~/..., ~\... and rejects control chars
+    assert.equal(expandHomePath("~", { HOME: "/home/alice" }, "linux"), "/home/alice");
+    assert.equal(expandHomePath("~/alt-gemini", { HOME: "/home/alice" }, "linux"), "/home/alice/alt-gemini");
+    assert.equal(
+      expandHomePath("~\\alt-gemini", { HOMEDRIVE: "D:", HOMEPATH: "\\Users\\Bob" }, "win32"),
+      "D:\\Users\\Bob\\alt-gemini",
+    );
+    assert.equal(expandHomePath("~other/dir", { HOME: "/home/alice" }, "linux"), "~other/dir");
+    assert.equal(expandHomePath("/tmp/bad\npath", { HOME: "/home/alice" }, "linux"), null);
+    assert.equal(expandHomePath("/tmp/bad\rpath", { HOME: "/home/alice" }, "linux"), null);
+    assert.equal(expandHomePath("/tmp/bad\0path", { HOME: "/home/alice" }, "linux"), null);
+
+    // 3. discoverLocalBrainDirs includes ~/.gemini/antigravity-acp/brain, expands tilde env vars, and ignores control-char env vars
+    const discHome = path.join(tmpDir, "disc-home");
+    const altGemini = path.join(discHome, "alt-gemini");
+    const altAppData = path.join(discHome, "alt-appdata");
+    const homeAcpBrain = path.join(discHome, ".gemini", "antigravity-acp", "brain");
+    const altGeminiBrain = path.join(altGemini, "antigravity", "brain");
+    const altAppDataBrain = path.join(altAppData, "brain");
+    await Promise.all([
+      fs.mkdir(homeAcpBrain, { recursive: true }),
+      fs.mkdir(altGeminiBrain, { recursive: true }),
+      fs.mkdir(altAppDataBrain, { recursive: true }),
+    ]);
+
+    const dirs = await discoverLocalBrainDirs({
+      HOME: discHome,
+      USERPROFILE: discHome,
+      GEMINI_HOME: "~/alt-gemini",
+      ANTIGRAVITY_APP_DATA_DIR: "~/alt-appdata",
+    });
+    assert.ok(dirs.includes(path.resolve(homeAcpBrain)));
+    assert.ok(dirs.includes(path.resolve(altGeminiBrain)));
+    assert.ok(dirs.includes(path.resolve(altAppDataBrain)));
+
+    const safeDirs = await discoverLocalBrainDirs({
+      HOME: discHome,
+      USERPROFILE: discHome,
+      GEMINI_HOME: `${altGemini}\ninjected`,
+      ANTIGRAVITY_APP_DATA_DIR: `${altAppData}\0injected`,
+    });
+    assert.ok(!safeDirs.some((d) => d.includes("injected")));
+
+    // 4. resolveSurfaceBrainDirs expands tilde, keeps GEMINI_HOME authoritative, and rejects control chars
+    const surfTilde = resolveSurfaceBrainDirs({
+      HOME: discHome,
+      USERPROFILE: discHome,
+      GEMINI_HOME: "~/alt-gemini",
+    });
+    assert.equal(surfTilde.fromGeminiHome, true);
+    assert.equal(surfTilde.desktopBrain, path.resolve(altGemini, "antigravity", "brain"));
+    assert.equal(surfTilde.cliBrain, path.resolve(altGemini, "antigravity-cli", "brain"));
+
+    assert.throws(
+      () => resolveSurfaceBrainDirs({ HOME: discHome, GEMINI_HOME: "/tmp/evil\npath" }),
+      /control characters/i,
+    );
+    assert.throws(
+      () => resolveSurfaceBrainDirs({ HOME: discHome, GEMINI_HOME: "\r\n" }),
+      /control characters/i,
+    );
+
+    // 5. Pure zero-session hint formatters
+    const localHint = formatAnalyzeZeroSessionHint({
+      targets: ["/a", "/b", "/c", "/d"],
+      isLocal: true,
+      hasTimeFilter: true,
+    });
+    assert.match(localHint, /4 scanned local brain dir\(s\)/);
+    assert.match(localHint, /Active time filter/);
+
+    const surfHint = formatSurfacesZeroSessionHint({
+      desktopBrain: "/iso/antigravity/brain",
+      cliBrain: "/iso/antigravity-cli/brain",
+      desktopSessions: 0,
+      cliSessions: 2,
+      hasTimeFilter: true,
+      fromGeminiHome: true,
+    });
+    assert.ok(surfHint);
+    assert.match(surfHint, /Desktop 2\.0 \(\/iso\/antigravity\/brain\)/);
+    assert.doesNotMatch(surfHint, /CLI \(/);
+    assert.match(surfHint, /Active time filter/);
+    assert.match(surfHint, /GEMINI_HOME is explicitly set/);
+    assert.equal(
+      formatSurfacesZeroSessionHint({
+        desktopBrain: "/d",
+        cliBrain: "/c",
+        desktopSessions: 1,
+        cliSessions: 1,
+        hasTimeFilter: false,
+        fromGeminiHome: false,
+      }),
+      null,
+    );
+  });
+
+  it("supports --days, relative --since/--until, tilde GEMINI_HOME, and pure-JSON zero-session stderr hints in CLI", async () => {
+    const cliUxDir = path.join(tmpDir, "cli-ux-relative");
+    const beforeDir = path.join(cliUxDir, "before");
+    const afterDir = path.join(cliUxDir, "after");
+    await Promise.all([
+      fs.mkdir(beforeDir, { recursive: true }),
+      fs.mkdir(afterDir, { recursive: true }),
+    ]);
+
+    const nowMs = Date.now();
+    const recentIso = new Date(nowMs - 2 * 3_600_000).toISOString(); // 2h ago
+    const oldIso = new Date(nowMs - 30 * 86_400_000).toISOString(); // 30d ago
+
+    const makeSession = (iso: string, tokens: number) =>
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        created_at: iso,
+        output_tokens: tokens,
+        tool_calls: [],
+      }) + "\n";
+
+    await fs.writeFile(path.join(beforeDir, "recent.jsonl"), makeSession(recentIso, 300), "utf8");
+    await fs.writeFile(path.join(beforeDir, "old.jsonl"), makeSession(oldIso, 900), "utf8");
+    await fs.writeFile(path.join(afterDir, "recent.jsonl"), makeSession(recentIso, 150), "utf8");
+    await fs.writeFile(path.join(afterDir, "old.jsonl"), makeSession(oldIso, 800), "utf8");
+
+    // --days 7 filters out the 30d-old session on analyze
+    const daysRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "analyze", beforeDir, "--days", "7", "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(daysRes.status, 0, daysRes.stderr);
+    const daysMetrics = JSON.parse(daysRes.stdout) as { sessions: number; totalOutputTokens: number };
+    assert.equal(daysMetrics.sessions, 1);
+    assert.equal(daysMetrics.totalOutputTokens, 300);
+
+    // --since 24h --until now works identically
+    const relRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "analyze", beforeDir, "--since", "24h", "--until", "now", "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(relRes.status, 0, relRes.stderr);
+    assert.equal(JSON.parse(relRes.stdout).sessions, 1);
+
+    // compare --before/--after supports --days=7
+    const cmpDaysRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "compare", "--before", beforeDir, "--after", afterDir, "--days=7", "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(cmpDaysRes.status, 0, cmpDaysRes.stderr);
+    const cmpDays = JSON.parse(cmpDaysRes.stdout) as {
+      before: { sessions: number; totalOutputTokens: number };
+      after: { sessions: number; totalOutputTokens: number };
+    };
+    assert.equal(cmpDays.before.sessions, 1);
+    assert.equal(cmpDays.before.totalOutputTokens, 300);
+    assert.equal(cmpDays.after.sessions, 1);
+    assert.equal(cmpDays.after.totalOutputTokens, 150);
+
+    // Leap-year date 2024-02-29 is accepted on CLI
+    const leapRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "analyze", beforeDir, "--since", "2024-02-29", "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(leapRes.status, 0, leapRes.stderr);
+    assert.equal(JSON.parse(leapRes.stdout).sessions, 2);
+
+    // Zero-session analyze with time filter keeps --json stdout pure and writes hint to stderr
+    const zeroSplitRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "analyze", beforeDir, "--until", "2020-01-01", "--split-usage", "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(zeroSplitRes.status, 0, zeroSplitRes.stderr);
+    const zeroSplit = JSON.parse(zeroSplitRes.stdout) as { overall: { sessions: number } };
+    assert.equal(zeroSplit.overall.sessions, 0);
+    assert.match(zeroSplitRes.stderr, /Hint: no matching sessions found/);
+    assert.match(zeroSplitRes.stderr, /Active time filter/);
+
+    // --local discovers ~/.gemini/antigravity-acp/brain AND tilde GEMINI_HOME even from a different cwd
+    const tildeHome = path.join(tmpDir, "tilde-cli-home");
+    const otherCwd = path.join(tmpDir, "other-cwd");
+    const acpHomeLogs = path.join(
+      tildeHome,
+      ".gemini",
+      "antigravity-acp",
+      "brain",
+      "acp-direct",
+      ".system_generated",
+      "logs",
+    );
+    const tildeGeminiLogs = path.join(
+      tildeHome,
+      "alt-gemini",
+      "antigravity",
+      "brain",
+      "tg-1",
+      ".system_generated",
+      "logs",
+    );
+    await Promise.all([
+      fs.mkdir(otherCwd, { recursive: true }),
+      fs.mkdir(acpHomeLogs, { recursive: true }),
+      fs.mkdir(tildeGeminiLogs, { recursive: true }),
+    ]);
+    await fs.writeFile(path.join(acpHomeLogs, "transcript.jsonl"), makeSession(recentIso, 111), "utf8");
+    await fs.writeFile(path.join(tildeGeminiLogs, "transcript.jsonl"), makeSession(recentIso, 222), "utf8");
+    const tildeEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: tildeHome,
+      USERPROFILE: tildeHome,
+      GEMINI_HOME: "~/alt-gemini",
+    };
+    delete tildeEnv.ANTIGRAVITY_APP_DATA_DIR;
+    const tildeLocalRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "analyze", "--local", "--json"],
+      { cwd: otherCwd, env: tildeEnv, encoding: "utf8" },
+    );
+    assert.equal(tildeLocalRes.status, 0, tildeLocalRes.stderr);
+    const tildeLocal = JSON.parse(tildeLocalRes.stdout) as {
+      sessions: number;
+      totalOutputTokens: number;
+    };
+    assert.equal(tildeLocal.sessions, 2);
+    assert.equal(tildeLocal.totalOutputTokens, 333);
+
+    // compare --surfaces with empty isolated GEMINI_HOME stays isolated (0 sessions), keeps --json pure, and hints on stderr
+    const emptyIsoGemini = path.join(tmpDir, "empty-iso-surfaces");
+    await fs.mkdir(emptyIsoGemini, { recursive: true });
+    const isoSurfRes = spawnSync(
+      process.execPath,
+      [BENCHMARK_CLI, "compare", "--surfaces", "--days", "7", "--json"],
+      {
+        env: { ...process.env, HOME: tildeHome, USERPROFILE: tildeHome, GEMINI_HOME: emptyIsoGemini },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(isoSurfRes.status, 0, isoSurfRes.stderr);
+    const isoSurf = JSON.parse(isoSurfRes.stdout) as {
+      desktop: { sessions: number };
+      cli: { sessions: number };
+    };
+    assert.equal(isoSurf.desktop.sessions, 0);
+    assert.equal(isoSurf.cli.sessions, 0);
+    assert.match(isoSurfRes.stderr, /Hint: 0 matching sessions found for Desktop 2\.0/);
+    assert.match(isoSurfRes.stderr, /GEMINI_HOME is explicitly set/);
+    assert.match(isoSurfRes.stderr, /Active time filter/);
+
+    // --help documents node dist/benchmark.mjs, --days, relative date examples, and compare --before/--after filters
+    const helpRes = spawnSync(process.execPath, [BENCHMARK_CLI, "--help"], { encoding: "utf8" });
+    assert.equal(helpRes.status, 0);
+    assert.match(helpRes.stdout, /node dist\/benchmark\.mjs analyze/);
+    assert.match(helpRes.stdout, /--days <N>/);
+    assert.match(helpRes.stdout, /7d.*24h.*today.*yesterday/);
+    assert.match(helpRes.stdout, /compare --before <path> --after <path>.*--days <N>/);
+
+    // Validation errors for conflicting flags, bad calendar dates, flag-like values, and control-char GEMINI_HOME
+    const errorCases: Array<{ args: string[]; expected: RegExp; env?: NodeJS.ProcessEnv }> = [
+      {
+        args: ["analyze", beforeDir, "--days", "7", "--since", "3d"],
+        expected: /--days cannot be combined with --since/,
+      },
+      {
+        args: ["analyze", beforeDir, "--since", "3d", "--days", "7"],
+        expected: /--days cannot be combined with --since/,
+      },
+      {
+        args: ["compare", "--before", beforeDir, "--after", afterDir, "--days", "7", "--since", "3d"],
+        expected: /--days cannot be combined with --since/,
+      },
+      {
+        args: ["analyze", beforeDir, "--since", "2026-02-31"],
+        expected: /--since must be a valid/,
+      },
+      {
+        args: ["analyze", beforeDir, "--since", "2026-02-29"],
+        expected: /--since must be a valid/,
+      },
+      {
+        args: ["analyze", beforeDir, "--until", "2026-04-31"],
+        expected: /--until must be a valid/,
+      },
+      {
+        args: ["analyze", beforeDir, "--since", "--json"],
+        expected: /--since requires a value/,
+      },
+      {
+        args: ["analyze", beforeDir, "--until", "--json"],
+        expected: /--until requires a value/,
+      },
+      {
+        args: ["analyze", beforeDir, "--days", "0"],
+        expected: /--days must be a positive integer/,
+      },
+      {
+        args: ["analyze", beforeDir, "--days", "-5"],
+        expected: /--days must be a positive integer/,
+      },
+      {
+        args: ["analyze", beforeDir, "--days", "abc"],
+        expected: /--days must be a positive integer/,
+      },
+      {
+        args: ["analyze", beforeDir, "--days", "3651"],
+        expected: /--days must be a positive integer/,
+      },
+      {
+        args: ["analyze", beforeDir, "--days", "--json"],
+        expected: /--days must be a positive integer/,
+      },
+      {
+        args: ["analyze", beforeDir, "--days", "7", "--until", "2020-01-01"],
+        expected: /--days window starts after --until/,
+      },
+      {
+        args: ["compare", "--surfaces"],
+        expected: /control characters/i,
+        env: { ...process.env, GEMINI_HOME: `${emptyIsoGemini}\nevil` },
+      },
+    ];
+    for (const tc of errorCases) {
+      const res = spawnSync(process.execPath, [BENCHMARK_CLI, ...tc.args], {
+        env: tc.env ?? process.env,
+        encoding: "utf8",
+      });
+      assert.notEqual(res.status, 0, `expected failure for ${tc.args.join(" ")}`);
+      assert.match(res.stderr, tc.expected, `unexpected stderr for ${tc.args.join(" ")}: ${res.stderr}`);
+    }
+  });
+
+  it("captures EACCES/EPERM on unreadable transcript files/dirs and emits sandbox hints on stderr without breaking --json stdout", async () => {
+    // 1. Cross-platform unit tests for formatSkippedFilesWarning & isPermissionDeniedSkipped
+    assert.equal(formatSkippedFilesWarning([]), null);
+
+    const corruptOnly: SkippedTranscriptFile[] = [
+      { path: "/brain/s1/transcript.jsonl", reason: "corrupted JSONL (0 valid steps, 1 malformed line)" },
+    ];
+    assert.equal(isPermissionDeniedSkipped(corruptOnly[0]!), false);
+    const corruptWarning = formatSkippedFilesWarning(corruptOnly);
+    assert.ok(corruptWarning);
+    assert.match(corruptWarning, /Warning: skipped 1 unreadable\/corrupted transcript file\(s\):/);
+    assert.doesNotMatch(corruptWarning, /permission denied|sandbox/i);
+
+    const eaccesOnly: SkippedTranscriptFile[] = [
+      {
+        path: "/brain/s2/transcript.jsonl",
+        reason: "EACCES: permission denied, open '/brain/s2/transcript.jsonl'",
+        code: "EACCES",
+      },
+    ];
+    assert.equal(isPermissionDeniedSkipped(eaccesOnly[0]!), true);
+    const eaccesWarning = formatSkippedFilesWarning(eaccesOnly);
+    assert.ok(eaccesWarning);
+    assert.match(
+      eaccesWarning,
+      /Hint: 1 skipped path\(s\) blocked by permission denied \(EACCES\) — check agent\/OS sandbox read access to the brain directory or run outside sandbox\./,
+    );
+
+    const mixedPerms: SkippedTranscriptFile[] = [
+      {
+        path: "/brain/s2/transcript.jsonl",
+        reason: "EACCES: permission denied",
+        code: "EACCES",
+      },
+      {
+        path: "/brain/s3",
+        reason: "EPERM: operation not permitted, scandir '/brain/s3'",
+      },
+      {
+        path: "/brain/s4/transcript.jsonl",
+        reason: "ENOENT: no such file or directory",
+        code: "ENOENT",
+      },
+    ];
+    assert.equal(isPermissionDeniedSkipped(mixedPerms[1]!), true);
+    assert.equal(isPermissionDeniedSkipped(mixedPerms[2]!), false);
+    const mixedWarning = formatSkippedFilesWarning(mixedPerms);
+    assert.ok(mixedWarning);
+    assert.match(
+      mixedWarning,
+      /Hint: 2 skipped path\(s\) blocked by permission denied \(EACCES\/EPERM\) — check agent\/OS sandbox read access to the brain directory or run outside sandbox\./,
+    );
+
+    // 2. End-to-end POSIX permission-denied transcript file & directory checks
+    const canTestChmod =
+      process.platform !== "win32" &&
+      typeof process.getuid === "function" &&
+      process.getuid() !== 0;
+    if (!canTestChmod) return;
+
+    const permRoot = path.join(tmpDir, "eacces-sandbox-suite");
+    const goodDir = path.join(permRoot, "s-good");
+    const lockedFileDir = path.join(permRoot, "s-locked-file");
+    const lockedSubDir = path.join(permRoot, "s-locked-dir");
+    const goodFile = path.join(goodDir, "transcript.jsonl");
+    const lockedFile = path.join(lockedFileDir, "transcript.jsonl");
+    const nestedInLockedDir = path.join(lockedSubDir, "transcript.jsonl");
+
+    await fs.mkdir(goodDir, { recursive: true });
+    await fs.mkdir(lockedFileDir, { recursive: true });
+    await fs.mkdir(lockedSubDir, { recursive: true });
+
+    const validSession = [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", created_at: "2026-12-01T10:00:00Z" }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-01T10:00:02Z",
+        input_tokens: 1000,
+        output_tokens: 50,
+      }),
+    ].join("\n") + "\n";
+
+    await fs.writeFile(goodFile, validSession, "utf8");
+    await fs.writeFile(lockedFile, validSession, "utf8");
+    await fs.writeFile(nestedInLockedDir, validSession, "utf8");
+
+    await fs.chmod(lockedFile, 0o000);
+    await fs.chmod(lockedSubDir, 0o000);
+    try {
+      // API captures both unreadable file and unreadable subdir with EACCES code
+      const skipped: SkippedTranscriptFile[] = [];
+      const metrics = await analyzePaths([permRoot], { skippedFiles: skipped });
+      assert.equal(metrics.sessions, 1);
+      assert.equal(skipped.length, 2);
+      assert.ok(
+        skipped.some((s) => s.path === lockedFile && s.code === "EACCES"),
+        `Expected locked file EACCES in ${JSON.stringify(skipped)}`,
+      );
+      assert.ok(
+        skipped.some((s) => s.path === lockedSubDir && s.code === "EACCES"),
+        `Expected locked dir EACCES in ${JSON.stringify(skipped)}`,
+      );
+
+      // CLI emits sandbox hint on stderr while preserving pure valid --json stdout
+      const cliRes = spawnSync(process.execPath, [BENCHMARK_CLI, "analyze", permRoot, "--json"], {
+        encoding: "utf8",
+      });
+      assert.equal(cliRes.status, 0, cliRes.stderr);
+      const parsedJson = JSON.parse(cliRes.stdout) as { sessions: number };
+      assert.equal(parsedJson.sessions, 1);
+      assert.match(cliRes.stderr, /Warning: skipped 2 unreadable\/corrupted transcript file\(s\):/);
+      assert.match(
+        cliRes.stderr,
+        /Hint: 2 skipped path\(s\) blocked by permission denied \(EACCES\) — check agent\/OS sandbox read access to the brain directory or run outside sandbox\./,
+      );
+
+      // Explicit target behind an unreadable parent reports permission denied (not "does not exist")
+      const directDenied = spawnSync(
+        process.execPath,
+        [BENCHMARK_CLI, "analyze", nestedInLockedDir, "--json"],
+        { encoding: "utf8" },
+      );
+      assert.notEqual(directDenied.status, 0);
+      assert.equal(directDenied.stdout, "");
+      assert.match(directDenied.stderr, /Error: permission denied \(EACCES\)/);
+      assert.match(directDenied.stderr, /sandbox/i);
+    } finally {
+      await fs.chmod(lockedSubDir, 0o755).catch(() => {});
+      await fs.chmod(lockedFile, 0o644).catch(() => {});
+    }
+  });
+
+  it("evaluates dual-condition volume+rate actionable diagnostics without false-positive alerts (#171, Refs #169)", () => {
+    const base: BenchmarkMetrics = analyzeTranscriptSessions([]);
+
+    // 1. Converged healthy high-volume slice (20/137 = 14.6%) emits 0 warnings; low-volume (2/2 = 100%) emits 0 warnings
+    assert.deepEqual(
+      evaluateBenchmarkDiagnostics({
+        ...base,
+        sessions: 10,
+        editFileCalls: 137,
+        redundantSameTurnEditFileCalls: 20,
+      }),
+      [],
+    );
+    assert.deepEqual(
+      evaluateBenchmarkDiagnostics({
+        ...base,
+        sessions: 2,
+        editFileCalls: 2,
+        redundantSameTurnEditFileCalls: 2,
+      }),
+      [],
+    );
+    // Boundary hit: 3/12 (25.0%) triggers redundant-edit-file
+    const editHit = evaluateBenchmarkDiagnostics({
+      ...base,
+      sessions: 5,
+      editFileCalls: 12,
+      redundantSameTurnEditFileCalls: 3,
+    });
+    assert.deepEqual(editHit.map((d) => d.code), ["redundant-edit-file"]);
+
+    // 2. run_checks readonly-info full-mode calls never trigger build-test overuse warning
+    assert.deepEqual(
+      evaluateBenchmarkDiagnostics({
+        ...base,
+        sessions: 5,
+        agyFastToolCalls: { ...base.agyFastToolCalls, run_checks: 10 },
+        runChecksFullModeCalls: 10,
+        runChecksFullModeReadonlyCalls: 10,
+        runChecksFullModeBuildTestCalls: 0,
+      }),
+      [],
+    );
+    // 4/10 build-test full-mode + 5/10 single-command triggers both run_checks warnings
+    const rcHit = evaluateBenchmarkDiagnostics({
+      ...base,
+      sessions: 5,
+      agyFastToolCalls: { ...base.agyFastToolCalls, run_checks: 10 },
+      runChecksFullModeCalls: 4,
+      runChecksFullModeBuildTestCalls: 4,
+      runChecksSingleCommandCalls: 5,
+    });
+    assert.deepEqual(
+      rcHit.map((d) => d.code),
+      ["run-checks-full-overuse", "run-checks-single-cmd"],
+    );
+
+    // 3. Swarm coverage dual-condition boundary: 2 sessions (1/2 = 50% and 0/2) stay quiet; 1/3 triggers; 2/3 stays quiet
+    assert.deepEqual(
+      evaluateBenchmarkDiagnostics({
+        ...base,
+        swarmWorkerSessions: 2,
+        swarmWorkerSessionsWithAgyFast: 0,
+      }),
+      [],
+    );
+    assert.deepEqual(
+      evaluateBenchmarkDiagnostics({
+        ...base,
+        swarmWorkerSessions: 3,
+        swarmWorkerSessionsWithAgyFast: 2,
+      }),
+      [],
+    );
+    const swarmHit = evaluateBenchmarkDiagnostics({
+      ...base,
+      swarmWorkerSessions: 3,
+      swarmWorkerSessionsWithAgyFast: 1,
+    });
+    assert.deepEqual(swarmHit.map((d) => d.code), ["swarm-low-coverage"]);
+
+    // 4. Markdown formatters omit Actionable Diagnostics when healthy and render it only when triggered
+    const healthyMd = formatMetricsMarkdown({ ...base, sessions: 1, editFileCalls: 10, redundantSameTurnEditFileCalls: 1 });
+    assert.doesNotMatch(healthyMd, /## Actionable Diagnostics/);
+    assert.equal(formatDiagnosticsMarkdown([]), "");
+
+    const noisyMetrics: BenchmarkMetrics = {
+      ...base,
+      sessions: 5,
+      editFileCalls: 12,
+      redundantSameTurnEditFileCalls: 3,
+      swarmWorkerSessions: 4,
+      swarmWorkerSessionsWithAgyFast: 1,
+    };
+    const noisyMd = formatMetricsMarkdown(noisyMetrics);
+    assert.match(noisyMd, /## Actionable Diagnostics/);
+    assert.match(noisyMd, /- \[warn\] Redundant same-turn edit_file calls: 3\/12 \(25\.0%\)/);
+    assert.match(noisyMd, /- \[warn\] Swarm worker agy-fast coverage is 1\/4 \(25\.0%\)/);
+
+    const healthySplitMd = formatUsageSplitMarkdown({
+      overall: {
+        ...base,
+        sessions: 6,
+        editFileCalls: 12,
+        redundantSameTurnEditFileCalls: 3,
+        swarmWorkerSessions: 4,
+        swarmWorkerSessionsWithAgyFast: 3,
+      },
+      withAgyFast: {
+        ...base,
+        sessions: 4,
+        editFileCalls: 10,
+        redundantSameTurnEditFileCalls: 1,
+        swarmWorkerSessions: 3,
+        swarmWorkerSessionsWithAgyFast: 3,
+      },
+      withoutAgyFast: {
+        ...base,
+        sessions: 2,
+        editFileCalls: 2,
+        redundantSameTurnEditFileCalls: 2,
+        swarmWorkerSessions: 1,
+        swarmWorkerSessionsWithAgyFast: 0,
+      },
+    });
+    assert.doesNotMatch(healthySplitMd, /## Actionable Diagnostics/);
+
+    // In real usage splits, withAgyFast always has 100% swarm coverage inside its own bucket;
+    // swarm-low-coverage must evaluate against `overall` while tool hygiene evaluates on `withAgyFast`.
+    const realisticLowSwarmSplitMd = formatUsageSplitMarkdown({
+      overall: {
+        ...base,
+        sessions: 5,
+        editFileCalls: 10,
+        redundantSameTurnEditFileCalls: 1,
+        swarmWorkerSessions: 4,
+        swarmWorkerSessionsWithAgyFast: 1,
+      },
+      withAgyFast: {
+        ...base,
+        sessions: 2,
+        editFileCalls: 10,
+        redundantSameTurnEditFileCalls: 1,
+        swarmWorkerSessions: 1,
+        swarmWorkerSessionsWithAgyFast: 1,
+      },
+      withoutAgyFast: {
+        ...base,
+        sessions: 3,
+        swarmWorkerSessions: 3,
+        swarmWorkerSessionsWithAgyFast: 0,
+      },
+    });
+    assert.match(realisticLowSwarmSplitMd, /## Actionable Diagnostics/);
+    assert.match(
+      realisticLowSwarmSplitMd,
+      /- \[warn\] Swarm worker agy-fast coverage is 1\/4 \(25\.0%\)/,
+    );
+    assert.doesNotMatch(realisticLowSwarmSplitMd, /- \[warn\] Redundant same-turn edit_file/);
+
+    const noisySplitMd = formatUsageSplitMarkdown({
+      overall: noisyMetrics,
+      withAgyFast: noisyMetrics,
+      withoutAgyFast: { ...base, sessions: 1 },
+    });
+    assert.match(noisySplitMd, /## Actionable Diagnostics/);
   });
 });

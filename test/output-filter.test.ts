@@ -1238,4 +1238,151 @@ describe("output-filter", () => {
     const advElapsed = performance.now() - advStart;
     assert.ok(advElapsed < 300, `Expected linear-time < 300ms, took ${advElapsed.toFixed(1)}ms`);
   });
+
+  it("surfaces hardened Exit-0 warning/skipped/0-test signals without false positives on test names or truncation loss", () => {
+    // 1. Clean passing output adds 0 extra noise
+    const clean = formatCompactCommandOutput({
+      stdout: "✓ 42 tests passed in 1.2s\n0 warnings, 0 errors\n",
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      maxChars: 1000,
+    });
+    assert.doesNotMatch(clean, /WARNING:|skipped|warning\s*\(e\.g\./i);
+
+    // 2. Zero-test false passes trigger explicit warning (pytest, node --test spec `ℹ tests 0`, and non-TTY TAP `# tests 0`)
+    for (const [label, out] of [
+      ["pytest", "collected 0 items\nno tests ran in 0.01s\n"],
+      ["node-spec", "ℹ tests 0\nℹ suites 0\nℹ pass 0\nℹ fail 0\nℹ duration_ms 12.1\n"],
+      ["node-tap", "# tests 0\n# suites 0\n# pass 0\n# fail 0\n# duration_ms 8.4\n"],
+    ] as const) {
+      const res = formatCompactCommandOutput({
+        stdout: out,
+        stderr: "",
+        exitCode: 0,
+        timedOut: false,
+        maxChars: 1000,
+      });
+      assert.match(res, /\[WARNING: 0 tests ran!\]/, `${label}: got ${JSON.stringify(res)}`);
+    }
+
+    // 3. Hidden non-zero skipped count on an earlier line surfaces on compact Exit 0
+    const hiddenSkip = formatCompactCommandOutput({
+      stdout: [
+        "Tests: 3 skipped, 12 passed",
+        "Compiled 12 modules",
+        "Built in 0.8s",
+        "Done in 1.4s",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      maxChars: 1000,
+    });
+    assert.equal(hiddenSkip, "Built in 0.8s | Done in 1.4s [3 skipped]");
+
+    // 4. Compiler / linter warnings on Exit 0 surface count + sample
+    const lintWarns = formatCompactCommandOutput({
+      stdout: [
+        "src/a.ts:12:5 warning TS6133: 'unusedA' is declared but its value is never read.",
+        "src/b.ts:24:3 warning TS6133: 'unusedB' is declared but its value is never read.",
+        "src/c.ts:30:1 warning: deprecated API usage",
+        "Built in 0.85s",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      maxChars: 1000,
+    });
+    assert.match(lintWarns, /Built in 0\.85s \[3 warnings \(e\.g\./);
+
+    // 5. Passing test case names & test/suite headers (TAP `# Subtest:`, Node spec `▶`, Go `=== RUN/PAUSE/CONT`)
+    //    containing "warning", "warning:", "skipped", or "0 tests" NEVER trigger false positives
+    const benignTestNames = formatCompactCommandOutput({
+      stdout: [
+        "> app@1.0.0 test",
+        "> node --test --test-name-pattern='warning:'",
+        "▶ handles warning: broken json gracefully and >3 skipped entries",
+        "# Subtest: handles >3 skipped entries and emits warning: noisy",
+        "api:test: # Subtest: handles 4 skipped items cleanly",
+        "=== RUN   TestSkipped3Warning",
+        "=== PAUSE TestSkipped3Warning",
+        "=== CONT  TestSkipped3Warning",
+        "✔ emits warning for broken json (1.2ms)",
+        "✔ emits warning: broken json payload (0.8ms)",
+        "✔ handles 3 skipped tasks cleanly (0.9ms)",
+        "✔ returns collected 0 items on empty filter (0.4ms)",
+        "ok 1 - handles 3 skipped tasks without WARN: noise",
+        "api:test: ✔ handles 2 skipped retries with warning: fallback",
+        "ℹ tests 6",
+        "ℹ suites 0",
+        "ℹ pass 6",
+        "ℹ fail 0",
+        "ℹ cancelled 0",
+        "ℹ skipped 0",
+        "ℹ todo 0",
+        "ℹ duration_ms 14.2",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      maxChars: 1000,
+    });
+    assert.equal(benignTestNames, "tests 6 | pass 6 | fail 0");
+
+    // 5b. Real TAP `# skipped 3` and compiler warning lines STILL surface even alongside `# Subtest:` / `▶` headers
+    const tapHeadersWithRealSignals = formatCompactCommandOutput({
+      stdout: [
+        "# Subtest: handles >9 skipped entries with warning: noisy",
+        "▶ suite mentioning 8 skipped tasks",
+        "src/a.ts:12:5 warning TS6133: unused var",
+        "ok 1 - passes",
+        "# tests 5",
+        "# pass 2",
+        "# fail 0",
+        "# skipped 3",
+        "Built in 0.4s",
+        "Done in 0.5s",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      maxChars: 1000,
+    });
+    assert.match(tapHeadersWithRealSignals, /\[3 skipped; 1 warning \(e\.g\. src\/a\.ts:12:5 warning TS6133: unused var\)\]$/);
+
+    // 6. Signal tags are preserved when compact PASS summary overflows 300 chars (never chopped off)
+    const longZeroMeta = formatCompactCommandOutputWithMeta({
+      stdout: [
+        "# tests 0",
+        `SUMMARY_LINE: ${"x".repeat(380)} finished`,
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      maxChars: 300,
+    });
+    assert.equal(longZeroMeta.truncated, true);
+    assert.ok(longZeroMeta.text.length <= 300, `Exceeded 300 chars: ${longZeroMeta.text.length}`);
+    assert.ok(!longZeroMeta.text.includes("\n"));
+    assert.ok(
+      longZeroMeta.text.endsWith("[WARNING: 0 tests ran!]"),
+      `Signal tag was chopped off: ${JSON.stringify(longZeroMeta.text)}`,
+    );
+
+    const longWarnMeta = formatCompactCommandOutputWithMeta({
+      stdout: [
+        "src/a.ts:12:5 warning TS6133: unused var",
+        "Compiled 12 modules",
+        `BUILD_OK: ${"y".repeat(380)} built in 1.2s`,
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      maxChars: 300,
+    });
+    assert.equal(longWarnMeta.truncated, true);
+    assert.ok(longWarnMeta.text.length <= 300);
+    assert.match(longWarnMeta.text, /\[1 warning \(e\.g\. src\/a\.ts:12:5 warning TS6133: unused var\)\]$/);
+  });
 });

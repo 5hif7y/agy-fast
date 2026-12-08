@@ -270,7 +270,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 > **標準 MCP 宿主（Codex、Claude Code 等）：** 透過 `npx -y agy-fast mcp`（或 `node <外掛目錄>/scripts/install.mjs mcp`）自助掛載同一服務，並透過 `npx -y agy-fast mcp-config --rules` 輸出宿主無關的路由規則（或參見「快速開始」中的獨立 MCP 小節）——無需手動接線 `dist/mcp-server.mjs`——並可選傳 `--tools`（工具子集）與/或 `--schema-compat=minimal`（配合嚴格 JSON Schema 子集宿主；執行階段驗證不受影響）。
 
 ### 1. `batch_search` — 並行程式碼檢索、模糊路徑與唯讀 Git 查詢
-- **單次最多 20 條混合查詢**：支援 `text`、`regex`、`glob`、`fuzzy` 與唯讀 `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`），並支援按條傳入 `path` 跨目錄/跨儲存庫查詢。
+- **單次最多 20 條混合查詢**：支援 `text`、`regex`、`glob`、`fuzzy` 與唯讀 `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`ls-tree`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`、`grep`、`rev-list`、`cat-file`），並支援按條傳入 `path` 跨目錄/跨儲存庫查詢。
 - **精細控制**：支援 `fileType`（如 `typescript`、`python`、`gdscript`）與 `glob` 過濾、`outputMode`（`content` | `files_with_matches` | `count`）、跨行匹配 `multiline: true`（此時 `count` 統計各檔案的匹配次數）、`type: "fuzzy"` 忽略大小寫模糊路徑查詢以及 `glob` 的 `sortBy: "mtime"` 最新修改優先排序。
 - **高容錯與內聯防磁碟溢寫**：優先呼叫 `rg`（缺失自動回退 Node.js），對常見 `glob` 誤傳（正則 `|` 與裸關鍵詞）自動修正並恢復，預設維持 `≤8.8 KB` UTF-8 內聯上限。
 
@@ -280,7 +280,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 - **可選內聯 `verify`**：寫入檔案後直接執行建置/型別檢查/測試指令，自動過濾 Pino/Bunyan info JSON 與 Maven 尾註噪聲，保留核心報錯根因。
 
 ### 3. `quick_outline` — 極簡多語言符號大綱擷取
-- **扁平參數，單次最多 40 個檔案** *（推薦 10–20 個/批）*：僅需傳入扁平 `paths: string[]` 即可擷取起止行號，覆蓋 **TypeScript / JavaScript** *（含 Fastify/Express 路由與測試塊）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript（`.gd`）**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown** 與 **JSON / YAML**，搭配並行呼叫的內建 `read_file` 使用。*（零依賴正規表達式/詞法啟發式索引，非完整 AST/LSP；遇到複雜巨集或動態語法可能漏符號，定位為快速導覽索引，修改關鍵耦合程式碼請搭配 `read_file` 完整閱讀上下文。）*
+- **扁平參數，單次最多 40 個檔案** *（中大檔案推薦 5–8 個/批；小檔案或 `mode: "skeleton"` 可適當放大）*：僅需傳入扁平 `paths: string[]`（可選 `mode: "outline" | "skeleton"` 僅擷取簽章骨架）即可擷取起止行號，覆蓋 **TypeScript / JavaScript** *（含 Fastify/Express 路由與測試塊）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript（`.gd`）**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown** 與 **JSON / YAML**，搭配並行呼叫的內建 `read_file` 使用。*（零依賴正規表達式/詞法啟發式索引，非完整 AST/LSP；遇到複雜巨集或動態語法可能漏符號，定位為快速導覽索引，修改關鍵耦合程式碼請搭配 `read_file` 完整閱讀上下文。）*
 
 ### 4. `read_slices` — 符號大綱 + 精確行段切片
 - **大綱與小切片合一**：支援同等 15 種格式符號大綱（支援單檔案廣度優先水填充分配），並可在同一次請求中順帶讀取少量小行段（總輸出維持 `≤8.8 KB` UTF-8 上限）；大段正文讀取自動引導至並行內建 `read_file`。
@@ -288,6 +288,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 ### 5. `run_checks` — 並行建置、規範檢查、測試與診斷執行器
 - **單次最多 12 條指令**：在受控的並行工作池（`concurrency: 1..8`）中並行執行獨立非互動指令，支援單條逾時強制終止（`1..150 s`，單次呼叫共享 `150 s` 預算以適配 Antigravity `180 s` MCP 上限）、ANSI 跳脫字元清理，並在 Windows 下自動透明解包針對白名單 CLI（`git`/`npm`/`node`/`rg`/`pytest`/`cargo` 等）的冗餘 `powershell -Command "..."` 包裝，免去 PowerShell 冷啟動開銷（PowerShell cmdlet、別名與管線完全原樣保留）。
 - **頭尾折疊（Head-Tail）雙輸出模式**：預設 `compact` 模式將通過項折疊為 1 行摘要、超長失敗日誌採用**頭尾折疊**（同時保留第一個根因錯誤與末尾測試彙總/堆疊尾部）；`full` 模式在 `≤8.8 KB` 預算內保留標準輸出，超限時同樣採用頭尾折疊。
+- **預設非互動 `CI=1` 與監聽模式逾時提示**：`run_checks` 與 `apply_edits(verify)` 在未設定 `CI` 時預設注入 `CI=1`（防止 Vitest/Jest 等工具卡在互動/監聽模式），若 watch 或開發伺服器指令仍逾時還會附加非監聽指令提示。如需關閉 CI 行為（例如 CRA 警告轉報錯、Playwright `forbidOnly`/`retries`、`pnpm install --frozen-lockfile` 或 Jest 快照更新），請明確覆寫為空 `CI=`（POSIX 用 `CI= <cmd>`，`cmd.exe` 用 `set "CI=" && <cmd>`，PowerShell 用 `$env:CI=''; <cmd>`，或在環境中設定 `CI=""`）。
 
 <details>
 <summary>批次 MCP 呼叫示例（JSON 參數）</summary>
@@ -332,6 +333,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | **CLI 直調模式** *（供 Swarm Worker 及無 MCP 環境透過 `run_command` 呼叫）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **獨立 MCP Stdio 服務** *（供標準 MCP 用戶端掛載；透傳 `--tools`、`--schema-compat=minimal`、`--cli`）* | `npx -y agy-fast mcp` *（或 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
 | **產生 MCP 設定 / 通用規則** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `npx -y agy-fast mcp-config --rules` *（或 `node .../scripts/install.mjs mcp-config`）* |
+| **輸出 Worker / Swarm `--cli` 簡報範本** *（自動適配目前路徑與作業系統，支援 `--tools`、`--profile`、`--target`）* | `npx -y agy-fast swarm-brief` *（或 `node .../scripts/install.mjs swarm-brief`）* |
 | **一鍵乾淨解除安裝** | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` |
 
 > 在本機複製目錄中，也可直接使用 `./install.sh <子指令>`（macOS/Linux）或 `.\install.ps1 <子指令>`（Windows）執行相同的外掛管理子指令（`doctor`、`update`、`config`、`uninstall`）。
@@ -360,6 +362,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | `AGY_FAST_HOST` | 如 `cli@1.5.14`、`ide@2.7.0`、`desktop@2.34.0` | 手動覆蓋自動探測到的 Antigravity 宿主端型別與版本 |
 | `AGY_FAST_TOOLS` | 逗號分隔工具名 *（預設全部 5 個）* | 僅暴露指定的 MCP 工具子集（亦支援 `--tools <列表>`；如 `batch_search,quick_outline,read_slices` 純唯讀模式） |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *（預設）* \| `minimal` | 從 `tools/list` 剝離數值/陣列範圍約束關鍵字（`minimum`/`maximum`/`minItems`/`maxItems`），配合嚴格 JSON Schema 子集宿主（亦支援 `--schema-compat=minimal`，執行階段驗證不受影響） |
+| `AGY_FAST_SEARCH_ENGINE` | `auto` *（預設）* \| `rg` \| `node` | 指定 `batch_search` 內容檢索引擎（`node` 強制走純 Node 引擎；`auto` 與 `rg` 優先使用 `ripgrep`，不可用時自動回退至 Node） |
 
 **更新生效提示：** 新版 `rules/AGENTS.md` 與 `dist/session-start.mjs` 在下一次開啟新工作階段時自動生效；Antigravity Desktop 2.0 / IDE 若需立即重新整理常駐 MCP 伺服器，重新載入視窗或重啟一次即可。
 

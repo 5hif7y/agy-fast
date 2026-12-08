@@ -46,6 +46,18 @@ describe("updater optional files", () => {
   it("includes README.ja.md in the optional updater file set", () => {
     assert.ok(UPDATER_OPTIONAL_FILES.includes("README.ja.md"));
   });
+
+  it("includes docs/TERMUX.md and sponsor SVGs in both installer and updater optional file sets", async () => {
+    const installSrc = await fs.readFile(INSTALL_SCRIPT, "utf8");
+    for (const rel of [
+      "docs/TERMUX.md",
+      "assets/sponsor-qoder-light.svg",
+      "assets/sponsor-qoder-dark.svg",
+    ] as const) {
+      assert.ok(UPDATER_OPTIONAL_FILES.includes(rel), `UPDATER_OPTIONAL_FILES missing ${rel}`);
+      assert.ok(installSrc.includes(`"${rel}"`), `scripts/install.mjs OPTIONAL_DOC_FILES missing ${rel}`);
+    }
+  });
 });
 
 function makeNoGitEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
@@ -593,6 +605,47 @@ describe("auto-updater", () => {
       await fs.readFile(path.join(lazyUpdateDir, "mcp_config.json"), "utf8"),
     );
     assert.equal(updatedMcpCfg.mcpServers.fast.tools, undefined);
+
+    // 8. Persisted toolProfile: "readonly" in config.json is preserved across copied auto-updates
+    const profileUpdateDir = path.join(rootTmp, "profile-copied-plugin");
+    const profileCacheDir = path.join(rootTmp, "profile-copied-cache");
+    await copyRuntimeFixture(profileUpdateDir, "0.2.0", "release-0.2.0");
+    await fs.mkdir(profileCacheDir, { recursive: true });
+    await fs.writeFile(
+      path.join(profileCacheDir, "config.json"),
+      JSON.stringify({ toolProfile: "readonly" }),
+      "utf8",
+    );
+    const profileSettings = await resolveUpdaterSettings({
+      ...process.env,
+      AGY_FAST_CACHE_DIR: profileCacheDir,
+    });
+    assert.equal(profileSettings.toolProfile, "readonly");
+    const envOverrideSettings = await resolveUpdaterSettings({
+      ...process.env,
+      AGY_FAST_CACHE_DIR: profileCacheDir,
+      AGY_FAST_PROFILE: "minimal",
+    });
+    assert.equal(envOverrideSettings.toolProfile, "minimal");
+
+    const profileUpdRes = await runPluginUpdate({
+      pluginDir: profileUpdateDir,
+      repoUrl: originRepoUrl,
+      env: { ...process.env, AGY_FAST_CACHE_DIR: profileCacheDir },
+    });
+    assert.equal(profileUpdRes.status, "updated");
+    const updatedProfileMcpCfg = JSON.parse(
+      await fs.readFile(path.join(profileUpdateDir, "mcp_config.json"), "utf8"),
+    );
+    assert.deepEqual(updatedProfileMcpCfg.mcpServers.fast.args.slice(-2), [
+      "--tools",
+      "batch_search,quick_outline,read_slices",
+    ]);
+    assert.deepEqual(Object.keys(updatedProfileMcpCfg.mcpServers.fast.tools).sort(), [
+      "batch_search",
+      "quick_outline",
+      "read_slices",
+    ]);
   });
 
   it("blocks git option injection in repoUrl, avoids release->main error fallback, and handles verifyStagedPlugin EPIPE/stderr", async () => {
@@ -650,6 +703,24 @@ rl.on("line", (line) => {
     } finally {
       if (prevTools === undefined) delete process.env.AGY_FAST_TOOLS;
       else process.env.AGY_FAST_TOOLS = prevTools;
+    }
+
+    // 5. verifyStagedPlugin strips mixed/lowercase agy_fast_tools variants too (Windows env case-insensitivity)
+    const savedToolsEntries = Object.entries(process.env).filter(
+      ([k]) => k.toUpperCase() === "AGY_FAST_TOOLS",
+    );
+    for (const [k] of savedToolsEntries) delete process.env[k];
+    process.env.agy_fast_tools = "batch_search,quick_outline,run_checks";
+    try {
+      const lowerAmbientCheck = await verifyStagedPlugin(ambientStage);
+      assert.equal(lowerAmbientCheck.ok, true, lowerAmbientCheck.reason);
+    } finally {
+      for (const k of Object.keys(process.env)) {
+        if (k.toUpperCase() === "AGY_FAST_TOOLS") delete process.env[k];
+      }
+      for (const [k, v] of savedToolsEntries) {
+        if (v !== undefined) process.env[k] = v;
+      }
     }
   });
 
@@ -983,6 +1054,8 @@ rl.on("line", (line) => {
     };
     delete env.GEMINI_HOME;
     delete env.ANTIGRAVITY_APP_DATA_DIR;
+    delete env.AGY_FAST_TOOL_LOADING;
+    delete env.AGY_FAST_PROFILE;
 
     // 1. P0-1 & P1-3: dist/updater.mjs rejects unknown flags, missing/flag-like values, and invalid semver with JSON error
     for (const badArgs of [
@@ -1078,6 +1151,128 @@ rl.on("line", (line) => {
     );
     assert.equal(mcpCfgAfter.mcpServers.fast.tools, undefined);
     assert.equal(await readInstalledVersion(t3PluginDir), "0.3.0");
+
+    if (process.platform === "win32") {
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+      const t3McpCfgAfter = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(t3McpCfgAfter.mcpServers.fast.tools, undefined);
+
+      // Up-to-date `update` on Windows migrates a legacy NTFS junction to a real copied directory
+      // and seeds primary rules/*.local.md, then skips redundant re-copy once already synced.
+      const primaryRule = "---\ntrigger: always_on\n---\n# Updater Local Rule\n";
+      await fs.writeFile(path.join(pluginDir, "rules", "AGENTS.local.md"), primaryRule, "utf8");
+      await fs.rm(t3PluginDir, { recursive: true, force: true });
+      await fs.symlink(pluginDir, t3PluginDir, "junction");
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), true);
+
+      const migrateOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(migrateOut, /already up to date/);
+      assert.match(migrateOut, /Synced T3 Code ACP \(sync1234\) \(copied\)/);
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+      assert.equal(await readInstalledVersion(t3PluginDir), "0.3.0");
+      assert.equal(
+        await fs.readFile(path.join(t3PluginDir, "rules", "AGENTS.local.md"), "utf8"),
+        primaryRule,
+      );
+
+      const noopOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(noopOut, /already up to date/);
+      assert.doesNotMatch(noopOut, /Synced T3 Code ACP/);
+
+      // Up-to-date `update --profile minimal` on Windows must NOT be skipped by alreadySyncedCopy
+      // and must propagate the minimal tool profile to isolated copies.
+      const profileUpdateOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update", "--profile", "minimal"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(profileUpdateOut, /already up to date/);
+      assert.match(profileUpdateOut, /Synced T3 Code ACP \(sync1234\) \(copied\)/);
+      const primaryMinimalMcp = JSON.parse(
+        await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+      );
+      const t3MinimalMcp = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.deepEqual(primaryMinimalMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        "batch_search,apply_edits,run_checks",
+      ]);
+      assert.deepEqual(t3MinimalMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        "batch_search,apply_edits,run_checks",
+      ]);
+      assert.equal(t3MinimalMcp.mcpServers.fast.tools, undefined);
+
+      const profileNoopOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(profileNoopOut, /already up to date/);
+      assert.doesNotMatch(profileNoopOut, /Synced T3 Code ACP/);
+
+      // Drifting isolated mcp_config.json is detected and healed on plain up-to-date `update`
+      const driftedMcp = structuredClone(t3MinimalMcp);
+      driftedMcp.mcpServers.fast.args = driftedMcp.mcpServers.fast.args.slice(0, -2);
+      driftedMcp.mcpServers.fast.tools = { batch_search: { eager: true } };
+      await fs.writeFile(
+        path.join(t3PluginDir, "mcp_config.json"),
+        `${JSON.stringify(driftedMcp, null, 2)}\n`,
+        "utf8",
+      );
+      const healOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(healOut, /already up to date/);
+      assert.match(healOut, /Synced T3 Code ACP \(sync1234\) \(copied\)/);
+      assert.equal(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+        await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+      );
+
+      // Incomplete primary install must fail before deleting a working isolated copy
+      const primaryHooks = path.join(pluginDir, "hooks.json");
+      const primaryHooksBak = path.join(pluginDir, "hooks.json.bak");
+      await fs.rename(primaryHooks, primaryHooksBak);
+      try {
+        await fs.writeFile(
+          path.join(t3PluginDir, "mcp_config.json"),
+          `${JSON.stringify(driftedMcp, null, 2)}\n`,
+          "utf8",
+        );
+        assert.throws(
+          () => {
+            execFileSync(process.execPath, [INSTALL_SCRIPT, "update"], {
+              env,
+              encoding: "utf8",
+              stdio: "pipe",
+            });
+          },
+          (err: unknown) => {
+            const e = err as { stderr?: string; message?: string };
+            assert.match(`${e.stderr ?? ""}\n${e.message ?? ""}`, /Missing required file: hooks\.json/);
+            return true;
+          },
+        );
+        assert.ok((await fs.stat(path.join(t3PluginDir, "dist", "mcp-server.mjs"))).isFile());
+      } finally {
+        await fs.rename(primaryHooksBak, primaryHooks);
+      }
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "update"], { env, encoding: "utf8" });
+    }
 
     // 5. P2: doctor hides stale availableVersion/skippedVersion <= installedVersion, shows active skip + lastCheckAt + lastError, and surfaces main-channel commit
     await writeUpdateState(
@@ -1491,6 +1686,87 @@ rl.on("line", (line) => {
     assert.match(requireMissing.message, /AGY_FAST_REQUIRE_CHECKSUMS=1/);
     assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
 
+    // AGY_FAST_REQUIRE_CHECKSUMS=1 and opts.checksumsText also enforce on channel: "main" and untagged release fallback
+    const untaggedBare = path.join(rootTmp, "hijack-untagged-origin.git");
+    const untaggedWork = path.join(rootTmp, "hijack-untagged-work");
+    await fs.mkdir(untaggedBare, { recursive: true });
+    await fs.mkdir(untaggedWork, { recursive: true });
+    git(untaggedBare, ["init", "--bare"]);
+    const untaggedRepoUrl = pathToFileURL(untaggedBare).href;
+
+    git(untaggedWork, ["init", "-b", "main"]);
+    git(untaggedWork, ["config", "user.email", "test@example.com"]);
+    git(untaggedWork, ["config", "user.name", "Test"]);
+    git(untaggedWork, ["remote", "add", "origin", untaggedRepoUrl]);
+    await copyRuntimeFixture(untaggedWork, "0.5.0", "untagged-0.5.0");
+    git(untaggedWork, ["add", "."]);
+    git(untaggedWork, ["commit", "-m", "main without tags"]);
+    git(untaggedWork, ["push", "origin", "main"]);
+    const untaggedCommit = git(untaggedWork, ["rev-parse", "HEAD"]).trim();
+
+    const untaggedHome = path.join(rootTmp, "hijack-untagged-home");
+    const untaggedPlugin = path.join(untaggedHome, ".gemini", "config", "plugins", "agy-fast");
+    await copyRuntimeFixture(untaggedPlugin, "0.2.0", "installed-0.2.0");
+    const untaggedEnv: NodeJS.ProcessEnv = {
+      ...hijackEnv,
+      HOME: untaggedHome,
+      USERPROFILE: untaggedHome,
+      AGY_FAST_CACHE_DIR: path.join(untaggedHome, ".gemini", "cache", "agy-fast"),
+      AGY_FAST_REPO: untaggedRepoUrl,
+    };
+
+    const untaggedMainSumLines = ["# agy-fast release checksums", `# commit: ${untaggedCommit}`];
+    for (const rel of UPDATER_RUNTIME_FILES) {
+      const digest = crypto
+        .createHash("sha256")
+        .update(await fs.readFile(path.join(untaggedWork, rel)))
+        .digest("hex");
+      untaggedMainSumLines.push(`${digest}  ${rel}`);
+    }
+    const mainValidSums = `${untaggedMainSumLines.join("\n")}\n`;
+    const mainTamperedSums = mainValidSums.replace(
+      /^[0-9a-f]{64}  dist\/mcp-server\.mjs$/m,
+      `${"0".repeat(64)}  dist/mcp-server.mjs`,
+    );
+
+    const requireMain = await runPluginUpdate({
+      pluginDir: untaggedPlugin,
+      channel: "main",
+      env: { ...untaggedEnv, AGY_FAST_REQUIRE_CHECKSUMS: "1" },
+    });
+    assert.equal(requireMain.status, "error");
+    assert.match(requireMain.message, /AGY_FAST_REQUIRE_CHECKSUMS=1/);
+    assert.equal(await readInstalledVersion(untaggedPlugin), "0.2.0");
+
+    const requireUntaggedRelease = await runPluginUpdate({
+      pluginDir: untaggedPlugin,
+      channel: "release",
+      env: { ...untaggedEnv, AGY_FAST_REQUIRE_CHECKSUMS: "1" },
+    });
+    assert.equal(requireUntaggedRelease.status, "error");
+    assert.match(requireUntaggedRelease.message, /AGY_FAST_REQUIRE_CHECKSUMS=1/);
+    assert.equal(await readInstalledVersion(untaggedPlugin), "0.2.0");
+
+    const mainTampered = await runPluginUpdate({
+      pluginDir: untaggedPlugin,
+      channel: "main",
+      env: untaggedEnv,
+      checksumsText: mainTamperedSums,
+    });
+    assert.equal(mainTampered.status, "error");
+    assert.match(mainTampered.message, /checksum mismatch/i);
+    assert.equal(await readInstalledVersion(untaggedPlugin), "0.2.0");
+
+    const mainVerified = await runPluginUpdate({
+      pluginDir: untaggedPlugin,
+      channel: "main",
+      env: untaggedEnv,
+      checksumsText: mainValidSums,
+    });
+    assert.equal(mainVerified.status, "updated");
+    assert.equal(mainVerified.checksumVerified, true);
+    assert.equal(await readInstalledVersion(untaggedPlugin), "0.5.0");
+
     // Valid checksums pass end-to-end even when host git config sets core.autocrlf=true (Windows default)
     const crlfHome = path.join(rootTmp, "hijack-valid-home");
     const validTargetPlugin = path.join(crlfHome, ".gemini", "config", "plugins", "agy-fast");
@@ -1578,5 +1854,97 @@ rl.on("line", (line) => {
     assert.equal(hijackedCheck.status, "error");
     assert.match(hijackedCheck.message, /possible tag hijack or force re-tag/i);
     assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
+  });
+
+  it("accepts --flag=value in dist/updater.mjs while strictly rejecting empty, leading-dash, and control-char values as JSON errors", async () => {
+    const eqHome = path.join(rootTmp, "home-eq-flags");
+    const pluginDir = path.join(eqHome, ".gemini", "config", "plugins", "agy-fast");
+    const cacheDir = path.join(eqHome, ".gemini", "cache", "agy-fast");
+    await copyRuntimeFixture(pluginDir, "0.2.0", "release-0.2.0");
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: eqHome,
+      USERPROFILE: eqHome,
+      AGY_FAST_CACHE_DIR: cacheDir,
+    };
+    delete env.GEMINI_HOME;
+    delete env.ANTIGRAVITY_APP_DATA_DIR;
+    delete env.AGY_FAST_REPO;
+
+    // 0. --help / -h prints updater usage and exits 0
+    for (const helpFlag of ["--help", "-h"]) {
+      const helpOut = execFileSync(process.execPath, [UPDATER_DIST, helpFlag], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(helpOut, /Usage: node dist\/updater\.mjs/);
+      assert.match(helpOut, /--check/);
+      assert.match(helpOut, /--repo <url>/);
+    }
+
+    // 1. Valid --flag=value across --plugin-dir, --channel, --repo, and --skip-version
+    const checkOut = execFileSync(
+      process.execPath,
+      [
+        UPDATER_DIST,
+        "--check",
+        "--json",
+        `--plugin-dir=${pluginDir}`,
+        "--channel=release",
+        `--repo=${originRepoUrl}`,
+      ],
+      { env, encoding: "utf8" },
+    );
+    const checkParsed = JSON.parse(checkOut) as { status?: string; latestVersion?: string };
+    assert.equal(checkParsed.status, "available");
+    assert.equal(checkParsed.latestVersion, "0.3.0");
+
+    const skipOut = execFileSync(
+      process.execPath,
+      [UPDATER_DIST, "--json", `--plugin-dir=${pluginDir}`, "--skip-version=0.3.0"],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(JSON.parse(skipOut).status, "skipped-version");
+    assert.equal((await readUpdateState(env, pluginDir)).skippedVersion, "0.3.0");
+
+    // 2. Reject empty, missing/leading-dash, control-char, and invalid values with JSON error envelope
+    for (const badArgs of [
+      ["--plugin-dir=", "--json"],
+      ["--channel=", "--json"],
+      ["--channel=bogus", "--json"],
+      ["--repo=", "--json"],
+      ["--repo=--upload-pack=evil", "--json"],
+      ["--repo=custom/fork", "--json"],
+      ["--repo=https://example.com/a\nfoo", "--json"],
+      ["--skip-version=", "--json"],
+      ["--skip-version=-0.3.0", "--json"],
+      ["--plugin-dir", "--json"],
+      ["--channel", "--json"],
+      ["--repo", "--json"],
+    ]) {
+      let exitCode = 0;
+      let stdout = "";
+      try {
+        stdout = execFileSync(process.execPath, [UPDATER_DIST, ...badArgs], {
+          env,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (err: unknown) {
+        const e = err as { status?: number; stdout?: string };
+        exitCode = e.status ?? 1;
+        stdout = e.stdout ?? "";
+      }
+      assert.notEqual(exitCode, 0, `Expected non-zero exit for ${badArgs.join(" ")}`);
+      const parsed = JSON.parse(stdout.trim()) as {
+        status?: string;
+        message?: string;
+        error?: string;
+      };
+      assert.equal(parsed.status, "error");
+      assert.ok(parsed.message && parsed.message.length > 0);
+      assert.ok(parsed.error && parsed.error.length > 0);
+    }
   });
 });

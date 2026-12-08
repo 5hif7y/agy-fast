@@ -5,6 +5,54 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.3.5] - 2026-12-08
+
+### Added
+
+- **Smarter `batch_search`: `symbol`/`related`/`enclosing`, default noise exclusions, read-only `git` & engine routing (`src/tools/batch-search.ts`, `src/utils/smart-search.ts`, `src/utils/fs-utils.ts`)**
+  - Added definition-first `symbol` lookup, import/test/co-change `related` discovery, and `enclosing: true` function/class expansion (#154).
+  - Excluded lockfiles, `*.min.*`, and `*.map` by default across both `rg` and Node fallback (with automatic opt-in via explicit `glob` or single-file `path`), allowed read-only `git ls-tree`, and raised `contextLines` cap to `20` (#148, Closes #136).
+  - Expanded hardened read-only `git` support to `git grep`, `git rev-list`, and `git cat-file` (#156), shared bounded per-call `dirCache` in `walkFiles` (#132, thanks `@1-pluto1`), and added `AGY_FAST_SEARCH_ENGINE=auto|rg|node` routing (#172, thanks `@ngewa`).
+- **Modular outliners, `mode: "skeleton"` & direct symbol-body slicing (`src/tools/read-slices.ts`, `src/tools/outliners/`)**
+  - Added direct symbol-body reading via `read_slices` `symbols` and `--cli slice` (#105, thanks `@lnb-git`), modularized multi-language outliners across SFC/TS/Python/YAML/Go/Shell (#34, thanks `@wathing-wind`), and shipped signatures-only `quick_outline` `mode: "skeleton"`, explicit 1-line truncation summaries, and updated `5–8` batch guidance (#151, Closes #135).
+- **`run_checks` `failFast`, `CI=1` default, error hydration & single/full-mode steering (`src/tools/run-checks.ts`, `src/mcp-server-core.ts`)**
+  - Added `failFast` mode aborting in-flight commands and marking queued commands not run (#133, thanks `@1-pluto1`), defaulted `CI=1` (overridable via empty `CI=`) with watch-mode timeout hints (#161), added failure error hydration & exit-0 signal hints (#150), and tightened `run_checks` tool description + clean-call tips to steer single commands and stdout probes to `run_command` (#175, thanks `@UnnamedPeople-Chin`, Closes #169).
+- **Zero-overhead Swarm CLI onboarding & inline `--cli edit` ergonomics (`scripts/install.mjs`, `src/cli-runner.ts`, `install.sh`, `install.ps1`)**
+  - Added `swarm-brief` subcommand (with `--tools`, `--profile`, `--target`, `doctor` hint, and shell wrapper forwarding) generating a `< 1 KB` host-agnostic `--cli` cheat sheet (#170, thanks `@f22363712-dotcom`).
+  - Added `--json-b64 <base64>` across all `--cli` subcommands (safe for Windows/PowerShell quoting) and inline `--path`/`--old`/`--new` (`--replace-all`, `--start-line`, `--end-line`) flags on `--cli edit` while preserving `--file` as `--from-file` alias (#176, thanks `@UnnamedPeople-Chin`, Addresses #171).
+- **Installer `--profile` presets, persisted `--spill`, `doctor --json` & faster `SessionStart` (`scripts/install.mjs`, `src/utils/spill.ts`, `src/utils/snapshot.ts`)**
+  - Added `--profile full|readonly|minimal` tool presets (#153), persisted `--spill on|off` in `config.json` with `doctor` spill cache stats (#162), added `--flag=value`, `config --reset`, `doctor --json`, and `--repo default` (#125, thanks `@wathing-wind`), added `doctor` diagnostics for `rules/*.local.md` overrides & token overhead (#134, thanks `@liuye0209`), and printed manual-update / auto-update opt-in hints after `install`.
+  - Cached subdir reads, added compact `Env:` anchor, and added `git status -uno` timeout fallback in `SessionStart` (#149, Addresses #137).
+- **`benchmark` relative windows, per-kind split tables & dual-condition diagnostics (`src/benchmark-core.ts`, `src/benchmark.ts`)**
+  - Added relative `--since`/`--until`/`--days` windows and brain discovery fixes (#126, thanks `@wathing-wind`), Rule 6 subagent briefs and main/subagent/swarm split tables (#131, thanks `@charzhou`), `run_checks` build/test vs readonly-info `full`-mode split (#150), and dual-condition volume+rate `Actionable Diagnostics` (#177, thanks `@UnnamedPeople-Chin`, Closes #171).
+
+### Fixed
+
+- **Whole-file `<=800`-line vs ranged `read_file` guidance (`rules/AGENTS.md`, #168, thanks `@UnnamedPeople-Chin`, Closes #152)**
+  - Separated `1–2` unknown `<=800`-line files (whole-file parallel `read_file`, omitting `StartLine`/`EndLine`) from known ranges / `>800`-line sections (`<=200` pinpoint, `400–800` contiguous) across the routing table, Rule 2, and Rule 6.
+- **Broken symlinks, localized `EACCES`/`EPERM` & `batch_search` parity (`src/tools/batch-search.ts`, `src/utils/fs-utils.ts`)**
+  - Preserved valid partial results across broken symlinks and localized `EACCES`/`EPERM` errors in both `rg` and Node fallback (with shared `dirCache` `EACCES` propagation and warning retention across `symbol`/`enclosing`/budgeted outputs) (#173, thanks `@ngewa`), and hardened `rg 13` / hidden-glob parity, tight-budget orphan context, and fuzzy ranking (#35, thanks `@wathing-wind`).
+- **GB18030 read-only fallback & sandbox `EACCES` hints (`src/utils/fs-utils.ts`, `src/benchmark-core.ts`, #155, Closes #137)**
+  - Added strict UTF-8 → `gb18030` read-only fallback with encoding labels (keeping `apply_edits` rejecting non-UTF-8 writes) and explicit sandbox `EACCES`/`EPERM` skip hints in `benchmark`.
+- **Windows execution, Hub `cwd`, ACP copy, updater checksum gate & CLI hardening (`src/utils/exec-utils.ts`, `src/utils/mcp-cwd.ts`, `src/utils/updater-core.ts`, `scripts/install.mjs`, `src/cli-runner.ts`)**
+  - Hardened Windows multiline `cmd`, direct quoted args, and fail-fast PowerShell 5.1/7 routing (#163); decoupled direct `rg` discovery and hardened Hub all-absolute `cwd` fallback (#159); copied isolated ACP profiles on Windows instead of NTFS junctions (#158); enforced `AGY_FAST_REQUIRE_CHECKSUMS=1` and explicit `checksumsText` on untagged/`main` refs and stripped mixed-case `AGY_FAST_TOOLS` on Windows in `verifyStagedPlugin` (#178, thanks `@UnnamedPeople-Chin`); recovered stringified JSON command objects in `run_checks` (#124, thanks `@star-dino`); and hardened CLI exit codes, `--` modifiers, duplicate `--path`, and `--regex`/`--pattern` mix-ups (#99, thanks `@1-pluto1`; #157).
+- **TOML table anchoring in `SessionStart` snapshot (`src/utils/snapshot.ts`, #179, thanks `@UnnamedPeople-Chin`)**
+  - Anchored `pyproject.toml` `[tool.*]` and `Cargo.toml` `[workspace]` regexes to line-start TOML table headers, eliminating false positives from prefix-sharing tables (`uvicorn`, `uvloop`, `pytest-cov`) and comments.
+
+### Documentation
+
+- **Termux compatibility guide & 4-language README sync (`docs/TERMUX.md`, `README*.md`, `scripts/install.mjs`, `src/utils/updater-core.ts`)**
+  - Added `docs/TERMUX.md` for running `agy-fast` in Termux on Android (#174, thanks `@ngewa`), registered it in installer/updater optional file lists, documented `swarm-brief` (`--tools`, `--profile`, `--target`) and `AGY_FAST_SEARCH_ENGINE` across all 4 READMEs, and synced `main` README updates (#164–#167).
+
+### 简体中文摘要（v0.3.5）
+
+- **`batch_search` 智能化与健壮性全面升级（#154、#148 Closes #136、#156、#132、#172、#173、#35）**：新增 `symbol` 定义优先检索、`related` 关联发现与 `enclosing: true` 上下文展开；默认跳过 lockfile / `*.min.*` / `*.map`（显式 `glob` 或单文件 `path` 自动放行），扩展只读 `git ls-tree`/`grep`/`rev-list`/`cat-file` 与 `contextLines <= 20`；新增 `walkFiles` 并发共享 `dirCache`（#132 感谢 `@1-pluto1`）、`AGY_FAST_SEARCH_ENGINE=auto|rg|node` 引擎路由与断链/多语言 `EACCES`/`EPERM` 部分结果保护（#172/#173 感谢 `@ngewa`）。
+- **大纲、切片与 `read_file` 规则全面提效（#105、#34、#151 Closes #135、#168 Closes #152）**：`read_slices` 支持 `symbols` 直读函数/类体（#105 感谢 `@lnb-git`）与多语言模块化大纲（#34 感谢 `@wathing-wind`）；`quick_outline` 新增签名 `mode: "skeleton"`、1 行截断摘要并将推荐批次下调为 `5–8`（#151）；`rules/AGENTS.md` 拆分 `<=800` 行整文件读与 `<=200` 精准 / `400–800` 连续切片，消除中等文件跨轮分段回读（#168 感谢 `@UnnamedPeople-Chin`）。
+- **`run_checks` 与 Swarm CLI 易用性升级（#133、#161、#150、#175 Closes #169、#170、#176）**：`run_checks` 新增 `failFast` 中断（#133）、默认 `CI=1` 与 watch 超时提示（#161）、失败错误聚合与 exit-0 信号提示（#150），并收紧工具描述与轻提示将单命令/stdout 探测引导回 `run_command`（#175 感谢 `@UnnamedPeople-Chin`）；新增 `< 1 KB` `swarm-brief` 生成器（#170 感谢 `@f22363712-dotcom`）以及 `--cli` 的 `--json-b64` 和 `--cli edit` 内联 `--path`/`--old`/`--new` 参数（#176 感谢 `@UnnamedPeople-Chin`）。
+- **安装器、Windows/GB18030/Termux 兼容与 `benchmark` 诊断（#153、#162、#125、#134、#149、#155 Closes #137、#158–#163、#178、#179、#126、#131、#177 Closes #171、#174）**：新增 `--profile full|readonly|minimal`、`--spill` 持久化、`doctor --json` 与 `rules/*.local.md` 体检（#125/#134）；`SessionStart` 补齐目录缓存、`Env` 锚点、`git status -uno` 超时降级与 `pyproject.toml`/`Cargo.toml` 表头锚定防误报（#149/#179）；`readTextFile()` 补齐 GB18030 只读回退并保持 `apply_edits` UTF-8 护栏；加固 Windows 多行 `cmd`/PowerShell 路由、ACP 目录复制以及更新器无 tag/`main` 渠道校验与大小写 `AGY_FAST_TOOLS` 清理（#178）；`benchmark` 新增相对时间窗、按会话类型分表与双条件量率 `Actionable Diagnostics`（#177 感谢 `@UnnamedPeople-Chin`）；新增 Android Termux 指南 `docs/TERMUX.md`（#174 感谢 `@ngewa`）。
+
+---
+
 ## [0.3.4] - 2026-12-01
 
 ### Security & Reliability

@@ -9,12 +9,14 @@ import { fileURLToPath } from "node:url";
 // src/utils/updater-core.ts
 import crypto from "node:crypto";
 import { spawn as spawn2 } from "node:child_process";
-import { promises as fs, realpathSync } from "node:fs";
-import os from "node:os";
+import { promises as fs2, realpathSync } from "node:fs";
+import os2 from "node:os";
 import path2 from "node:path";
 
 // src/utils/exec-utils.ts
 import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 var WINDOWS_CODEPAGE_LABELS = {
@@ -139,6 +141,7 @@ function decodeProcessOutput(buf, truncated = false, fallbackEncoding) {
     return parts.join("");
   }
 }
+var activeChildTrees = /* @__PURE__ */ new Map();
 function killChildTree(pid, detached) {
   if (!pid) return null;
   if (process.platform === "win32") {
@@ -197,17 +200,128 @@ function hasDefinedEnvKey(env, key, platform) {
   }
   return false;
 }
-function withNonInteractiveGitEnv(baseEnv = process.env, platform = process.platform) {
-  const result = { ...baseEnv };
-  if (!hasDefinedEnvKey(baseEnv, "GIT_TERMINAL_PROMPT", platform)) {
+function withNonInteractiveGitEnv(baseEnv, platform = process.platform) {
+  const effectiveBase = baseEnv === void 0 || baseEnv === process.env ? buildSpawnEnv(process.env, platform) : baseEnv;
+  const result = { ...effectiveBase };
+  if (!hasDefinedEnvKey(effectiveBase, "GIT_TERMINAL_PROMPT", platform)) {
     result.GIT_TERMINAL_PROMPT = "0";
   }
-  if (!hasDefinedEnvKey(baseEnv, "GCM_INTERACTIVE", platform)) {
+  if (!hasDefinedEnvKey(effectiveBase, "GCM_INTERACTIVE", platform)) {
     result.GCM_INTERACTIVE = "never";
   }
   return result;
 }
+function getHomeDirSafe(env = process.env, platform = process.platform) {
+  try {
+    if (platform === "win32") {
+      const driveHome = env.HOMEDRIVE && env.HOMEPATH ? `${env.HOMEDRIVE}${env.HOMEPATH}` : "";
+      return env.USERPROFILE || driveHome || env.HOME || os.homedir();
+    }
+    return env.HOME || env.USERPROFILE || os.homedir();
+  } catch {
+    return "";
+  }
+}
+function getEnvPathKeyAndValue(env, platform = process.platform) {
+  if (platform !== "win32") {
+    return { key: "PATH", value: env.PATH ?? "" };
+  }
+  const keys = Object.keys(env);
+  let matchedKey;
+  for (let i = keys.length - 1; i >= 0; i--) {
+    const k = keys[i];
+    if (k.toUpperCase() === "PATH") {
+      if (env[k] !== void 0) {
+        return { key: k, value: env[k] };
+      }
+      if (matchedKey === void 0) {
+        matchedKey = k;
+      }
+    }
+  }
+  return { key: matchedKey ?? "PATH", value: "" };
+}
+var cachedEnrichedPathKey = null;
+var cachedEnrichedPathValue = null;
+function buildEnrichedPath(env = process.env, platform = process.platform) {
+  const { value: rawPath } = getEnvPathKeyAndValue(env, platform);
+  if (rawPath.trim() === "") return rawPath;
+  const home = getHomeDirSafe(env, platform);
+  const cacheKey = `${platform}|${rawPath}|${home}|${process.execPath}`;
+  if (cachedEnrichedPathKey === cacheKey && cachedEnrichedPathValue !== null) {
+    return cachedEnrichedPathValue;
+  }
+  const delim = platform === "win32" ? ";" : ":";
+  const existing = rawPath.split(delim).filter(Boolean);
+  const compareNorm = (p) => {
+    const cleaned = p.trim().replace(/^"+|"+$/g, "").trim();
+    if (!cleaned) return "";
+    return platform === "win32" || platform === "darwin" ? path.resolve(cleaned).toLowerCase() : path.resolve(cleaned);
+  };
+  const seen = new Set(existing.map(compareNorm).filter(Boolean));
+  const result = [...existing];
+  const addDir = (dir) => {
+    if (!dir) return;
+    const norm = compareNorm(dir);
+    if (!norm || seen.has(norm)) return;
+    try {
+      if (!fs.statSync(dir).isDirectory()) return;
+    } catch {
+      return;
+    }
+    seen.add(norm);
+    result.push(dir);
+  };
+  addDir(path.dirname(process.execPath));
+  if (platform !== "win32") {
+    for (const stdDir of [
+      home ? path.join(home, ".local", "bin") : "",
+      home ? path.join(home, ".cargo", "bin") : "",
+      home ? path.join(home, ".volta", "bin") : "",
+      home ? path.join(home, ".bun", "bin") : "",
+      "/opt/homebrew/bin",
+      "/opt/homebrew/sbin",
+      "/usr/local/bin"
+    ]) {
+      addDir(stdDir);
+    }
+  }
+  cachedEnrichedPathKey = cacheKey;
+  cachedEnrichedPathValue = result.join(delim);
+  return cachedEnrichedPathValue;
+}
+function buildSpawnEnv(env, platform = process.platform) {
+  const { key: pathKey, value: current } = getEnvPathKeyAndValue(env, platform);
+  const pathKeys = platform === "win32" ? Object.keys(env).filter((k) => k.toUpperCase() === "PATH") : [];
+  const hasDuplicatePathKeys = pathKeys.length > 1;
+  const enriched = current.trim() === "" ? current : buildEnrichedPath(env, platform);
+  if (!hasDuplicatePathKeys && enriched === current) {
+    return env;
+  }
+  const next = { ...env };
+  if (platform === "win32") {
+    for (const k of pathKeys) {
+      if (k !== pathKey) {
+        delete next[k];
+      }
+    }
+  }
+  next[pathKey] = enriched;
+  return next;
+}
 function spawnAndCollect(commandOrBin, args, shell, options) {
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      stdout: "",
+      stderr: "",
+      truncated: false
+    });
+  }
   const startMs = Date.now();
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const detached = process.platform !== "win32";
@@ -217,6 +331,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     let stdoutTruncated = false;
     let stderrTruncated = false;
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -228,7 +343,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
         detached,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: options.env ?? process.env
+        env: options.env !== void 0 ? options.env : buildSpawnEnv(process.env)
       });
     } catch (err) {
       resolve({
@@ -243,11 +358,15 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       });
       return;
     }
+    if (child.pid) {
+      activeChildTrees.set(child.pid, detached);
+    }
     let settleFallbackTimer = null;
-    let sigkillTimer = null;
+    let onAbort = null;
     const timer = setTimeout(() => {
+      if (settled || aborted || timedOut) return;
       timedOut = true;
-      sigkillTimer = killChildTree(child.pid, detached);
+      killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
         child.stdout?.destroy();
         child.stderr?.destroy();
@@ -259,13 +378,19 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     const finish = (exitCode, signal, error) => {
       if (settled) return;
       settled = true;
+      if (child.pid) {
+        activeChildTrees.delete(child.pid);
+      }
       clearTimeout(timer);
-      if (sigkillTimer) clearTimeout(sigkillTimer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
+      if (onAbort) {
+        options.signal?.removeEventListener("abort", onAbort);
+      }
       resolve({
         exitCode,
         signal,
         timedOut,
+        ...aborted ? { aborted: true } : {},
         durationMs: Date.now() - startMs,
         stdout: decodeProcessOutput(Buffer.concat(stdoutChunks), stdoutTruncated),
         stderr: decodeProcessOutput(Buffer.concat(stderrChunks), stderrTruncated),
@@ -309,6 +434,21 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     child.on("close", (code, signal) => {
       finish(code, signal);
     });
+    if (options.signal) {
+      onAbort = () => {
+        if (settled || timedOut || aborted) return;
+        aborted = true;
+        clearTimeout(timer);
+        killChildTree(child.pid, detached);
+        settleFallbackTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(null, "SIGKILL");
+        }, 1500);
+        settleFallbackTimer.unref();
+      };
+      options.signal.addEventListener("abort", onAbort, { once: true });
+    }
   });
 }
 
@@ -336,6 +476,8 @@ var UPDATER_OPTIONAL_FILES = [
   "assets/architecture-dark.svg",
   "assets/architecture-zh-light.svg",
   "assets/architecture-zh-dark.svg",
+  "assets/sponsor-qoder-light.svg",
+  "assets/sponsor-qoder-dark.svg",
   "README.md",
   "README.zh-CN.md",
   "README.zh-TW.md",
@@ -344,7 +486,8 @@ var UPDATER_OPTIONAL_FILES = [
   "docs/ANALYSIS_REPORT.md",
   "docs/ANALYSIS_REPORT.zh-CN.md",
   "docs/SAFETY_MONITOR_ANALYSIS.md",
-  "docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md"
+  "docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md",
+  "docs/TERMUX.md"
 ];
 var EAGER_MCP_TOOLS = [
   "batch_search",
@@ -353,6 +496,11 @@ var EAGER_MCP_TOOLS = [
   "quick_outline",
   "run_checks"
 ];
+var TOOL_PROFILES = {
+  full: ["batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks"],
+  readonly: ["batch_search", "quick_outline", "read_slices"],
+  minimal: ["batch_search", "apply_edits", "run_checks"]
+};
 function getHomeDir(env = process.env, platform = process.platform) {
   if (platform === "win32") {
     const userProfile = env.USERPROFILE?.trim();
@@ -361,9 +509,9 @@ function getHomeDir(env = process.env, platform = process.platform) {
     if (driveHome) return driveHome;
     const home = env.HOME?.trim();
     if (home) return home;
-    return os.homedir();
+    return os2.homedir();
   }
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || os2.homedir();
 }
 function canonicalizePathForStateKey(targetPath, platform = process.platform) {
   const resolved = path2.resolve(targetPath);
@@ -630,7 +778,7 @@ async function verifyStagedChecksums(stagingDir, checksumsText, expected) {
     const fullPath = path2.join(stagingDir, relPath);
     let buf;
     try {
-      buf = await fs.readFile(fullPath);
+      buf = await fs2.readFile(fullPath);
     } catch {
       return {
         ok: false,
@@ -746,7 +894,7 @@ function parseUpdateChannel(raw) {
 }
 async function readJsonFile(filePath) {
   try {
-    const raw = await fs.readFile(filePath, "utf8");
+    const raw = await fs2.readFile(filePath, "utf8");
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed;
@@ -757,17 +905,17 @@ async function readJsonFile(filePath) {
 }
 var tmpWriteSeq = 0;
 async function writeJsonAtomically(filePath, data) {
-  await fs.mkdir(path2.dirname(filePath), { recursive: true });
+  await fs2.mkdir(path2.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++tmpWriteSeq}`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
+  await fs2.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
 `, "utf8");
   try {
-    await fs.rename(tmpPath, filePath);
+    await fs2.rename(tmpPath, filePath);
   } catch {
     try {
-      await fs.copyFile(tmpPath, filePath);
+      await fs2.copyFile(tmpPath, filePath);
     } finally {
-      await fs.rm(tmpPath, { force: true }).catch(() => {
+      await fs2.rm(tmpPath, { force: true }).catch(() => {
       });
     }
   }
@@ -821,7 +969,13 @@ function parseToolLoadingMode(raw) {
   if (v === "eager" || v === "lazy") return v;
   return null;
 }
-async function applyToolLoadingToMcpConfig(pluginDir, mode) {
+function parseToolProfile(raw) {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  if (v === "full" || v === "readonly" || v === "minimal") return v;
+  return null;
+}
+async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full") {
   const mcpPath = path2.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonFile(mcpPath);
   if (!cfg) return false;
@@ -834,11 +988,30 @@ async function applyToolLoadingToMcpConfig(pluginDir, mode) {
     return false;
   }
   const fastObj = fast;
+  const enabledTools = TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
+  if (Array.isArray(fastObj.args)) {
+    const cleanedArgs = [];
+    for (let i = 0; i < fastObj.args.length; i++) {
+      const arg = fastObj.args[i];
+      if (arg === "--tools") {
+        if (i + 1 < fastObj.args.length) i++;
+        continue;
+      }
+      if (typeof arg === "string" && arg.startsWith("--tools=")) {
+        continue;
+      }
+      cleanedArgs.push(arg);
+    }
+    if (profile !== "full") {
+      cleanedArgs.push("--tools", enabledTools.join(","));
+    }
+    fastObj.args = cleanedArgs;
+  }
   if (mode === "lazy") {
     delete fastObj.tools;
   } else {
     const toolsMap = {};
-    for (const tool of EAGER_MCP_TOOLS) {
+    for (const tool of enabledTools) {
       toolsMap[tool] = { eager: true };
     }
     fastObj.tools = toolsMap;
@@ -860,6 +1033,9 @@ async function resolveUpdaterSettings(env = process.env) {
   const envToolLoading = parseToolLoadingMode(env.AGY_FAST_TOOL_LOADING);
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
   const toolLoading = envToolLoading ?? cfgToolLoading ?? "eager";
+  const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
+  const cfgToolProfile = parseToolProfile(cfg.toolProfile);
+  const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
   const repoUrl = env.AGY_FAST_REPO?.trim() || cfg.repoUrl?.trim() || DEFAULT_REPO_URL;
   return {
     mode,
@@ -867,7 +1043,8 @@ async function resolveUpdaterSettings(env = process.env) {
     checkIntervalMs: Math.round(checkIntervalHours * 3600 * 1e3),
     channel,
     repoUrl,
-    toolLoading
+    toolLoading,
+    toolProfile
   };
 }
 async function readInstalledVersion(pluginDir) {
@@ -881,7 +1058,7 @@ async function readInstalledVersion(pluginDir) {
 }
 async function pathExists(p) {
   try {
-    await fs.access(p);
+    await fs2.access(p);
     return true;
   } catch {
     return false;
@@ -890,7 +1067,7 @@ async function pathExists(p) {
 async function detectInstallKind(pluginDir) {
   const resolved = path2.resolve(pluginDir);
   try {
-    const lst = await fs.lstat(resolved);
+    const lst = await fs2.lstat(resolved);
     if (lst.isSymbolicLink()) return "symlink";
   } catch {
     return "copied";
@@ -959,9 +1136,19 @@ function sanitizeGithubHtmlUrl(raw, fallback) {
   }
   return fallback;
 }
+function isValidRepoUrlFormat(trimmed) {
+  if (!trimmed || trimmed.startsWith("-") || /[\0\r\n]/.test(trimmed)) {
+    return false;
+  }
+  if (/^(?:https?|ssh|git):\/\/\S+$/i.test(trimmed)) return true;
+  if (/^file:\/\/.+$/i.test(trimmed)) return true;
+  if (/^[^@\s/:]+@[^:\s/]+:\S+$/.test(trimmed)) return true;
+  if (/^(?:\/|\.\.?[\\/]|~[\\/]|[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) return true;
+  return false;
+}
 function validateRepoUrl(rawUrl) {
   const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.startsWith("-") || /[\0\r\n]/.test(trimmed)) {
+  if (!isValidRepoUrlFormat(trimmed)) {
     throw new Error(`Invalid update repository URL: ${rawUrl}`);
   }
   return trimmed;
@@ -982,7 +1169,7 @@ async function fetchLatestRemoteVersion(opts) {
     const tagsRes = await execBinaryAsync(
       "git",
       ["ls-remote", "--tags", "--", safeRepoUrl],
-      { cwd: os.tmpdir(), timeoutMs, env: gitEnv }
+      { cwd: os2.tmpdir(), timeoutMs, env: gitEnv }
     );
     if (!tagsRes.error && !tagsRes.timedOut && tagsRes.exitCode === 0) {
       const latest = pickLatestSemverTag(tagsRes.stdout);
@@ -1092,7 +1279,7 @@ async function fetchLatestRemoteVersion(opts) {
     const headRes = await execBinaryAsync(
       "git",
       ["ls-remote", "--", safeRepoUrl, "refs/heads/main", "HEAD"],
-      { cwd: os.tmpdir(), timeoutMs, env: gitEnv }
+      { cwd: os2.tmpdir(), timeoutMs, env: gitEnv }
     );
     if (!headRes.error && !headRes.timedOut && headRes.exitCode === 0) {
       const entries = headRes.stdout.trim().split(/\r?\n/).map((line) => line.trim().split(/\s+/)).filter((parts) => parts.length >= 2 && Boolean(parts[0]));
@@ -1157,7 +1344,13 @@ async function verifyStagedPlugin(stagingDir) {
   }
   const mcpPath = path2.join(stagingDir, "dist", "mcp-server.mjs");
   const cleanMcpEnv = { ...process.env };
-  delete cleanMcpEnv.AGY_FAST_TOOLS;
+  if (process.platform === "win32") {
+    for (const key of Object.keys(cleanMcpEnv)) {
+      if (key.toUpperCase() === "AGY_FAST_TOOLS") delete cleanMcpEnv[key];
+    }
+  } else {
+    delete cleanMcpEnv.AGY_FAST_TOOLS;
+  }
   const smokeOk = await new Promise((resolve) => {
     const child = spawn2(process.execPath, [mcpPath], {
       stdio: ["pipe", "pipe", "ignore"],
@@ -1221,7 +1414,7 @@ ${listMsg}
   return { ok: true, version: manifest.version };
 }
 async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
-  await fs.mkdir(dstRoot, { recursive: true });
+  await fs2.mkdir(dstRoot, { recursive: true });
   const runtimeWithoutManifest = UPDATER_RUNTIME_FILES.filter((rel) => rel !== "plugin.json");
   const toCopy = [...runtimeWithoutManifest];
   for (const opt of UPDATER_OPTIONAL_FILES) {
@@ -1234,22 +1427,22 @@ async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
   for (const rel of toCopy) {
     const src = path2.join(srcRoot, rel);
     const dst = path2.join(dstRoot, rel);
-    await fs.mkdir(path2.dirname(dst), { recursive: true });
+    await fs2.mkdir(path2.dirname(dst), { recursive: true });
     const tmp = `${dst}.agy-tmp.${process.pid}.${seq++}`;
     try {
-      await fs.copyFile(src, tmp);
+      await fs2.copyFile(src, tmp);
     } catch (err) {
-      await fs.rm(tmp, { force: true }).catch(() => {
+      await fs2.rm(tmp, { force: true }).catch(() => {
       });
       throw err;
     }
     try {
-      await fs.rename(tmp, dst);
+      await fs2.rename(tmp, dst);
     } catch {
       try {
-        await fs.copyFile(tmp, dst);
+        await fs2.copyFile(tmp, dst);
       } finally {
-        await fs.rm(tmp, { force: true }).catch(() => {
+        await fs2.rm(tmp, { force: true }).catch(() => {
         });
       }
     }
@@ -1265,11 +1458,11 @@ function isProcessDead(pid) {
   }
 }
 async function acquireUpdateLock(lockPath) {
-  await fs.mkdir(path2.dirname(lockPath), { recursive: true });
+  await fs2.mkdir(path2.dirname(lockPath), { recursive: true });
   const token = `${process.pid}-${Date.now()}-${++tmpWriteSeq}-${Math.random().toString(36).slice(2, 10)}`;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const handle = await fs.open(lockPath, "wx");
+      const handle = await fs2.open(lockPath, "wx");
       try {
         await handle.writeFile(
           JSON.stringify({ pid: process.pid, token, createdAt: (/* @__PURE__ */ new Date()).toISOString() }),
@@ -1283,7 +1476,7 @@ async function acquireUpdateLock(lockPath) {
       const code = err?.code;
       if (code !== "EEXIST") return null;
       try {
-        const st = await fs.stat(lockPath);
+        const st = await fs2.stat(lockPath);
         let stale = Date.now() - st.mtimeMs > LOCK_STALE_MS;
         if (!stale) {
           const info = await readJsonFile(lockPath);
@@ -1294,8 +1487,8 @@ async function acquireUpdateLock(lockPath) {
         if (stale) {
           const claimedPath = `${lockPath}.stale.${process.pid}.${++tmpWriteSeq}`;
           try {
-            await fs.rename(lockPath, claimedPath);
-            await fs.rm(claimedPath, { force: true }).catch(() => {
+            await fs2.rename(lockPath, claimedPath);
+            await fs2.rm(claimedPath, { force: true }).catch(() => {
             });
           } catch {
           }
@@ -1313,7 +1506,7 @@ async function releaseUpdateLock(lockPath, token) {
   try {
     const info = await readJsonFile(lockPath);
     if (info?.token === token) {
-      await fs.rm(lockPath, { force: true });
+      await fs2.rm(lockPath, { force: true });
     }
   } catch {
   }
@@ -1455,7 +1648,7 @@ async function runPluginUpdate(opts) {
       paths.cacheDir,
       `staging-${process.pid}-${Date.now()}`
     );
-    await fs.mkdir(paths.cacheDir, { recursive: true });
+    await fs2.mkdir(paths.cacheDir, { recursive: true });
     const gitEnv = withNonInteractiveGitEnv(env);
     const safeRepoUrl = validateRepoUrl(repoUrl);
     const cloneArgs = remote.ref === "HEAD" ? [
@@ -1522,10 +1715,14 @@ async function runPluginUpdate(opts) {
     );
     let checksumVerified = false;
     const requireChecksums = isChecksumsRequired(env);
-    if (remote.version !== null) {
-      let checksumsText = null;
-      if (typeof opts.checksumsText === "string") {
-        checksumsText = opts.checksumsText;
+    let checksumsText = typeof opts.checksumsText === "string" ? opts.checksumsText : null;
+    if (checksumsText === null) {
+      if (remote.version === null) {
+        if (requireChecksums) {
+          throw new Error(
+            `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1), but ref '${remote.ref}' has no release tag or SHA256SUMS.txt asset.`
+          );
+        }
       } else if (extractGithubSlug(safeRepoUrl)) {
         const assetRes = await fetchReleaseChecksumsAsset({
           repoUrl: safeRepoUrl,
@@ -1545,18 +1742,18 @@ async function runPluginUpdate(opts) {
           `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1), but update source '${safeRepoUrl}' does not publish GitHub release checksums.`
         );
       }
-      if (checksumsText !== null) {
-        const sumCheck = await verifyStagedChecksums(stagingDir, checksumsText, {
-          tag: remote.ref,
-          commitSha: effectiveCommitSha
-        });
-        if (!sumCheck.ok) {
-          throw new Error(
-            `Security check failed: ${sumCheck.reason || "SHA256SUMS.txt verification failed"}`
-          );
-        }
-        checksumVerified = true;
+    }
+    if (checksumsText !== null) {
+      const sumCheck = await verifyStagedChecksums(stagingDir, checksumsText, {
+        ...remote.version !== null ? { tag: remote.ref } : {},
+        commitSha: effectiveCommitSha
+      });
+      if (!sumCheck.ok) {
+        throw new Error(
+          `Security check failed: ${sumCheck.reason || "SHA256SUMS.txt verification failed"}`
+        );
       }
+      checksumVerified = true;
     }
     const stagedCheck = await verifyStagedPlugin(stagingDir);
     if (!stagedCheck.ok) {
@@ -1617,7 +1814,11 @@ async function runPluginUpdate(opts) {
         );
       }
     } else {
-      await applyToolLoadingToMcpConfig(stagingDir, settings.toolLoading);
+      await applyToolLoadingToMcpConfig(
+        stagingDir,
+        settings.toolLoading,
+        settings.toolProfile
+      );
       await syncRuntimeFilesAtomically(stagingDir, pluginDir);
     }
     await writeUpdateState(
@@ -1677,7 +1878,7 @@ async function runPluginUpdate(opts) {
     };
   } finally {
     if (stagingDir) {
-      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {
+      await fs2.rm(stagingDir, { recursive: true, force: true }).catch(() => {
       });
     }
     await releaseUpdateLock(paths.lockFile, lockToken);
@@ -1685,12 +1886,42 @@ async function runPluginUpdate(opts) {
 }
 
 // src/updater.ts
-function requireFlagValue(args, idx, flag) {
-  const next = args[idx + 1];
-  if (!next || next.startsWith("-")) {
+var CONTROL_CHAR_RE = /[\0\r\n]/;
+function matchFlag(arg, flag) {
+  return arg === flag || arg.startsWith(`${flag}=`);
+}
+function consumeFlagValue(args, idx, flag) {
+  const arg = args[idx];
+  const isEquals = arg.startsWith(`${flag}=`);
+  const value = isEquals ? arg.slice(flag.length + 1) : args[idx + 1];
+  const nextIdx = isEquals ? idx : idx + 1;
+  if (value === void 0 || !value.trim() || !isEquals && value.startsWith("-")) {
     throw new Error(`Missing value after ${flag}`);
   }
-  return next;
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new Error(`Invalid control character in value for ${flag}`);
+  }
+  return { value, nextIdx };
+}
+function printUpdaterHelp() {
+  process.stdout.write(
+    [
+      "Usage: node dist/updater.mjs [options]",
+      "",
+      "Options:",
+      "  --check                    Check for available updates without installing",
+      "  --force                    Bypass check interval / skipped version checks",
+      "  --background               Run silently in background mode",
+      "  --json                     Emit structured JSON result on stdout",
+      "  --plugin-dir <dir>         Target installed plugin directory",
+      "  --channel <release|main>   Override update channel for this run",
+      "  --repo <url>               Override git repository URL for this run",
+      "  --skip-version <semver>    Skip notifications for a specific release version",
+      "  --clear-skip               Clear skipped version preference",
+      "  -h, --help                 Show this help message",
+      ""
+    ].join("\n")
+  );
 }
 function parseCliArgs(argv) {
   const args = argv.slice(2);
@@ -1703,13 +1934,16 @@ function parseCliArgs(argv) {
   let checkOnly = false;
   let force = false;
   let json = false;
+  let help = false;
   let skipVersion;
   let clearSkip = false;
   let channel;
   let repoUrl;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === "--background") {
+    if (a === "--help" || a === "-h") {
+      help = true;
+    } else if (a === "--background") {
       background = true;
     } else if (a === "--check") {
       checkOnly = true;
@@ -1719,21 +1953,28 @@ function parseCliArgs(argv) {
       json = true;
     } else if (a === "--clear-skip") {
       clearSkip = true;
-    } else if (a === "--skip-version") {
-      skipVersion = requireFlagValue(args, i, "--skip-version");
-      i++;
-    } else if (a === "--plugin-dir") {
-      pluginDir = path3.resolve(requireFlagValue(args, i, "--plugin-dir"));
-      i++;
-    } else if (a === "--channel") {
-      const val = requireFlagValue(args, i, "--channel");
-      const parsed = parseUpdateChannel(val);
+    } else if (matchFlag(a, "--skip-version")) {
+      const { value, nextIdx } = consumeFlagValue(args, i, "--skip-version");
+      const trimmed = value.trim();
+      if (trimmed.startsWith("-")) {
+        throw new Error("Missing value after --skip-version");
+      }
+      skipVersion = trimmed;
+      i = nextIdx;
+    } else if (matchFlag(a, "--plugin-dir")) {
+      const { value, nextIdx } = consumeFlagValue(args, i, "--plugin-dir");
+      pluginDir = path3.resolve(value);
+      i = nextIdx;
+    } else if (matchFlag(a, "--channel")) {
+      const { value, nextIdx } = consumeFlagValue(args, i, "--channel");
+      const parsed = parseUpdateChannel(value);
       if (!parsed) throw new Error(`Invalid --channel value (expected 'release' or 'main')`);
       channel = parsed;
-      i++;
-    } else if (a === "--repo") {
-      repoUrl = requireFlagValue(args, i, "--repo");
-      i++;
+      i = nextIdx;
+    } else if (matchFlag(a, "--repo")) {
+      const { value, nextIdx } = consumeFlagValue(args, i, "--repo");
+      repoUrl = validateRepoUrl(value);
+      i = nextIdx;
     } else {
       throw new Error(`Unknown updater option: ${a}`);
     }
@@ -1744,6 +1985,7 @@ function parseCliArgs(argv) {
     checkOnly,
     force,
     json,
+    help,
     skipVersion,
     clearSkip,
     channel,
@@ -1752,6 +1994,10 @@ function parseCliArgs(argv) {
 }
 async function main() {
   const opts = parseCliArgs(process.argv);
+  if (opts.help) {
+    printUpdaterHelp();
+    return;
+  }
   if (opts.clearSkip) {
     await clearSkippedVersion(process.env, opts.pluginDir);
     const res = {

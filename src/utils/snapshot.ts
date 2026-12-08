@@ -243,6 +243,8 @@ export function toWorkspaceRelativeStatusLine(
   return `${line.slice(0, 3)}${rest}`;
 }
 
+const GIT_STATUS_TRACKED_FALLBACK_MAX_MS = 350;
+
 async function getGitSummary(
   workspaceDir: string,
   timeoutMs: number,
@@ -295,7 +297,9 @@ async function getGitSummary(
       : null,
   ]);
 
-  const statusOk = !statusRes.error && !statusRes.timedOut && statusRes.exitCode === 0;
+  let activeStatusRes = statusRes;
+  let statusOk = !statusRes.error && !statusRes.timedOut && statusRes.exitCode === 0;
+  let usedTrackedOnlyFallback = false;
   const logOk = !logRes.error && !logRes.timedOut && logRes.exitCode === 0;
   const headConfirmedMissing = Boolean(
     headTreeRes && !headTreeRes.error && !headTreeRes.timedOut && headTreeRes.exitCode !== 0,
@@ -303,10 +307,46 @@ async function getGitSummary(
   const fallbackBranch =
     !statusOk && effectiveGitEntry ? await readBranchFromGitEntry(effectiveGitEntry) : null;
 
-  if (!statusOk && !logOk && !(statusRes.timedOut && fallbackBranch)) {
+  if (isNested && !statusOk && headConfirmedMissing) {
     return null;
   }
-  if (isNested && !statusOk && headConfirmedMissing) {
+
+  // On large repos or trees with massive untracked files, full `git status` can time out
+  // scanning untracked directories. Retry once with `-uno` (tracked files only) under a
+  // tight timeout so branch + tracked modified/staged files are still surfaced cleanly.
+  if (
+    !statusOk &&
+    statusRes.timedOut &&
+    (hasExplicitGitEnv || logOk || fallbackBranch !== null)
+  ) {
+    const fallbackTimeoutMs = Number.isFinite(timeoutMs)
+      ? Math.max(1, Math.min(GIT_STATUS_TRACKED_FALLBACK_MAX_MS, Math.trunc(timeoutMs)))
+      : GIT_STATUS_TRACKED_FALLBACK_MAX_MS;
+    const trackedOnlyRes = await gitExec(
+      "git",
+      [
+        ...HARDENED_GIT_BASE_ARGS,
+        "status",
+        "--porcelain=v1",
+        "--branch",
+        "-uno",
+        ...(isNested ? ["--", "."] : []),
+      ],
+      {
+        cwd: workspaceDir,
+        timeoutMs: fallbackTimeoutMs,
+        maxOutputBytes: 32_768,
+        env: gitEnv,
+      },
+    );
+    if (!trackedOnlyRes.error && !trackedOnlyRes.timedOut && trackedOnlyRes.exitCode === 0) {
+      activeStatusRes = trackedOnlyRes;
+      statusOk = true;
+      usedTrackedOnlyFallback = true;
+    }
+  }
+
+  if (!statusOk && !logOk && !(statusRes.timedOut && fallbackBranch)) {
     return null;
   }
 
@@ -315,8 +355,8 @@ async function getGitSummary(
   let statusLines: string[] = [];
 
   if (statusOk) {
-    let rawLines = statusRes.stdout.split(/\r?\n/);
-    if (statusRes.truncated && rawLines.length > 1) {
+    let rawLines = activeStatusRes.stdout.split(/\r?\n/);
+    if (activeStatusRes.truncated && rawLines.length > 1) {
       // Drop potentially mid-path truncated trailing line
       rawLines.pop();
     }
@@ -376,10 +416,16 @@ async function getGitSummary(
         : "Working tree: unknown (git status failed)",
     );
   } else if (statusLines.length === 0) {
-    parts.push("Working tree: clean");
+    parts.push(
+      usedTrackedOnlyFallback
+        ? "Working tree: clean (untracked omitted on timeout)"
+        : "Working tree: clean",
+    );
   } else {
-    const countLabel = statusRes.truncated ? `${statusLines.length}+` : `${statusLines.length}`;
-    const prefix = `Modified (${countLabel}): `;
+    const countLabel = activeStatusRes.truncated ? `${statusLines.length}+` : `${statusLines.length}`;
+    const prefix = usedTrackedOnlyFallback
+      ? `Modified (${countLabel}, untracked omitted on timeout): `
+      : `Modified (${countLabel}): `;
     const maxModifiedChars = 260;
     const maxItems = 8;
     const shown: string[] = [];
@@ -390,7 +436,9 @@ async function getGitSummary(
       const sepLen = shown.length > 0 ? 2 : 0;
       const remainingAfter = statusLines.length - (i + 1);
       const moreReserve =
-        remainingAfter > 0 || statusRes.truncated ? ` (+${remainingAfter} more)`.length : 0;
+        remainingAfter > 0 || activeStatusRes.truncated
+          ? ` (+${remainingAfter} more)`.length
+          : 0;
       if (shown.length > 0 && currentLen + sepLen + item.length + moreReserve > maxModifiedChars) {
         break;
       }
@@ -399,8 +447,8 @@ async function getGitSummary(
     }
     const more =
       shown.length < statusLines.length
-        ? ` (+${statusLines.length - shown.length}${statusRes.truncated ? "+" : ""} more)`
-        : statusRes.truncated
+        ? ` (+${statusLines.length - shown.length}${activeStatusRes.truncated ? "+" : ""} more)`
+        : activeStatusRes.truncated
           ? " (+more)"
           : "";
     parts.push(`${prefix}${shown.join(", ")}${more}`);
@@ -652,10 +700,15 @@ function shouldSkipSnapshotEntry(
 
 const TIMEOUT_SENTINEL = Symbol("snapshot-timeout");
 
+type RaceResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; timedOut: true }
+  | { ok: false; timedOut: false; errorCode?: string };
+
 async function raceWithDeadline<T>(
   promise: Promise<T>,
   deadlineMs: number,
-): Promise<{ ok: true; value: T } | { ok: false; timedOut: boolean }> {
+): Promise<RaceResult<T>> {
   const remaining = deadlineMs - performance.now();
   if (remaining <= 0) {
     void promise.catch(() => {});
@@ -672,8 +725,15 @@ async function raceWithDeadline<T>(
       return { ok: false, timedOut: true };
     }
     return { ok: true, value: res };
-  } catch {
-    return { ok: false, timedOut: false };
+  } catch (err) {
+    const errorCode =
+      err &&
+      typeof err === "object" &&
+      "code" in err &&
+      typeof (err as { code?: unknown }).code === "string"
+        ? (err as { code: string }).code
+        : undefined;
+    return { ok: false, timedOut: false, errorCode };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -712,11 +772,16 @@ function shortEntryName(name: string, maxLen = 28): string {
   return name.length > maxLen ? `${sliceSafeChars(name, maxLen - 3)}...` : name;
 }
 
+type ReaddirRaceResult =
+  | { ok: true; value: Dirent[] }
+  | { ok: false; timedOut: true; unreadable: false }
+  | { ok: false; timedOut: false; unreadable: true; errorCode?: string };
+type SubdirReader = (dirName: string) => Promise<ReaddirRaceResult>;
+
 async function getTwoLevelTree(
-  workspaceDir: string,
-  topRes: { ok: true; value: Dirent[] } | { ok: false; timedOut: boolean },
+  topRes: RaceResult<Dirent[]>,
   isHomeRoot: boolean,
-  deadlineMs: number,
+  readSubdir: SubdirReader,
 ): Promise<string | null> {
   if (!topRes.ok) {
     return topRes.timedOut
@@ -795,23 +860,7 @@ async function getTwoLevelTree(
           };
           continue;
         }
-        if (performance.now() >= deadlineMs) {
-          subResults[idx] = {
-            name: `${entry.name}/`,
-            isDir: true,
-            collapsedCount: null,
-            children: [],
-            more: 0,
-            timedOut: true,
-          };
-          continue;
-        }
-        const subRes = await raceWithDeadline(
-          fs.readdir(path.join(workspaceDir, entry.name), {
-            withFileTypes: true,
-          }),
-          deadlineMs,
-        );
+        const subRes = await readSubdir(entry.name);
         if (!subRes.ok) {
           subResults[idx] = {
             name: `${entry.name}/`,
@@ -894,12 +943,222 @@ async function getTwoLevelTree(
   return `Layout (2 levels):\n${lines.join("\n")}`;
 }
 
+const MAX_ENV_ANCHOR_CHARS = 96;
+
+const VERIFY_SCRIPT_PRIORITY = [
+  "typecheck",
+  "test",
+  "lint",
+  "build",
+  "validate",
+] as const;
+
+interface RootManifestMeta {
+  pkgType?: "ESM" | "CJS";
+  pkgTestRunner?: string;
+  pkgAllScripts?: string[];
+  pkgShownScripts?: Set<string>;
+  pyprojectHasPytest?: boolean;
+}
+
+function detectPkgTestRunner(pkg: {
+  scripts?: unknown;
+  devDependencies?: unknown;
+  dependencies?: unknown;
+}): string | undefined {
+  const scripts =
+    pkg.scripts && typeof pkg.scripts === "object" && !Array.isArray(pkg.scripts)
+      ? (pkg.scripts as Record<string, unknown>)
+      : null;
+  const testCmd = typeof scripts?.test === "string" ? scripts.test : "";
+  if (testCmd) {
+    if (/\bvitest\b/i.test(testCmd)) return "vitest";
+    if (/\bjest\b/i.test(testCmd)) return "jest";
+    if (/\bmocha\b/i.test(testCmd)) return "mocha";
+    if (/\bnode\b[^&|;\n]*--test\b|\bscripts[\\/]test\b/i.test(testCmd)) {
+      return "node:test";
+    }
+    if (/\bpytest\b/i.test(testCmd)) return "pytest";
+  }
+  const hasDep = (name: string): boolean => {
+    for (const bag of [pkg.devDependencies, pkg.dependencies]) {
+      if (
+        bag &&
+        typeof bag === "object" &&
+        !Array.isArray(bag) &&
+        Object.prototype.hasOwnProperty.call(bag, name)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (hasDep("vitest")) return "vitest";
+  if (hasDep("jest")) return "jest";
+  if (hasDep("mocha")) return "mocha";
+  return undefined;
+}
+
+function detectPackageManagers(knownFiles: Set<string> | undefined): string[] {
+  const managers: string[] = [];
+  if (!knownFiles) return managers;
+  if (knownFiles.has("pnpm-lock.yaml")) {
+    managers.push("pnpm");
+  } else if (knownFiles.has("bun.lockb") || knownFiles.has("bun.lock")) {
+    managers.push("bun");
+  } else if (knownFiles.has("yarn.lock")) {
+    managers.push("yarn");
+  } else if (knownFiles.has("package-lock.json")) {
+    managers.push("npm");
+  }
+  if (knownFiles.has("uv.lock")) {
+    managers.push("uv");
+  } else if (knownFiles.has("poetry.lock")) {
+    managers.push("poetry");
+  }
+  return managers;
+}
+
+function detectTestRunnersFromFiles(
+  knownFiles: Set<string> | undefined,
+  meta: RootManifestMeta,
+): string[] {
+  const runners: string[] = [];
+  const add = (r: string | undefined) => {
+    if (r && !runners.includes(r)) runners.push(r);
+  };
+  add(meta.pkgTestRunner);
+  if (knownFiles) {
+    if (
+      knownFiles.has("vitest.config.ts") ||
+      knownFiles.has("vitest.config.mts") ||
+      knownFiles.has("vitest.config.js") ||
+      knownFiles.has("vitest.config.mjs")
+    ) {
+      add("vitest");
+    }
+    if (
+      knownFiles.has("jest.config.ts") ||
+      knownFiles.has("jest.config.js") ||
+      knownFiles.has("jest.config.mjs") ||
+      knownFiles.has("jest.config.cjs")
+    ) {
+      add("jest");
+    }
+    if (knownFiles.has("pytest.ini")) {
+      add("pytest");
+    }
+  }
+  if (meta.pyprojectHasPytest) {
+    add("pytest");
+  }
+  return runners;
+}
+
+interface SubprojectEnvCue {
+  name: string;
+  managers: string[];
+  testRunners: string[];
+  pkgType?: "ESM" | "CJS";
+}
+
+function formatEnvAnchor(
+  rootKnownFiles: Set<string> | undefined,
+  rootMeta: RootManifestMeta,
+  subCues: SubprojectEnvCue[] = [],
+): string | null {
+  const parts: string[] = [];
+
+  const managers = detectPackageManagers(rootKnownFiles);
+  if (managers.length > 0) {
+    parts.push(managers.join(", "));
+  }
+
+  if (rootMeta.pkgType) {
+    parts.push(rootMeta.pkgType);
+  }
+
+  const testRunners = detectTestRunnersFromFiles(rootKnownFiles, rootMeta);
+  if (testRunners.length > 0) {
+    parts.push(`test: ${testRunners.join(", ")}`);
+  }
+
+  let missingVerifyScripts: string[] = [];
+  if (rootMeta.pkgAllScripts && rootMeta.pkgAllScripts.length > 0) {
+    const allSet = new Set(rootMeta.pkgAllScripts);
+    const shownSet = rootMeta.pkgShownScripts ?? new Set<string>();
+    missingVerifyScripts = VERIFY_SCRIPT_PRIORITY.filter(
+      (name) => allSet.has(name) && !shownSet.has(name),
+    ).slice(0, 3);
+  }
+
+  // When root lacks package manager / test runner cues (common in monorepos like v2/, web/, desktop/),
+  // surface compact 1-level subproject cues (e.g. `v2(pnpm, vitest)`).
+  const subParts: string[] = [];
+  if (managers.length === 0 || testRunners.length === 0) {
+    for (const cue of subCues) {
+      const tokens: string[] = [];
+      for (const m of cue.managers) {
+        if (!tokens.includes(m)) tokens.push(m);
+      }
+      for (const t of cue.testRunners) {
+        if (!tokens.includes(t)) tokens.push(t);
+      }
+      if (tokens.length === 0 && cue.pkgType) {
+        tokens.push(cue.pkgType);
+      }
+      if (tokens.length > 0) {
+        subParts.push(`${cue.name}(${tokens.slice(0, 2).join(", ")})`);
+      }
+      if (subParts.length >= 3) break;
+    }
+  }
+
+  if (parts.length === 0 && missingVerifyScripts.length === 0 && subParts.length === 0) {
+    return null;
+  }
+
+  let line = "Env: ";
+  let count = 0;
+  const tryAppend = (segment: string): boolean => {
+    const candidate = count === 0 ? `${line}${segment}` : `${line} | ${segment}`;
+    if (candidate.length <= MAX_ENV_ANCHOR_CHARS) {
+      line = candidate;
+      count++;
+      return true;
+    }
+    return false;
+  };
+
+  for (const part of parts) {
+    tryAppend(part);
+  }
+  for (const subPart of subParts) {
+    tryAppend(subPart);
+  }
+  if (missingVerifyScripts.length > 0) {
+    for (let take = missingVerifyScripts.length; take >= 1; take--) {
+      if (tryAppend(`scripts: ${missingVerifyScripts.slice(0, take).join(", ")}`)) {
+        break;
+      }
+    }
+  }
+
+  return count > 0 ? sliceSafeChars(line, MAX_ENV_ANCHOR_CHARS) : null;
+}
+
+interface ManifestDetectionResult {
+  hints: string[];
+  meta: RootManifestMeta;
+}
+
 async function detectManifestsInDir(
   dirPath: string,
   prefix: string,
   knownFiles?: Set<string>,
-): Promise<string[]> {
+): Promise<ManifestDetectionResult> {
   const hints: string[] = [];
+  const meta: RootManifestMeta = {};
   const hasFile = (name: string): boolean => !knownFiles || knownFiles.has(name);
 
   await Promise.all([
@@ -910,13 +1169,17 @@ async function detectManifestsInDir(
         const raw = await fs.readFile(path.join(dirPath, "package.json"), "utf8");
         const pkg = JSON.parse(raw) as {
           name?: unknown;
+          type?: unknown;
           scripts?: unknown;
+          devDependencies?: unknown;
+          dependencies?: unknown;
         };
         const pkgName = typeof pkg.name === "string" ? pkg.name.trim() : "";
-        const scriptNames =
+        const allScriptNames =
           pkg.scripts && typeof pkg.scripts === "object" && !Array.isArray(pkg.scripts)
-            ? Object.keys(pkg.scripts as Record<string, unknown>).slice(0, 12)
+            ? Object.keys(pkg.scripts as Record<string, unknown>)
             : [];
+        const scriptNames = allScriptNames.slice(0, 12);
         const label = pkgName
           ? `${prefix}package.json (${pkgName})`
           : `${prefix}package.json`;
@@ -925,6 +1188,11 @@ async function detectManifestsInDir(
             ? `${label} scripts: ${scriptNames.join(", ")}`
             : label,
         );
+        if (pkg.type === "module") meta.pkgType = "ESM";
+        else if (pkg.type === "commonjs") meta.pkgType = "CJS";
+        meta.pkgTestRunner = detectPkgTestRunner(pkg);
+        meta.pkgAllScripts = allScriptNames;
+        meta.pkgShownScripts = new Set(scriptNames);
       } catch {
         // not present
       }
@@ -991,12 +1259,16 @@ async function detectManifestsInDir(
       if (!hasFile("pyproject.toml")) return;
       try {
         const raw = await fs.readFile(path.join(dirPath, "pyproject.toml"), "utf8");
-        const tools: string[] = [];
-        if (/\[tool\.pytest/.test(raw)) tools.push("pytest");
-        if (/\[tool\.ruff/.test(raw)) tools.push("ruff");
-        if (/\[tool\.mypy/.test(raw)) tools.push("mypy");
-        if (/\[tool\.poetry/.test(raw)) tools.push("poetry");
-        if (/\[tool\.uv/.test(raw)) tools.push("uv");
+        const tools = (["pytest", "ruff", "mypy", "poetry", "uv"] as const).filter((tool) =>
+          new RegExp(`^\\s*\\[{1,2}tool\\.${tool}(?:\\s*\\]|\\.)`, "m").test(raw),
+        );
+        if (
+          tools.includes("pytest") ||
+          /^\s*pytest\s*=/m.test(raw) ||
+          /["']pytest(?:[\s"'<>=!~;\[]|$)/m.test(raw)
+        ) {
+          meta.pyprojectHasPytest = true;
+        }
         hints.push(
           tools.length > 0
             ? `${prefix}pyproject.toml (${tools.join(", ")})`
@@ -1012,7 +1284,7 @@ async function detectManifestsInDir(
       if (!hasFile("Cargo.toml")) return;
       try {
         const raw = await fs.readFile(path.join(dirPath, "Cargo.toml"), "utf8");
-        const isWorkspace = /\[workspace\]/.test(raw);
+        const isWorkspace = /^\s*\[workspace\]/m.test(raw);
         hints.push(
           isWorkspace ? `${prefix}Cargo.toml (workspace)` : `${prefix}Cargo.toml`,
         );
@@ -1034,26 +1306,27 @@ async function detectManifestsInDir(
     })(),
   ]);
 
-  return hints;
+  return { hints, meta };
 }
 
-async function getProjectManifestSummary(
+async function getProjectAndEnvSummary(
   workspaceDir: string,
-  topRes: { ok: true; value: Dirent[] } | { ok: false; timedOut: boolean },
+  topRes: RaceResult<Dirent[]>,
+  rootManifestPromise: Promise<RaceResult<ManifestDetectionResult>>,
   isHomeRoot: boolean,
   deadlineMs: number,
-): Promise<string | null> {
+  readSubdir: SubdirReader,
+): Promise<{ projectSummary: string | null; envSummary: string | null }> {
   const rootKnownFiles = topRes.ok
     ? new Set(topRes.value.filter((e) => !e.isDirectory()).map((e) => e.name))
     : undefined;
-  const rootRes = await raceWithDeadline(
-    detectManifestsInDir(workspaceDir, "", rootKnownFiles),
-    deadlineMs,
-  );
-  const rootHints = rootRes.ok ? [...rootRes.value].sort() : [];
+  const rootRes = await rootManifestPromise;
+  const rootHints = rootRes.ok ? [...rootRes.value.hints].sort() : [];
+  const rootMeta: RootManifestMeta = rootRes.ok ? rootRes.value.meta : {};
   const subHints: string[] = [];
+  const subCues: SubprojectEnvCue[] = [];
 
-  // Also inspect 1-level child subproject directories (e.g. server/, web/, desktop/, SourcingAgent/),
+  // Also inspect 1-level child subproject directories (e.g. server/, web/, desktop/, v2/),
   // but never treat $HOME or a filesystem root as a monorepo (avoids up to 64 wasted manifest probes).
   if (!isHomeRoot && performance.now() < deadlineMs && topRes.ok) {
     const subdirs = topRes.value
@@ -1074,12 +1347,35 @@ async function getProjectManifestSummary(
           const idx = nextIdx++;
           if (idx >= subdirs.length || performance.now() >= deadlineMs) break;
           const d = subdirs[idx]!;
+          const subDirRead = await readSubdir(d.name);
+          if (!subDirRead.ok) {
+            // Skip unreadable dirs (EACCES/EPERM/ENOENT/etc.) and timed-out dirs so we
+            // never issue doomed manifest open() probes against them.
+            if (subDirRead.timedOut && performance.now() >= deadlineMs) break;
+            continue;
+          }
+          if (performance.now() >= deadlineMs) break;
+          const subDirPath = path.join(workspaceDir, d.name);
+          const subKnownFiles = new Set(
+            subDirRead.value.filter((e) => !e.isDirectory()).map((e) => e.name),
+          );
           const res = await raceWithDeadline(
-            detectManifestsInDir(path.join(workspaceDir, d.name), `${d.name}/`),
+            detectManifestsInDir(subDirPath, `${d.name}/`, subKnownFiles),
             deadlineMs,
           );
+          const subMeta = res.ok ? res.value.meta : {};
           if (res.ok) {
-            subHints.push(...res.value);
+            subHints.push(...res.value.hints);
+          }
+          const subManagers = detectPackageManagers(subKnownFiles);
+          const subRunners = detectTestRunnersFromFiles(subKnownFiles, subMeta);
+          if (subManagers.length > 0 || subRunners.length > 0 || subMeta.pkgType) {
+            subCues.push({
+              name: d.name,
+              managers: subManagers,
+              testRunners: subRunners,
+              pkgType: subMeta.pkgType,
+            });
           }
         }
       }),
@@ -1087,9 +1383,16 @@ async function getProjectManifestSummary(
   }
 
   subHints.sort();
+  subCues.sort((a, b) => a.name.localeCompare(b.name));
   const allHints = [...rootHints, ...subHints];
-  if (allHints.length === 0) return null;
-  return `Project:\n${allHints.slice(0, 6).map((h) => `  - ${h}`).join("\n")}`;
+  const projectSummary =
+    allHints.length > 0
+      ? `Project:\n${allHints.slice(0, 6).map((h) => `  - ${h}`).join("\n")}`
+      : null;
+  const envSummary = isHomeRoot
+    ? null
+    : formatEnvAnchor(rootKnownFiles, rootMeta, subCues);
+  return { projectSummary, envSummary };
 }
 
 function fitSectionToChars(
@@ -1160,24 +1463,87 @@ export async function buildWorkspaceSnapshot(
   const statRes = await raceWithDeadline(fs.stat(workspaceDir), scanDeadline);
   if (!statRes.ok || !statRes.value.isDirectory()) return null;
 
-  // Start git summary in parallel with home-root detection and shared root readdir
+  // Start git summary, home-root detection, and shared root readdir in parallel.
+  // Chain root manifest detection immediately off root readdir (strictly within scanDeadline)
+  // so slow realpath() inside isHomeOrSystemRoot cannot starve root Project/Env discovery
+  // while keeping total scan strictly bounded by scanTimeoutMs.
   const gitPromise = getGitSummary(workspaceDir, gitTimeoutMs, options.gitExec);
+  const topResPromise = raceWithDeadline(
+    fs.readdir(workspaceDir, { withFileTypes: true }),
+    scanDeadline,
+  );
+  const rootManifestPromise: Promise<RaceResult<ManifestDetectionResult>> = topResPromise.then(
+    (res): Promise<RaceResult<ManifestDetectionResult>> | RaceResult<ManifestDetectionResult> => {
+      if (!res.ok) {
+        return res.timedOut
+          ? { ok: false, timedOut: true }
+          : { ok: false, timedOut: false, errorCode: res.errorCode };
+      }
+      if (performance.now() >= scanDeadline) {
+        return { ok: false, timedOut: true };
+      }
+      const rootKnownFiles = new Set(
+        res.value.filter((e) => !e.isDirectory()).map((e) => e.name),
+      );
+      return raceWithDeadline(
+        detectManifestsInDir(workspaceDir, "", rootKnownFiles),
+        scanDeadline,
+      );
+    },
+  );
   const [isHomeRoot, topRes] = await Promise.all([
     isHomeOrSystemRoot(workspaceDir, scanDeadline),
-    raceWithDeadline(
-      fs.readdir(workspaceDir, { withFileTypes: true }),
+    topResPromise,
+  ]);
+
+  // Share 1-level subdir readdir promises between Layout and Project/Env inspection
+  // so each top-level child directory is scanned at most once per snapshot.
+  const subdirCache = new Map<string, Promise<ReaddirRaceResult>>();
+  const unreadableSubdirs = new Set<string>();
+  const readTopSubdir: SubdirReader = (dirName: string) => {
+    const existing = subdirCache.get(dirName);
+    if (existing) return existing;
+    if (unreadableSubdirs.has(dirName)) {
+      return Promise.resolve({ ok: false, timedOut: false, unreadable: true });
+    }
+    if (performance.now() >= scanDeadline) {
+      const timedOut: Promise<ReaddirRaceResult> = Promise.resolve({
+        ok: false,
+        timedOut: true,
+        unreadable: false,
+      });
+      subdirCache.set(dirName, timedOut);
+      return timedOut;
+    }
+    const promise: Promise<ReaddirRaceResult> = raceWithDeadline(
+      fs.readdir(path.join(workspaceDir, dirName), { withFileTypes: true }),
       scanDeadline,
+    ).then((res): ReaddirRaceResult => {
+      if (res.ok) return res;
+      if (res.timedOut) return { ok: false, timedOut: true, unreadable: false };
+      unreadableSubdirs.add(dirName);
+      return { ok: false, timedOut: false, unreadable: true, errorCode: res.errorCode };
+    });
+    subdirCache.set(dirName, promise);
+    return promise;
+  };
+
+  const [gitSummary, treeSummary, projectAndEnv] = await Promise.all([
+    gitPromise,
+    getTwoLevelTree(topRes, isHomeRoot, readTopSubdir),
+    getProjectAndEnvSummary(
+      workspaceDir,
+      topRes,
+      rootManifestPromise,
+      isHomeRoot,
+      scanDeadline,
+      readTopSubdir,
     ),
   ]);
-
-  const [gitSummary, treeSummary, projectSummary] = await Promise.all([
-    gitPromise,
-    getTwoLevelTree(workspaceDir, topRes, isHomeRoot, scanDeadline),
-    getProjectManifestSummary(workspaceDir, topRes, isHomeRoot, scanDeadline),
-  ]);
+  const { projectSummary, envSummary } = projectAndEnv;
 
   const header = `[agy-fast startup snapshot] Workspace: ${workspaceDir}`;
-  const sections = [header, gitSummary, projectSummary, treeSummary].filter(
+  const sections = [header, gitSummary, projectSummary, envSummary, treeSummary].filter(
     (s): s is string => Boolean(s),
   );
 
@@ -1199,18 +1565,30 @@ export async function buildWorkspaceSnapshot(
   }
 
   // Allocate per-section UTF-8 byte budgets so a large dirty git status or CJK paths
-  // cannot erase Project or Layout while keeping total output <= maxBytes and <= maxChars.
+  // cannot erase Project, Env, or Layout while keeping total output <= maxBytes and <= maxChars.
   const remainingAfterHeader = maxBytes - headerBytes;
   const nonEmptyCount =
-    (gitSummary ? 1 : 0) + (projectSummary ? 1 : 0) + (treeSummary ? 1 : 0);
+    (gitSummary ? 1 : 0) +
+    (projectSummary ? 1 : 0) +
+    (envSummary ? 1 : 0) +
+    (treeSummary ? 1 : 0);
   const availableForBodies = remainingAfterHeader - nonEmptyCount; // reserve \n separators
 
   let projectPart = "";
+  let envPart = "";
   let gitPart = "";
   let treePart = "";
   let budgetLeft = availableForBodies;
 
-  if (projectSummary) {
+  if (envSummary && budgetLeft > 0) {
+    const envBytes = Buffer.byteLength(envSummary, "utf8");
+    if (envBytes <= budgetLeft) {
+      envPart = envSummary;
+      budgetLeft -= envBytes;
+    }
+  }
+
+  if (projectSummary && budgetLeft > 0) {
     const otherPresent = Boolean(gitSummary || treeSummary);
     const projectBytes = Buffer.byteLength(projectSummary, "utf8");
     const projectCap = otherPresent
@@ -1242,7 +1620,7 @@ export async function buildWorkspaceSnapshot(
     budgetLeft -= Buffer.byteLength(treePart, "utf8");
   }
 
-  let assembled = [header, gitPart, projectPart, treePart]
+  let assembled = [header, gitPart, projectPart, envPart, treePart]
     .filter(Boolean)
     .join("\n");
   if (assembled.length > maxChars) {

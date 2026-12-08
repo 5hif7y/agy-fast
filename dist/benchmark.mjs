@@ -3,14 +3,61 @@
 
 
 // src/benchmark.ts
-import { promises as fs2 } from "node:fs";
-import os from "node:os";
-import path2 from "node:path";
+import { promises as fs3 } from "node:fs";
+import path3 from "node:path";
 
 // src/benchmark-core.ts
 import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+
+// src/utils/symbol-shorthand.ts
+function splitSymbolShorthandSpec(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const sepIdx = trimmed.indexOf("::");
+  let splitAt = -1;
+  let sepLen = 0;
+  if (sepIdx !== -1) {
+    const hashBeforeSep = trimmed.lastIndexOf("#", sepIdx - 1);
+    const lastSlashBeforeSep = Math.max(
+      trimmed.lastIndexOf("/", sepIdx - 1),
+      trimmed.lastIndexOf("\\", sepIdx - 1)
+    );
+    if (hashBeforeSep >= 0 && hashBeforeSep > lastSlashBeforeSep) {
+      const between = trimmed.slice(hashBeforeSep + 1, sepIdx).trim();
+      const baseBeforeHash = trimmed.slice(lastSlashBeforeSep + 1, hashBeforeSep);
+      const betweenStartsLikeIdent = /^[A-Za-z_$]/.test(between);
+      const betweenHasDot = between.includes(".");
+      const baseHasDot = baseBeforeHash.includes(".");
+      if (betweenStartsLikeIdent && (!betweenHasDot || baseHasDot)) {
+        splitAt = hashBeforeSep;
+        sepLen = 1;
+      } else {
+        splitAt = sepIdx;
+        sepLen = 2;
+      }
+    } else {
+      splitAt = sepIdx;
+      sepLen = 2;
+    }
+  } else {
+    const hashIdx = trimmed.lastIndexOf("#");
+    if (hashIdx >= 0) {
+      splitAt = hashIdx;
+      sepLen = 1;
+    }
+  }
+  if (splitAt <= 0) return null;
+  const filePath = trimmed.slice(0, splitAt).trim();
+  if (!filePath) return null;
+  return {
+    filePath,
+    namesPart: trimmed.slice(splitAt + sepLen)
+  };
+}
+
+// src/benchmark-core.ts
 var BLOCKING_TOOLS = /* @__PURE__ */ new Set([
   "ask_question",
   "swarm_wait",
@@ -973,6 +1020,18 @@ function countLineRangeSpecOps(spec) {
   const parts = rangePart.split(",").filter((p) => p.trim().length > 0);
   return Math.max(1, parts.length);
 }
+function isCliSymbolShorthand(spec) {
+  const trimmed = spec.trim();
+  return trimmed.includes("::") || trimmed.includes("#") && !/:\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*$/.test(trimmed);
+}
+function countSymbolSpecOps(spec) {
+  const trimmed = spec.trim();
+  if (!trimmed) return 0;
+  const split = splitSymbolShorthandSpec(trimmed);
+  if (!split) return 1;
+  const parts = split.namesPart.split(",").filter((p) => p.trim().length > 0);
+  return Math.max(1, parts.length);
+}
 function countApplyEditsOps(inner, cliVerify) {
   const eds = maybeParseJsonValue(inner.edits);
   let editOps = 0;
@@ -1018,6 +1077,25 @@ function countReadSlicesOps(inner) {
   } else if (typeof lineRanges === "string" && lineRanges.trim().length > 0) {
     ops += countLineRangeSpecOps(lineRanges);
   }
+  const symbols = maybeParseJsonValue(inner.symbols);
+  if (Array.isArray(symbols)) {
+    for (const item of symbols) {
+      if (typeof item === "string") {
+        ops += countSymbolSpecOps(item);
+      } else if (isPlainRecord(item)) {
+        const names = maybeParseJsonValue(item.names);
+        if (Array.isArray(names) && names.length > 0) {
+          ops += names.length;
+        } else if (typeof names === "string" && names.trim().length > 0) {
+          ops += 1;
+        } else {
+          ops += 1;
+        }
+      }
+    }
+  } else if (typeof symbols === "string" && symbols.trim().length > 0) {
+    ops += countSymbolSpecOps(symbols);
+  }
   return Math.max(1, ops);
 }
 function countMcpLogicalOps(fastTool, inner, corrupted) {
@@ -1043,25 +1121,67 @@ function countMcpLogicalOps(fastTool, inner, corrupted) {
   }
   return 1;
 }
+var RUN_CHECKS_BUILD_TEST_RE = /(?:^|[\s;&|()])(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+|exec\s+)?(?:test|build|typecheck|lint|check|smoke|validate|verify|bench\w*|pack\w*)\b|(?:npx|pnpm\s+exec|bunx)\s+(?:tsc|vue-tsc|vitest|jest|mocha|eslint|biome|oxlint|prettier|tsx|playwright|cypress)\b|(?:tsc|vue-tsc|vitest|jest|mocha|pytest|mypy|ruff|eslint|biome|oxlint|flake8|mvn|gradle|\.\/gradlew|xcodebuild)\b|cargo\s+(?:test|check|build|clippy|fmt)\b|go\s+(?:test|build|vet)\b|swift\s+(?:build|test)\b|dotnet\s+(?:build|test)\b|node\s+(?:--test|--check)\b|make\s+(?:test|check|build)\b)/i;
+function extractCommandTextList(cmds) {
+  const out = [];
+  for (const item of cmds) {
+    const unwrapped = typeof item === "string" && item.trim().startsWith("{") ? maybeParseJsonValue(item) : item;
+    if (typeof unwrapped === "string") {
+      const trimmed = unwrapped.trim();
+      if (trimmed) out.push(trimmed);
+    } else if (isPlainRecord(unwrapped)) {
+      const cmdVal = maybeParseJsonValue(unwrapped.command);
+      if (typeof cmdVal === "string") {
+        const trimmed = unwrapJsonString(cmdVal).trim();
+        if (trimmed) out.push(trimmed);
+      }
+    }
+  }
+  return out;
+}
+function classifyRunChecksFullMode(isFullMode, commandStrings) {
+  if (!isFullMode || commandStrings.length === 0) return "unknown";
+  for (const cmd of commandStrings) {
+    if (RUN_CHECKS_BUILD_TEST_RE.test(cmd)) return "build-test";
+  }
+  return "readonly-info";
+}
 function inspectMcpRunChecks(inner, corrupted) {
   if (!inner) {
-    return { isFullMode: false, isSingleCommand: false, commandCount: null };
+    return {
+      isFullMode: false,
+      fullModeKind: "unknown",
+      isSingleCommand: false,
+      commandCount: null
+    };
   }
   const modeVal = maybeParseJsonValue(inner.outputMode);
   const modeStr = typeof modeVal === "string" ? unwrapJsonString(modeVal).trim() : "";
   const isFullMode = modeStr === "full";
   if (corrupted) {
-    return { isFullMode, isSingleCommand: false, commandCount: null };
+    return {
+      isFullMode,
+      fullModeKind: "unknown",
+      isSingleCommand: false,
+      commandCount: null
+    };
   }
   const cmds = maybeParseJsonValue(inner.commands);
   if (Array.isArray(cmds) && cmds.length > 0) {
+    const commandStrings = extractCommandTextList(cmds);
     return {
       isFullMode,
+      fullModeKind: classifyRunChecksFullMode(isFullMode, commandStrings),
       isSingleCommand: cmds.length === 1,
       commandCount: cmds.length
     };
   }
-  return { isFullMode, isSingleCommand: false, commandCount: null };
+  return {
+    isFullMode,
+    fullModeKind: "unknown",
+    isSingleCommand: false,
+    commandCount: null
+  };
 }
 function splitLongFlag(raw, valueFlags) {
   if (raw.startsWith("--")) {
@@ -1088,12 +1208,12 @@ var CLI_CHECK_VALUE_FLAGS = /* @__PURE__ */ new Set([
 function inspectCliRunChecks(args) {
   let cliOutputMode;
   let jsonRaw;
-  let positionalCount = 0;
+  const positionalCmds = [];
   let afterDoubleDash = false;
   for (let i = 0; i < args.length; i++) {
     const raw = args[i];
     if (afterDoubleDash) {
-      positionalCount++;
+      positionalCmds.push(raw);
       continue;
     }
     if (raw === "--") {
@@ -1101,7 +1221,12 @@ function inspectCliRunChecks(args) {
       continue;
     }
     if (raw === "-h" || raw === "--help") {
-      return { isFullMode: false, isSingleCommand: false, commandCount: null };
+      return {
+        isFullMode: false,
+        fullModeKind: "unknown",
+        isSingleCommand: false,
+        commandCount: null
+      };
     }
     const { flag, inlineVal } = splitLongFlag(raw, CLI_CHECK_VALUE_FLAGS);
     const takeVal = () => {
@@ -1132,15 +1257,17 @@ function inspectCliRunChecks(args) {
     if (flag === "--stdin" || flag.startsWith("-")) {
       continue;
     }
-    positionalCount++;
+    positionalCmds.push(raw);
   }
   let jsonOutputMode;
   let jsonCmdCount = null;
+  let jsonCmdStrings = [];
   if (jsonRaw !== void 0) {
     try {
       const parsed = JSON.parse(jsonRaw);
       if (Array.isArray(parsed) && parsed.every((c) => typeof c === "string" || isPlainRecord(c))) {
         jsonCmdCount = parsed.length;
+        jsonCmdStrings = extractCommandTextList(parsed);
       } else if (isPlainRecord(parsed)) {
         const modeVal = maybeParseJsonValue(parsed.outputMode);
         const modeStr = typeof modeVal === "string" ? unwrapJsonString(modeVal).trim() : "";
@@ -1150,15 +1277,19 @@ function inspectCliRunChecks(args) {
         const cmds = maybeParseJsonValue(parsed.commands);
         if (Array.isArray(cmds) && cmds.every((c) => typeof c === "string" || isPlainRecord(c))) {
           jsonCmdCount = cmds.length;
+          jsonCmdStrings = extractCommandTextList(cmds);
         }
       }
     } catch {
     }
   }
   const effectiveMode = cliOutputMode ?? jsonOutputMode ?? "compact";
-  const commandCount = jsonCmdCount !== null ? jsonCmdCount : positionalCount > 0 ? positionalCount : null;
+  const isFullMode = effectiveMode === "full";
+  const commandStrings = jsonCmdCount !== null ? jsonCmdStrings : positionalCmds;
+  const commandCount = jsonCmdCount !== null ? jsonCmdCount : positionalCmds.length > 0 ? positionalCmds.length : null;
   return {
-    isFullMode: effectiveMode === "full",
+    isFullMode,
+    fullModeKind: classifyRunChecksFullMode(isFullMode, commandStrings),
     isSingleCommand: commandCount === 1,
     commandCount
   };
@@ -1213,7 +1344,9 @@ var CLI_SLICE_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "--file",
   "--from-file",
   "--outline",
-  "-o"
+  "-o",
+  "--symbol",
+  "-s"
 ]);
 var CLI_OUTLINE_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "--cwd",
@@ -1330,7 +1463,7 @@ function countCliLogicalOps(inv, runChecksInfo) {
     for (let i = 0; i < args.length; i++) {
       const raw = args[i];
       if (afterDoubleDash) {
-        ops += countLineRangeSpecOps(raw);
+        ops += isCliSymbolShorthand(raw) ? countSymbolSpecOps(raw) : countLineRangeSpecOps(raw);
         continue;
       }
       if (raw === "--") {
@@ -1349,12 +1482,17 @@ function countCliLogicalOps(inv, runChecksInfo) {
         ops += 1;
         continue;
       }
+      if (flag === "--symbol" || flag === "-s") {
+        const val = consumeVal();
+        ops += val !== void 0 ? countSymbolSpecOps(val) : 1;
+        continue;
+      }
       if (CLI_SLICE_VALUE_FLAGS.has(flag)) {
         consumeVal();
         continue;
       }
       if (flag.startsWith("-")) continue;
-      ops += countLineRangeSpecOps(raw);
+      ops += isCliSymbolShorthand(raw) ? countSymbolSpecOps(raw) : countLineRangeSpecOps(raw);
     }
     if (jsonRaw !== void 0) {
       try {
@@ -1650,6 +1788,8 @@ function analyzeTranscriptSessions(sessions) {
   let agyLazyCalls = 0;
   let agyCliCalls = 0;
   let runChecksFullModeCalls = 0;
+  let runChecksFullModeBuildTestCalls = 0;
+  let runChecksFullModeReadonlyCalls = 0;
   let runChecksSingleCommandCalls = 0;
   let mcpSpillCalls = 0;
   let agyTruncatedCalls = 0;
@@ -1961,7 +2101,14 @@ function analyzeTranscriptSessions(sessions) {
               agyCallsThisTurn.push({ callIdx, call, fastTool: cliFastTool });
               const rcInfo = cliFastTool === "run_checks" ? inspectCliRunChecks(cliInv.args) : void 0;
               if (rcInfo) {
-                if (rcInfo.isFullMode) runChecksFullModeCalls += 1;
+                if (rcInfo.isFullMode) {
+                  runChecksFullModeCalls += 1;
+                  if (rcInfo.fullModeKind === "build-test") {
+                    runChecksFullModeBuildTestCalls += 1;
+                  } else if (rcInfo.fullModeKind === "readonly-info") {
+                    runChecksFullModeReadonlyCalls += 1;
+                  }
+                }
                 if (rcInfo.isSingleCommand) runChecksSingleCommandCalls += 1;
               }
               const cliOps = countCliLogicalOps(cliInv, rcInfo);
@@ -1996,7 +2143,14 @@ function analyzeTranscriptSessions(sessions) {
               const inner = extractAgyFastInnerArgs(call);
               if (fastTool === "run_checks") {
                 const rcInfo = inspectMcpRunChecks(inner, corrupted);
-                if (rcInfo.isFullMode) runChecksFullModeCalls += 1;
+                if (rcInfo.isFullMode) {
+                  runChecksFullModeCalls += 1;
+                  if (rcInfo.fullModeKind === "build-test") {
+                    runChecksFullModeBuildTestCalls += 1;
+                  } else if (rcInfo.fullModeKind === "readonly-info") {
+                    runChecksFullModeReadonlyCalls += 1;
+                  }
+                }
                 if (rcInfo.isSingleCommand) runChecksSingleCommandCalls += 1;
               }
               const ops = countMcpLogicalOps(fastTool, inner, corrupted);
@@ -2279,6 +2433,8 @@ function analyzeTranscriptSessions(sessions) {
     agyLazyCalls,
     agyCliCalls,
     runChecksFullModeCalls,
+    runChecksFullModeBuildTestCalls,
+    runChecksFullModeReadonlyCalls,
     runChecksSingleCommandCalls,
     mcpSpillCalls,
     agyTruncatedCalls,
@@ -2340,10 +2496,19 @@ function isBrainPath(target) {
   const parts = target.split(/[\\/]+/);
   return parts.includes(".system_generated") || parts.includes("brain");
 }
-async function collectTranscriptFiles(inputs) {
+async function collectTranscriptFiles(inputs, onSkipped) {
   const found = [];
   const seenRealFiles = /* @__PURE__ */ new Set();
   const visitedRealDirs = /* @__PURE__ */ new Set();
+  const seenSkippedPaths = /* @__PURE__ */ new Set();
+  const recordPermissionError = (targetPath, err) => {
+    const code = extractErrorCode(err);
+    if (code !== "EACCES" && code !== "EPERM") return;
+    const resolved = path.resolve(targetPath);
+    if (seenSkippedPaths.has(resolved)) return;
+    seenSkippedPaths.add(resolved);
+    onSkipped?.(makeSkippedEntry(targetPath, err));
+  };
   async function recordFile(filePath) {
     let key;
     try {
@@ -2360,7 +2525,8 @@ async function collectTranscriptFiles(inputs) {
     let stat;
     try {
       stat = await fs.stat(target);
-    } catch {
+    } catch (err) {
+      recordPermissionError(target, err);
       return;
     }
     if (stat.isFile()) {
@@ -2379,7 +2545,8 @@ async function collectTranscriptFiles(inputs) {
     let entries;
     try {
       entries = await fs.readdir(target, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      recordPermissionError(target, err);
       return;
     }
     const resolvedEntries = [];
@@ -2408,7 +2575,8 @@ async function collectTranscriptFiles(inputs) {
             isDir: linkStat.isDirectory(),
             isFile: linkStat.isFile()
           });
-        } catch {
+        } catch (err) {
+          recordPermissionError(fullPath, err);
         }
       }
     }
@@ -2451,14 +2619,28 @@ async function collectTranscriptFiles(inputs) {
 }
 var DEFAULT_TRANSCRIPT_READ_CONCURRENCY = 8;
 var MAX_TRANSCRIPT_READ_CONCURRENCY = 32;
+function extractErrorCode(err) {
+  if (err && typeof err === "object" && "code" in err && typeof err.code === "string" && err.code) {
+    return err.code;
+  }
+  return void 0;
+}
 function formatReadErrorReason(err) {
   if (err && typeof err === "object") {
-    const code = "code" in err && typeof err.code === "string" ? err.code : "";
+    const code = extractErrorCode(err) ?? "";
     const msg = err instanceof Error ? err.message : String(err);
     if (code && !msg.includes(code)) return `${code}: ${msg}`;
     return msg;
   }
   return String(err);
+}
+function makeSkippedEntry(filePath, err) {
+  const code = extractErrorCode(err);
+  return {
+    path: filePath,
+    reason: formatReadErrorReason(err),
+    ...code ? { code } : {}
+  };
 }
 function normalizeReadConcurrency(concurrency) {
   if (concurrency === void 0) return DEFAULT_TRANSCRIPT_READ_CONCURRENCY;
@@ -2480,7 +2662,7 @@ async function sortFilesByRecentMtime(files, onSkipped) {
         } catch (err) {
           return {
             ok: false,
-            skipped: { path: file, reason: formatReadErrorReason(err) }
+            skipped: makeSkippedEntry(file, err)
           };
         }
       })
@@ -2518,10 +2700,7 @@ async function loadSingleTranscriptFile(file, sinceMs, untilMs) {
   } catch (err) {
     return {
       kind: "skipped",
-      skipped: {
-        path: file,
-        reason: formatReadErrorReason(err)
-      }
+      skipped: makeSkippedEntry(file, err)
     };
   }
 }
@@ -2600,11 +2779,11 @@ async function loadFilteredSessions(inputs, options = {}) {
     throw new RangeError("sinceMs must be less than or equal to untilMs");
   }
   normalizeReadConcurrency(options.concurrency);
-  const files = await collectTranscriptFiles(inputs);
   const recordSkipped = (skipped) => {
     skippedFiles?.push(skipped);
     onSkippedFile?.(skipped);
   };
+  const files = await collectTranscriptFiles(inputs, recordSkipped);
   const orderedFiles = recent !== void 0 ? await sortFilesByRecentMtime(files, recordSkipped) : files;
   return loadSessionsFromFiles(orderedFiles, options);
 }
@@ -2652,10 +2831,58 @@ async function analyzePathsByUsage(inputs, options = {}) {
     }
   };
 }
+function evaluateBenchmarkDiagnostics(m, options) {
+  const diagnostics = [];
+  if (m.editFileCalls >= 4 && m.redundantSameTurnEditFileCalls >= 3 && m.redundantSameTurnEditFileCalls / m.editFileCalls >= 0.25) {
+    const rate = m.redundantSameTurnEditFileCalls / m.editFileCalls;
+    diagnostics.push({
+      code: "redundant-edit-file",
+      severity: "warn",
+      message: `Redundant same-turn edit_file calls: ${m.redundantSameTurnEditFileCalls}/${m.editFileCalls} (${pct(rate)}); batch multi-hunk/multi-file edits into apply_edits (or --cli edit in Swarm workers).`
+    });
+  }
+  const rcTotal = m.agyFastToolCalls.run_checks ?? 0;
+  if (rcTotal >= 4 && m.runChecksFullModeBuildTestCalls >= 3 && m.runChecksFullModeBuildTestCalls / rcTotal >= 0.35) {
+    const rate = m.runChecksFullModeBuildTestCalls / rcTotal;
+    diagnostics.push({
+      code: "run-checks-full-overuse",
+      severity: "warn",
+      message: `run_checks full-mode on build/test checks: ${m.runChecksFullModeBuildTestCalls}/${rcTotal} (${pct(rate)}); omit outputMode to default to "compact" unless inspecting exit-0 warnings.`
+    });
+  }
+  if (rcTotal >= 4 && m.runChecksSingleCommandCalls >= 3 && m.runChecksSingleCommandCalls / rcTotal >= 0.5) {
+    const rate = m.runChecksSingleCommandCalls / rcTotal;
+    diagnostics.push({
+      code: "run-checks-single-cmd",
+      severity: "warn",
+      message: `Single-command run_checks calls: ${m.runChecksSingleCommandCalls}/${rcTotal} (${pct(rate)}); route standalone single commands and stdout probes to run_command.`
+    });
+  }
+  const cov = options?.coverageMetrics ?? m;
+  if (cov.swarmWorkerSessions >= 3 && cov.swarmWorkerSessions - cov.swarmWorkerSessionsWithAgyFast >= 2 && cov.swarmWorkerSessionsWithAgyFast / cov.swarmWorkerSessions < 0.5) {
+    const rate = cov.swarmWorkerSessionsWithAgyFast / cov.swarmWorkerSessions;
+    diagnostics.push({
+      code: "swarm-low-coverage",
+      severity: "warn",
+      message: `Swarm worker agy-fast coverage is ${cov.swarmWorkerSessionsWithAgyFast}/${cov.swarmWorkerSessions} (${pct(rate)}); include agy-fast swarm-brief --cli guidance in coordinator briefs.`
+    });
+  }
+  return diagnostics;
+}
+function formatDiagnosticsMarkdown(diagnostics) {
+  if (diagnostics.length === 0) return "";
+  return [
+    "## Actionable Diagnostics",
+    "",
+    ...diagnostics.map((d) => `- [${d.severity}] ${d.message}`)
+  ].join("\n");
+}
 function formatRunChecksHygieneCell(m) {
   const rc = m.agyFastToolCalls.run_checks ?? 0;
   if (rc === 0) return "-";
-  return `${m.runChecksFullModeCalls}/${rc} (${pct(m.runChecksFullModeCalls / rc)}) / ${m.runChecksSingleCommandCalls}/${rc} (${pct(m.runChecksSingleCommandCalls / rc)})`;
+  const hasFullSplit = m.runChecksFullModeCalls > 0 && (m.runChecksFullModeBuildTestCalls > 0 || m.runChecksFullModeReadonlyCalls > 0);
+  const fullDetail = hasFullSplit ? `${pct(m.runChecksFullModeCalls / rc)}; check:${m.runChecksFullModeBuildTestCalls}, info:${m.runChecksFullModeReadonlyCalls}` : pct(m.runChecksFullModeCalls / rc);
+  return `${m.runChecksFullModeCalls}/${rc} (${fullDetail}) / ${m.runChecksSingleCommandCalls}/${rc} (${pct(m.runChecksSingleCommandCalls / rc)})`;
 }
 function formatLogicalOpsCell(m) {
   const fastTotal = Object.values(m.agyFastToolCalls).reduce((a, b) => a + b, 0);
@@ -2667,7 +2894,7 @@ function formatMetricsMarkdown(m) {
   const editRedundancy = m.editFileCalls > 0 ? pct(m.redundantSameTurnEditFileCalls / m.editFileCalls) : "0.0%";
   const readonlyShellRatio = m.runCommandCalls > 0 ? pct(m.readonlySearchRunCommandCalls / m.runCommandCalls) : "0.0%";
   const multimodalCell = m.mediaLoadedCount > 0 ? `${m.multimodalHighCtxTurns} (tool:${m.multimodalHighCtxToolTurns}, user-only:${m.multimodalHighCtxUserOnlyTurns}; ${m.mediaLoadedCount} media: user:${m.userMediaCount}, tool:${m.toolMediaCount})` : `${m.multimodalHighCtxTurns} (${m.mediaLoadedCount} media)`;
-  return [
+  const rows = [
     "# agy-fast Transcript Benchmark",
     "",
     "| Metric | Value |",
@@ -2717,7 +2944,9 @@ function formatMetricsMarkdown(m) {
     ] : [],
     `| Parallel batching leaks (same-MCP (diff-MCP) / multi-run_command) | ${m.multiSameMcpTurns} (${m.multiDiffMcpTurns}) / ${m.multiRunCommandTurns} |`,
     `| Multimodal >=180k turns (media loaded) | ${multimodalCell} |`
-  ].join("\n");
+  ];
+  const diagBlock = formatDiagnosticsMarkdown(evaluateBenchmarkDiagnostics(m));
+  return (diagBlock ? [...rows, "", diagBlock] : rows).join("\n");
 }
 function formatCacheMissRows(a) {
   const rows = [];
@@ -2812,6 +3041,7 @@ function formatUsageSplitMarkdown(split) {
   const hasMixedSessionKinds = overall.subagentSessions > 0 || overall.swarmWorkerSessions > 0;
   const fmtKinds = (m) => `${m.mainSessions} / ${m.subagentSessions} / ${m.swarmWorkerSessions}`;
   const fmtSplitMultimodal = (m) => m.mediaLoadedCount > 0 ? `${m.multimodalHighCtxTurns} (tool:${m.multimodalHighCtxToolTurns}, user:${m.multimodalHighCtxUserOnlyTurns}; u${m.userMediaCount}/t${m.toolMediaCount})` : `${m.multimodalHighCtxTurns} (${m.mediaLoadedCount})`;
+  const topDelta = (before, after) => wo.sessions > 0 && wf.sessions > 0 ? formatDelta(before, after) : "-";
   const lines = [
     "# agy-fast Usage Split Benchmark",
     "",
@@ -2825,19 +3055,19 @@ function formatUsageSplitMarkdown(split) {
     `| LLM turns | ${overall.llmTurns} | ${wo.llmTurns} | ${wf.llmTurns} | - |`,
     `| Tool calls | ${overall.totalToolCalls} | ${wo.totalToolCalls} | ${wf.totalToolCalls} | - |`,
     `| Logical ops (agy-fast avg packing) | ${formatLogicalOpsCell(overall)} | ${wo.totalLogicalOps} | ${formatLogicalOpsCell(wf)} | - |`,
-    `| LLM turns / 10 logical ops | ${overall.turnsPer10LogicalOps.toFixed(2)} | ${wo.turnsPer10LogicalOps.toFixed(2)} | ${wf.turnsPer10LogicalOps.toFixed(2)} | ${formatDelta(wo.turnsPer10LogicalOps, wf.turnsPer10LogicalOps)} |`,
+    `| LLM turns / 10 logical ops | ${overall.turnsPer10LogicalOps.toFixed(2)} | ${wo.turnsPer10LogicalOps.toFixed(2)} | ${wf.turnsPer10LogicalOps.toFixed(2)} | ${topDelta(wo.turnsPer10LogicalOps, wf.turnsPer10LogicalOps)} |`,
     `| Active time (s) | ${overall.activeTimeSec.toFixed(1)} | ${wo.activeTimeSec.toFixed(1)} | ${wf.activeTimeSec.toFixed(1)} | - |`,
     `| Multi-tool stream wait (s) | ${overall.streamWaitSec.toFixed(1)} | ${wo.streamWaitSec.toFixed(1)} | ${wf.streamWaitSec.toFixed(1)} | - |`,
-    `| Effective throughput (tok/s) | ${overall.effectiveTps.toFixed(1)} | ${wo.effectiveTps.toFixed(1)} | ${wf.effectiveTps.toFixed(1)} | ${formatDelta(wo.effectiveTps, wf.effectiveTps)} |`,
-    `| Single-tool turn ratio | ${pct(overall.singleToolTurnRatio)} | ${pct(wo.singleToolTurnRatio)} | ${pct(wf.singleToolTurnRatio)} | ${formatDelta(wo.singleToolTurnRatio, wf.singleToolTurnRatio)} |`,
-    `| Redundant same-turn edit_file ratio | ${pct(editRed(overall))} | ${pct(editRed(wo))} | ${pct(editRed(wf))} | ${formatDelta(editRed(wo), editRed(wf))} |`,
-    `| Read-only search shell ratio | ${pct(roShell(overall))} | ${pct(roShell(wo))} | ${pct(roShell(wf))} | ${formatDelta(roShell(wo), roShell(wf))} |`,
-    `| Average context (tokens) | ${overall.avgContextTokens.toLocaleString("en-US")} | ${wo.avgContextTokens.toLocaleString("en-US")} | ${wf.avgContextTokens.toLocaleString("en-US")} | ${formatDelta(wo.avgContextTokens, wf.avgContextTokens)} |`,
+    `| Effective throughput (tok/s) | ${overall.effectiveTps.toFixed(1)} | ${wo.effectiveTps.toFixed(1)} | ${wf.effectiveTps.toFixed(1)} | ${topDelta(wo.effectiveTps, wf.effectiveTps)} |`,
+    `| Single-tool turn ratio | ${pct(overall.singleToolTurnRatio)} | ${pct(wo.singleToolTurnRatio)} | ${pct(wf.singleToolTurnRatio)} | ${topDelta(wo.singleToolTurnRatio, wf.singleToolTurnRatio)} |`,
+    `| Redundant same-turn edit_file ratio | ${pct(editRed(overall))} | ${pct(editRed(wo))} | ${pct(editRed(wf))} | ${topDelta(editRed(wo), editRed(wf))} |`,
+    `| Read-only search shell ratio | ${pct(roShell(overall))} | ${pct(roShell(wo))} | ${pct(roShell(wf))} | ${topDelta(roShell(wo), roShell(wf))} |`,
+    `| Average context (tokens) | ${overall.avgContextTokens.toLocaleString("en-US")} | ${wo.avgContextTokens.toLocaleString("en-US")} | ${wf.avgContextTokens.toLocaleString("en-US")} | ${topDelta(wo.avgContextTokens, wf.avgContextTokens)} |`,
     ...overall.over300kContextRatio > 0 ? [
-      `| Turns >= 300k context | ${pct(overall.over300kContextRatio)} | ${pct(wo.over300kContextRatio)} | ${pct(wf.over300kContextRatio)} | ${formatDelta(wo.over300kContextRatio, wf.over300kContextRatio)} |`
+      `| Turns >= 300k context | ${pct(overall.over300kContextRatio)} | ${pct(wo.over300kContextRatio)} | ${pct(wf.over300kContextRatio)} | ${topDelta(wo.over300kContextRatio, wf.over300kContextRatio)} |`
     ] : [],
-    `| Prompt Cache hit rate | ${pct(overall.avgCacheHitRate)} | ${pct(wo.avgCacheHitRate)} | ${pct(wf.avgCacheHitRate)} | ${formatDelta(wo.avgCacheHitRate, wf.avgCacheHitRate)} |`,
-    `| Turn gaps > 60s | ${pct(overall.over60sGapRatio)} | ${pct(wo.over60sGapRatio)} | ${pct(wf.over60sGapRatio)} | ${formatDelta(wo.over60sGapRatio, wf.over60sGapRatio)} |`,
+    `| Prompt Cache hit rate | ${pct(overall.avgCacheHitRate)} | ${pct(wo.avgCacheHitRate)} | ${pct(wf.avgCacheHitRate)} | ${topDelta(wo.avgCacheHitRate, wf.avgCacheHitRate)} |`,
+    `| Turn gaps > 60s | ${pct(overall.over60sGapRatio)} | ${pct(wo.over60sGapRatio)} | ${pct(wf.over60sGapRatio)} | ${topDelta(wo.over60sGapRatio, wf.over60sGapRatio)} |`,
     ...overall.longSse60sTurns > 0 ? [
       `| Long SSE turns (>=60s / >=120s) | ${overall.longSse60sTurns} / ${overall.longSse120sTurns} | ${wo.longSse60sTurns} / ${wo.longSse120sTurns} | ${wf.longSse60sTurns} / ${wf.longSse120sTurns} | - |`
     ] : [],
@@ -2845,7 +3075,7 @@ function formatUsageSplitMarkdown(split) {
       `| Network/SSE disconnect errors | ${overall.networkErrorCount} | ${wo.networkErrorCount} | ${wf.networkErrorCount} | - |`
     ] : [],
     ...overall.cacheMissAttribution.total > 0 ? [
-      `| Prompt Cache misses (non-compact) | ${overall.cacheMissAttribution.total} | ${wo.cacheMissAttribution.total} | ${wf.cacheMissAttribution.total} | ${formatDelta(wo.cacheMissAttribution.total, wf.cacheMissAttribution.total)} |`
+      `| Prompt Cache misses (non-compact) | ${overall.cacheMissAttribution.total} | ${wo.cacheMissAttribution.total} | ${wf.cacheMissAttribution.total} | ${topDelta(wo.cacheMissAttribution.total, wf.cacheMissAttribution.total)} |`
     ] : [],
     ...overall.cacheMissAttribution.sustainedCollapseRuns > 0 ? [
       `| Sustained cache collapse (>=3 misses) | ${overall.cacheMissAttribution.sustainedCollapseRuns} runs (${overall.cacheMissAttribution.sustainedCollapseTurns}t) | ${wo.cacheMissAttribution.sustainedCollapseRuns} runs (${wo.cacheMissAttribution.sustainedCollapseTurns}t) | ${wf.cacheMissAttribution.sustainedCollapseRuns} runs (${wf.cacheMissAttribution.sustainedCollapseTurns}t) | - |`
@@ -2867,33 +3097,358 @@ function formatUsageSplitMarkdown(split) {
     `| Parallel leaks (same-MCP (diff-MCP) / multi-run_command) | ${overall.multiSameMcpTurns} (${overall.multiDiffMcpTurns}) / ${overall.multiRunCommandTurns} | ${wo.multiSameMcpTurns} (${wo.multiDiffMcpTurns}) / ${wo.multiRunCommandTurns} | ${wf.multiSameMcpTurns} (${wf.multiDiffMcpTurns}) / ${wf.multiRunCommandTurns} | - |`,
     `| Multimodal >=180k turns (media) | ${fmtSplitMultimodal(overall)} | ${fmtSplitMultimodal(wo)} | ${fmtSplitMultimodal(wf)} | - |`
   ];
-  const mainSplit = split.bySessionKind?.main;
-  if (hasMixedSessionKinds && mainSplit && mainSplit.overall.sessions > 0) {
-    const mo = mainSplit.overall;
-    const mwo = mainSplit.withoutAgyFast;
-    const mwf = mainSplit.withAgyFast;
+  const appendSessionKindTable = (heading, bucket) => {
+    if (!hasMixedSessionKinds || !bucket || bucket.overall.sessions <= 0) return;
+    const ko = bucket.overall;
+    const kwo = bucket.withoutAgyFast;
+    const kwf = bucket.withAgyFast;
+    const delta = (before, after) => kwo.sessions > 0 && kwf.sessions > 0 ? formatDelta(before, after) : "-";
     lines.push(
       "",
-      "## Main Sessions Only (Apples-to-Apples)",
+      heading,
       "",
       "| Metric | Overall | Without agy-fast | With agy-fast | With vs Without |",
       "| :--- | ---: | ---: | ---: | ---: |",
-      `| Sessions | ${mo.sessions} | ${mwo.sessions} | ${mwf.sessions} | - |`,
-      `| LLM turns | ${mo.llmTurns} | ${mwo.llmTurns} | ${mwf.llmTurns} | - |`,
-      `| Logical ops (agy-fast avg packing) | ${formatLogicalOpsCell(mo)} | ${mwo.totalLogicalOps} | ${formatLogicalOpsCell(mwf)} | - |`,
-      `| LLM turns / 10 logical ops | ${mo.turnsPer10LogicalOps.toFixed(2)} | ${mwo.turnsPer10LogicalOps.toFixed(2)} | ${mwf.turnsPer10LogicalOps.toFixed(2)} | ${formatDelta(mwo.turnsPer10LogicalOps, mwf.turnsPer10LogicalOps)} |`,
-      `| Effective throughput (tok/s) | ${mo.effectiveTps.toFixed(1)} | ${mwo.effectiveTps.toFixed(1)} | ${mwf.effectiveTps.toFixed(1)} | ${formatDelta(mwo.effectiveTps, mwf.effectiveTps)} |`,
-      `| Average context (tokens) | ${mo.avgContextTokens.toLocaleString("en-US")} | ${mwo.avgContextTokens.toLocaleString("en-US")} | ${mwf.avgContextTokens.toLocaleString("en-US")} | ${formatDelta(mwo.avgContextTokens, mwf.avgContextTokens)} |`,
-      `| Prompt Cache hit rate | ${pct(mo.avgCacheHitRate)} | ${pct(mwo.avgCacheHitRate)} | ${pct(mwf.avgCacheHitRate)} | ${formatDelta(mwo.avgCacheHitRate, mwf.avgCacheHitRate)} |`,
-      `| Turn gaps > 60s | ${pct(mo.over60sGapRatio)} | ${pct(mwo.over60sGapRatio)} | ${pct(mwf.over60sGapRatio)} | ${formatDelta(mwo.over60sGapRatio, mwf.over60sGapRatio)} |`
+      `| Sessions | ${ko.sessions} | ${kwo.sessions} | ${kwf.sessions} | - |`,
+      `| LLM turns | ${ko.llmTurns} | ${kwo.llmTurns} | ${kwf.llmTurns} | - |`,
+      `| Logical ops (agy-fast avg packing) | ${formatLogicalOpsCell(ko)} | ${kwo.totalLogicalOps} | ${formatLogicalOpsCell(kwf)} | - |`,
+      `| LLM turns / 10 logical ops | ${ko.turnsPer10LogicalOps.toFixed(2)} | ${kwo.turnsPer10LogicalOps.toFixed(2)} | ${kwf.turnsPer10LogicalOps.toFixed(2)} | ${delta(kwo.turnsPer10LogicalOps, kwf.turnsPer10LogicalOps)} |`,
+      `| Effective throughput (tok/s) | ${ko.effectiveTps.toFixed(1)} | ${kwo.effectiveTps.toFixed(1)} | ${kwf.effectiveTps.toFixed(1)} | ${delta(kwo.effectiveTps, kwf.effectiveTps)} |`,
+      `| Average context (tokens) | ${ko.avgContextTokens.toLocaleString("en-US")} | ${kwo.avgContextTokens.toLocaleString("en-US")} | ${kwf.avgContextTokens.toLocaleString("en-US")} | ${delta(kwo.avgContextTokens, kwf.avgContextTokens)} |`,
+      `| Prompt Cache hit rate | ${pct(ko.avgCacheHitRate)} | ${pct(kwo.avgCacheHitRate)} | ${pct(kwf.avgCacheHitRate)} | ${delta(kwo.avgCacheHitRate, kwf.avgCacheHitRate)} |`,
+      `| Turn gaps > 60s | ${pct(ko.over60sGapRatio)} | ${pct(kwo.over60sGapRatio)} | ${pct(kwf.over60sGapRatio)} | ${delta(kwo.over60sGapRatio, kwf.over60sGapRatio)} |`
     );
+  };
+  appendSessionKindTable("## Main Sessions Only (Apples-to-Apples)", split.bySessionKind?.main);
+  appendSessionKindTable("## Subagent Sessions Only", split.bySessionKind?.subagent);
+  appendSessionKindTable("## Swarm Worker Sessions Only", split.bySessionKind?.swarm);
+  if (wf.sessions > 0) {
+    const wfDiagBlock = formatDiagnosticsMarkdown(
+      evaluateBenchmarkDiagnostics(wf, { coverageMetrics: overall })
+    );
+    if (wfDiagBlock) {
+      lines.push("", wfDiagBlock);
+    }
   }
   return lines.join("\n");
 }
 
-// src/benchmark.ts
-function warnSkippedFiles(skippedFiles) {
-  if (skippedFiles.length === 0) return;
+// src/utils/benchmark-cli-helpers.ts
+import { promises as fs2 } from "node:fs";
+import os from "node:os";
+import path2 from "node:path";
+var MAX_RELATIVE_TIME_VALUE = 36500;
+var MAX_DAYS_VALUE = 3650;
+var MAX_TIME_FILTER_LENGTH = 64;
+var POSITIVE_INT_RE = /^\d{1,16}$/;
+var RELATIVE_TIME_RE = /^(\d{1,5})([mhdw])$/i;
+var ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](.+))?$/i;
+var ISO_TIME_PART_RE = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?: ?(?:(z)|([+-])(\d{2}):?(\d{2})))?$/i;
+function hasUnsafeControlChars(value) {
+  return value.includes("\0") || value.includes("\r") || value.includes("\n");
+}
+function getEnvValue(env, key, platform) {
+  const direct = env[key];
+  if (direct !== void 0) return direct;
+  if (platform === "win32") {
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+  }
+  return void 0;
+}
+function getPathApi(platform) {
+  if (platform === process.platform) return path2;
+  return platform === "win32" ? path2.win32 : path2.posix;
+}
+function parsePositiveInt(raw, max = Number.MAX_SAFE_INTEGER) {
+  if (!POSITIVE_INT_RE.test(raw)) return null;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1 || n > max) return null;
+  return n;
+}
+function isLeapYear(year) {
+  return year % 4 === 0 && year % 100 !== 0 || year % 400 === 0;
+}
+function daysInMonth(year, month) {
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+function isValidCalendarDate(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
+    return false;
+  }
+  if (month < 1 || month > 12) return false;
+  return day >= 1 && day <= daysInMonth(year, month);
+}
+function parseTimeFilter(raw, opts = {}) {
+  if (typeof raw !== "string" || hasUnsafeControlChars(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_TIME_FILTER_LENGTH) return null;
+  const nowMs = opts.nowMs ?? Date.now();
+  if (!Number.isFinite(nowMs)) return null;
+  const endOfDayIfDateOnly = opts.endOfDayIfDateOnly ?? false;
+  const lower = trimmed.toLowerCase();
+  if (lower === "now") {
+    return nowMs;
+  }
+  if (lower === "today" || lower === "yesterday") {
+    const d = new Date(nowMs);
+    const year2 = d.getFullYear();
+    const month2 = d.getMonth();
+    const day2 = d.getDate() - (lower === "yesterday" ? 1 : 0);
+    const boundary = endOfDayIfDateOnly ? new Date(year2, month2, day2, 23, 59, 59, 999) : new Date(year2, month2, day2, 0, 0, 0, 0);
+    const ms2 = boundary.getTime();
+    return Number.isFinite(ms2) ? ms2 : null;
+  }
+  const relMatch = RELATIVE_TIME_RE.exec(trimmed);
+  if (relMatch) {
+    const amount = Number(relMatch[1]);
+    if (!Number.isSafeInteger(amount) || amount < 1 || amount > MAX_RELATIVE_TIME_VALUE) {
+      return null;
+    }
+    const unit = relMatch[2].toLowerCase();
+    const unitMs = unit === "m" ? 6e4 : unit === "h" ? 36e5 : unit === "d" ? 864e5 : 7 * 864e5;
+    const ms2 = nowMs - amount * unitMs;
+    return Number.isFinite(ms2) ? ms2 : null;
+  }
+  const isoMatch = ISO_DATE_PREFIX_RE.exec(trimmed);
+  if (!isoMatch) return null;
+  const yearStr = isoMatch[1];
+  const monthStr = isoMatch[2];
+  const dayStr = isoMatch[3];
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  const day = Number(dayStr);
+  if (!isValidCalendarDate(year, month, day)) return null;
+  const timePart = isoMatch[4];
+  if (timePart === void 0) {
+    const normalized2 = endOfDayIfDateOnly ? `${yearStr}-${monthStr}-${dayStr}T23:59:59.999Z` : `${yearStr}-${monthStr}-${dayStr}T00:00:00.000Z`;
+    const ms2 = Date.parse(normalized2);
+    return Number.isFinite(ms2) ? ms2 : null;
+  }
+  const timeMatch = ISO_TIME_PART_RE.exec(timePart);
+  if (!timeMatch) return null;
+  const hourStr = timeMatch[1];
+  const minStr = timeMatch[2];
+  const secStr = timeMatch[3] ?? "00";
+  const fracStr = timeMatch[4];
+  const zFlag = timeMatch[5];
+  const tzSign = timeMatch[6];
+  const tzHourStr = timeMatch[7];
+  const tzMinStr = timeMatch[8];
+  const hour = Number(hourStr);
+  const min = Number(minStr);
+  const sec = Number(secStr);
+  if (hour > 23 || min > 59 || sec > 59) return null;
+  let tzPart = "";
+  if (zFlag) {
+    tzPart = "Z";
+  } else if (tzSign && tzHourStr && tzMinStr) {
+    const tzHour = Number(tzHourStr);
+    const tzMin = Number(tzMinStr);
+    if (tzHour > 23 || tzMin > 59) return null;
+    tzPart = `${tzSign}${tzHourStr}:${tzMinStr}`;
+  }
+  const msPart = fracStr ? `.${fracStr.padEnd(3, "0").slice(0, 3)}` : "";
+  const normalized = `${yearStr}-${monthStr}-${dayStr}T${hourStr}:${minStr}:${secStr}${msPart}${tzPart}`;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+}
+function getHomeDir(env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    const userProfile = getEnvValue(env, "USERPROFILE", platform)?.trim();
+    if (userProfile) return userProfile;
+    const drive = getEnvValue(env, "HOMEDRIVE", platform)?.trim();
+    const homePath = getEnvValue(env, "HOMEPATH", platform)?.trim();
+    if (drive && homePath) return `${drive}${homePath}`;
+    const home = getEnvValue(env, "HOME", platform)?.trim();
+    if (home) return home;
+    return os.homedir();
+  }
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+}
+function expandHomePath(rawPath, env = process.env, platform = process.platform) {
+  if (typeof rawPath !== "string" || hasUnsafeControlChars(rawPath)) {
+    return null;
+  }
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  if (trimmed === "~") {
+    const home = getHomeDir(env, platform);
+    return hasUnsafeControlChars(home) ? null : home;
+  }
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    const home = getHomeDir(env, platform);
+    if (hasUnsafeControlChars(home)) return null;
+    const rest = trimmed.slice(2);
+    const pathApi = getPathApi(platform);
+    return rest ? pathApi.join(home, rest) : home;
+  }
+  return trimmed;
+}
+async function discoverLocalBrainDirs(env = process.env, platform = process.platform) {
+  const pathApi = getPathApi(platform);
+  const home = getHomeDir(env, platform);
+  const seen = /* @__PURE__ */ new Set();
+  const dirs = [];
+  const addDir = (p) => {
+    const resolved = pathApi.resolve(p);
+    const key = platform === "win32" || platform === "darwin" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) return;
+    seen.add(key);
+    dirs.push(resolved);
+  };
+  if (home && !hasUnsafeControlChars(home)) {
+    addDir(pathApi.join(home, ".gemini", "antigravity", "brain"));
+    addDir(pathApi.join(home, ".gemini", "antigravity-acp", "brain"));
+    addDir(pathApi.join(home, ".gemini", "antigravity-cli", "brain"));
+    addDir(pathApi.join(home, ".gemini", "antigravity-ide", "brain"));
+  }
+  const addIfExistingDir = async (p) => {
+    try {
+      const st = await fs2.stat(p);
+      if (st.isDirectory()) addDir(p);
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : "";
+      if (code === "EACCES" || code === "EPERM") {
+        addDir(p);
+      }
+    }
+  };
+  if (home && !hasUnsafeControlChars(home)) {
+    const t3ProvidersDir = pathApi.join(
+      home,
+      ".t3",
+      "userdata",
+      "providers",
+      "antigravity"
+    );
+    try {
+      const entries = await fs2.readdir(t3ProvidersDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        await addIfExistingDir(
+          pathApi.join(t3ProvidersDir, entry.name, "antigravity-acp", "brain")
+        );
+      }
+    } catch {
+    }
+  }
+  const rawGeminiHome = getEnvValue(env, "GEMINI_HOME", platform);
+  if (rawGeminiHome !== void 0) {
+    const expandedGeminiHome = expandHomePath(rawGeminiHome, env, platform);
+    if (expandedGeminiHome) {
+      const resolvedGeminiHome = pathApi.resolve(expandedGeminiHome);
+      await addIfExistingDir(
+        pathApi.join(resolvedGeminiHome, "antigravity", "brain")
+      );
+      await addIfExistingDir(
+        pathApi.join(resolvedGeminiHome, "antigravity-acp", "brain")
+      );
+      await addIfExistingDir(
+        pathApi.join(resolvedGeminiHome, "antigravity-cli", "brain")
+      );
+      await addIfExistingDir(
+        pathApi.join(resolvedGeminiHome, "antigravity-ide", "brain")
+      );
+    }
+  }
+  const rawAppDataDir = getEnvValue(env, "ANTIGRAVITY_APP_DATA_DIR", platform);
+  if (rawAppDataDir !== void 0) {
+    const expandedAppDataDir = expandHomePath(rawAppDataDir, env, platform);
+    if (expandedAppDataDir) {
+      const resolvedAppDataDir = pathApi.resolve(expandedAppDataDir);
+      await addIfExistingDir(pathApi.join(resolvedAppDataDir, "brain"));
+    }
+  }
+  return dirs;
+}
+function resolveSurfaceBrainDirs(env = process.env, platform = process.platform) {
+  const pathApi = getPathApi(platform);
+  const rawGeminiHome = getEnvValue(env, "GEMINI_HOME", platform);
+  if (rawGeminiHome !== void 0) {
+    if (hasUnsafeControlChars(rawGeminiHome)) {
+      throw new Error("GEMINI_HOME contains invalid control characters");
+    }
+    const expanded = expandHomePath(rawGeminiHome, env, platform);
+    if (expanded) {
+      const geminiRoot2 = pathApi.resolve(expanded);
+      return {
+        desktopBrain: pathApi.join(geminiRoot2, "antigravity", "brain"),
+        cliBrain: pathApi.join(geminiRoot2, "antigravity-cli", "brain"),
+        fromGeminiHome: true
+      };
+    }
+  }
+  const home = getHomeDir(env, platform);
+  if (hasUnsafeControlChars(home)) {
+    throw new Error("Home directory path contains invalid control characters");
+  }
+  const geminiRoot = pathApi.join(home, ".gemini");
+  return {
+    desktopBrain: pathApi.join(geminiRoot, "antigravity", "brain"),
+    cliBrain: pathApi.join(geminiRoot, "antigravity-cli", "brain"),
+    fromGeminiHome: false
+  };
+}
+function formatAnalyzeZeroSessionHint(opts) {
+  const { targets, isLocal, hasTimeFilter } = opts;
+  const maxPaths = 3;
+  let line1;
+  if (isLocal && targets.length > 0) {
+    line1 = `Hint: no matching sessions found across ${targets.length} scanned local brain dir(s).`;
+  } else if (targets.length <= maxPaths) {
+    line1 = `Hint: no matching sessions found in ${targets.join(", ")}.`;
+  } else {
+    line1 = `Hint: no matching sessions found across ${targets.length} scanned path(s) (e.g. ${targets.slice(0, maxPaths).join(", ")}).`;
+  }
+  const line2 = hasTimeFilter ? "Active time filter (--since/--until/--days) may have excluded older sessions; try a wider window or omit it." : isLocal ? "Verify transcripts exist under ~/.gemini/*/brain (or pass an explicit transcript path)." : "Verify the target contains Antigravity transcript.jsonl or transcript_full.jsonl files.";
+  return `${line1}
+${line2}
+`;
+}
+function formatSurfacesZeroSessionHint(opts) {
+  const {
+    desktopBrain,
+    cliBrain,
+    desktopSessions,
+    cliSessions,
+    hasTimeFilter,
+    fromGeminiHome
+  } = opts;
+  if (desktopSessions > 0 && cliSessions > 0) return null;
+  const missing = [];
+  if (desktopSessions === 0) missing.push(`Desktop 2.0 (${desktopBrain})`);
+  if (cliSessions === 0) missing.push(`CLI (${cliBrain})`);
+  const line1 = `Hint: 0 matching sessions found for ${missing.join(" and ")}.`;
+  const details = [];
+  if (hasTimeFilter) {
+    details.push(
+      "Active time filter (--since/--until/--days) may have excluded older sessions"
+    );
+  }
+  if (fromGeminiHome) {
+    details.push(
+      "GEMINI_HOME is explicitly set (unset GEMINI_HOME to scan ~/.gemini)"
+    );
+  }
+  if (details.length === 0) {
+    return `${line1}
+`;
+  }
+  return `${line1}
+${details.join("; ")}.
+`;
+}
+function isPermissionDeniedSkipped(item) {
+  if (item.code === "EACCES" || item.code === "EPERM") return true;
+  return /\b(?:EACCES|EPERM)\b/.test(item.reason);
+}
+function formatSkippedFilesWarning(skippedFiles) {
+  if (skippedFiles.length === 0) return null;
   const maxShown = 10;
   const lines = [
     `Warning: skipped ${skippedFiles.length} unreadable/corrupted transcript file(s):`
@@ -2904,105 +3459,175 @@ function warnSkippedFiles(skippedFiles) {
   if (skippedFiles.length > maxShown) {
     lines.push(`  ... and ${skippedFiles.length - maxShown} more`);
   }
-  process.stderr.write(`${lines.join("\n")}
-`);
+  const permissionDenied = skippedFiles.filter(isPermissionDeniedSkipped);
+  if (permissionDenied.length > 0) {
+    const codes = [
+      ...new Set(
+        permissionDenied.map((item) => {
+          if (item.code === "EACCES" || item.code === "EPERM") return item.code;
+          const match = /\b(EACCES|EPERM)\b/.exec(item.reason);
+          return match ? match[1] : "EACCES/EPERM";
+        })
+      )
+    ];
+    const codeLabel = codes.length === 1 ? codes[0] : "EACCES/EPERM";
+    lines.push(
+      `Hint: ${permissionDenied.length} skipped path(s) blocked by permission denied (${codeLabel}) \u2014 check agent/OS sandbox read access to the brain directory or run outside sandbox.`
+    );
+  }
+  return `${lines.join("\n")}
+`;
+}
+
+// src/benchmark.ts
+function warnSkippedFiles(skippedFiles) {
+  const warning = formatSkippedFilesWarning(skippedFiles);
+  if (warning) {
+    process.stderr.write(warning);
+  }
 }
 async function assertPathsExist(paths) {
   for (const p of paths) {
     try {
-      await fs2.stat(path2.resolve(p));
-    } catch {
-      process.stderr.write(`Error: path does not exist: ${p}
+      await fs3.stat(path3.resolve(p));
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : "";
+      if (code === "EACCES" || code === "EPERM") {
+        process.stderr.write(
+          `Error: permission denied (${code}) accessing path: ${p} \u2014 check agent/OS sandbox read access to the brain directory or run outside sandbox
+`
+        );
+      } else {
+        process.stderr.write(`Error: path does not exist: ${p}
 `);
+      }
       return false;
     }
   }
   return true;
 }
-function parsePositiveInt(raw) {
-  if (!/^\d+$/.test(raw)) return null;
-  const n = Number(raw);
-  if (!Number.isSafeInteger(n) || n < 1) return null;
-  return n;
-}
-function parseIsoTimestamp(raw, endOfDayIfDateOnly = false) {
-  const trimmed = raw.trim();
-  if (!trimmed || !/^\d{4}-\d{2}-\d{2}(?:[T\s].*)?$/.test(trimmed)) return null;
-  const normalized = endOfDayIfDateOnly && /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? `${trimmed}T23:59:59.999Z` : trimmed;
-  const ms = Date.parse(normalized);
-  return Number.isFinite(ms) ? ms : null;
-}
-function getHomeDir(env = process.env) {
-  return process.platform === "win32" ? env.USERPROFILE || env.HOME || os.homedir() : env.HOME || env.USERPROFILE || os.homedir();
-}
-async function discoverLocalBrainDirs(env = process.env) {
-  const home = getHomeDir(env);
-  const seen = /* @__PURE__ */ new Set();
-  const dirs = [];
-  const addDir = (p) => {
-    const resolved = path2.resolve(p);
-    const key = process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved;
-    if (seen.has(key)) return;
-    seen.add(key);
-    dirs.push(resolved);
-  };
-  addDir(path2.join(home, ".gemini", "antigravity", "brain"));
-  addDir(path2.join(home, ".gemini", "antigravity-cli", "brain"));
-  addDir(path2.join(home, ".gemini", "antigravity-ide", "brain"));
-  const addIfExistingDir = async (p) => {
-    try {
-      const st = await fs2.stat(p);
-      if (st.isDirectory()) addDir(p);
-    } catch {
-    }
-  };
-  const t3ProvidersDir = path2.join(
-    home,
-    ".t3",
-    "userdata",
-    "providers",
-    "antigravity"
-  );
-  try {
-    const entries = await fs2.readdir(t3ProvidersDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      await addIfExistingDir(
-        path2.join(t3ProvidersDir, entry.name, "antigravity-acp", "brain")
+function warnInvalidEnvDirs(env = process.env) {
+  const envVars = ["GEMINI_HOME", "ANTIGRAVITY_APP_DATA_DIR"];
+  for (const name of envVars) {
+    const val = env[name];
+    if (typeof val === "string" && hasUnsafeControlChars(val)) {
+      process.stderr.write(
+        `Warning: ignoring ${name} because it contains invalid control characters
+`
       );
     }
-  } catch {
   }
-  const envGeminiHome = env.GEMINI_HOME?.trim();
-  if (envGeminiHome) {
-    await addIfExistingDir(path2.join(envGeminiHome, "antigravity", "brain"));
-    await addIfExistingDir(path2.join(envGeminiHome, "antigravity-acp", "brain"));
-    await addIfExistingDir(path2.join(envGeminiHome, "antigravity-cli", "brain"));
-    await addIfExistingDir(path2.join(envGeminiHome, "antigravity-ide", "brain"));
+}
+function parseTimeOption(flagName, raw, fromEquals, endOfDayIfDateOnly, nowMs) {
+  if (raw === void 0 || !fromEquals && raw.startsWith("--")) {
+    process.stderr.write(
+      `Error: ${flagName} requires a value (ISO-8601 date/timestamp or relative window like 7d, 24h, today, yesterday)
+`
+    );
+    return null;
   }
-  const envAppDataDir = env.ANTIGRAVITY_APP_DATA_DIR?.trim();
-  if (envAppDataDir) {
-    await addIfExistingDir(path2.join(envAppDataDir, "brain"));
+  const parsed = parseTimeFilter(raw, { endOfDayIfDateOnly, nowMs });
+  if (parsed === null) {
+    process.stderr.write(
+      `Error: ${flagName} must be a valid ISO-8601 date/timestamp or relative window (e.g. 2026-11-19, 7d, 24h, 30m, 2w, today, yesterday, now)
+`
+    );
+    return null;
   }
-  return dirs;
+  return parsed;
+}
+function createSharedWindowState() {
+  return { hasSince: false, hasDays: false };
+}
+function tryConsumeSharedWindowFlag(args, index, state, nowMs) {
+  const a = args[index];
+  if (a === "--recent" || a.startsWith("--recent=")) {
+    const fromEquals = a.startsWith("--recent=");
+    const nextIndex = fromEquals ? index : index + 1;
+    const raw = fromEquals ? a.slice("--recent=".length) : args[nextIndex];
+    const parsed = raw !== void 0 ? parsePositiveInt(raw) : null;
+    if (parsed === null) {
+      process.stderr.write("Error: --recent must be a positive integer\n");
+      return { kind: "error" };
+    }
+    state.recent = parsed;
+    return { kind: "consumed", nextIndex };
+  }
+  if (a === "--since" || a.startsWith("--since=")) {
+    const fromEquals = a.startsWith("--since=");
+    const nextIndex = fromEquals ? index : index + 1;
+    const raw = fromEquals ? a.slice("--since=".length) : args[nextIndex];
+    const parsed = parseTimeOption("--since", raw, fromEquals, false, nowMs);
+    if (parsed === null) return { kind: "error" };
+    state.sinceMs = parsed;
+    state.hasSince = true;
+    return { kind: "consumed", nextIndex };
+  }
+  if (a === "--until" || a.startsWith("--until=")) {
+    const fromEquals = a.startsWith("--until=");
+    const nextIndex = fromEquals ? index : index + 1;
+    const raw = fromEquals ? a.slice("--until=".length) : args[nextIndex];
+    const parsed = parseTimeOption("--until", raw, fromEquals, true, nowMs);
+    if (parsed === null) return { kind: "error" };
+    state.untilMs = parsed;
+    return { kind: "consumed", nextIndex };
+  }
+  if (a === "--days" || a.startsWith("--days=")) {
+    const fromEquals = a.startsWith("--days=");
+    const nextIndex = fromEquals ? index : index + 1;
+    const raw = fromEquals ? a.slice("--days=".length) : args[nextIndex];
+    const parsed = raw !== void 0 ? parsePositiveInt(raw, MAX_DAYS_VALUE) : null;
+    if (parsed === null) {
+      process.stderr.write(
+        `Error: --days must be a positive integer between 1 and ${MAX_DAYS_VALUE}
+`
+      );
+      return { kind: "error" };
+    }
+    state.days = parsed;
+    state.hasDays = true;
+    return { kind: "consumed", nextIndex };
+  }
+  return { kind: "unmatched" };
+}
+function finalizeTimeWindow(state, nowMs) {
+  if (state.hasDays && state.hasSince) {
+    process.stderr.write("Error: --days cannot be combined with --since\n");
+    return null;
+  }
+  const sinceMs = state.days !== void 0 ? nowMs - state.days * 864e5 : state.sinceMs;
+  const { recent, untilMs } = state;
+  if (sinceMs !== void 0 && untilMs !== void 0 && sinceMs > untilMs) {
+    process.stderr.write(
+      state.hasDays ? "Error: --days window starts after --until\n" : "Error: --since must be earlier than or equal to --until\n"
+    );
+    return null;
+  }
+  const resolved = {};
+  if (recent !== void 0) resolved.recent = recent;
+  if (sinceMs !== void 0) resolved.sinceMs = sinceMs;
+  if (untilMs !== void 0) resolved.untilMs = untilMs;
+  return resolved;
 }
 function printUsage() {
   process.stdout.write(
     [
       "Usage:",
-      "  node dist/benchmark.mjs analyze <path...> [--recent <N>] [--since <ISO>] [--until <ISO>] [--split-usage] [--json]",
-      "  node dist/benchmark.mjs analyze --local [--recent <N>] [--since <ISO>] [--until <ISO>] [--split-usage] [--json]",
-      "  node dist/benchmark.mjs compare --before <path> --after <path> [--json]",
-      "  node dist/benchmark.mjs compare --surfaces [--recent <N>] [--since <ISO>] [--until <ISO>] [--json]",
+      "  node dist/benchmark.mjs analyze <path...> [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--split-usage] [--json]",
+      "  node dist/benchmark.mjs analyze --local [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--split-usage] [--json]",
+      "  node dist/benchmark.mjs compare --before <path> --after <path> [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--json]",
+      "  node dist/benchmark.mjs compare --surfaces [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--json]",
       "",
       "Options:",
-      "  --local        Scan local Antigravity brain dirs (Desktop 2.0, CLI, IDE, and ACP)",
-      "  --surfaces     Compare local Desktop 2.0 (~/.gemini/antigravity/brain) vs. CLI (~/.gemini/antigravity-cli/brain)",
-      "  --recent <N>   Analyze only the N most recently modified transcripts",
-      "  --since <ISO>  Include only steps at or after an ISO-8601 timestamp (e.g. 2026-11-19T12:51:00+08:00)",
-      "  --until <ISO>  Include only steps at or before an ISO-8601 timestamp",
-      "  --split-usage  Split metrics into sessions with vs. without agy-fast tool calls",
-      "  --json         Output raw JSON metrics"
+      "  --local         Scan local Antigravity brain dirs (Desktop 2.0, CLI, IDE, and ACP)",
+      "  --surfaces      Compare local Desktop 2.0 (~/.gemini/antigravity/brain) vs. CLI (~/.gemini/antigravity-cli/brain)",
+      "  --recent <N>    Analyze only the N most recently modified transcripts",
+      "  --since <TIME>  Include only steps at or after an ISO-8601 date/timestamp or relative time",
+      "                  (e.g. 2026-11-19T12:51:00+08:00, 2026-11-19, 7d, 24h, 30m, 2w, today, yesterday, now)",
+      "  --until <TIME>  Include only steps at or before an ISO-8601 date/timestamp or relative time",
+      "  --days <N>      Shorthand for --since <N>d (positive integer 1..3650; cannot combine with --since)",
+      "  --split-usage   Split metrics into sessions with vs. without agy-fast tool calls",
+      "  --json          Output raw JSON metrics"
     ].join("\n") + "\n"
   );
 }
@@ -3013,15 +3638,14 @@ async function main(argv) {
     return;
   }
   const cmd = args[0];
+  const nowMs = Date.now();
   if (cmd === "analyze") {
-    const targets = [];
     const explicitTargets = [];
-    let recent;
-    let sinceMs;
-    let untilMs;
+    let useLocal = false;
     let splitUsage = false;
     let asJson = false;
     let afterDoubleDash = false;
+    const windowState = createSharedWindowState();
     for (let i = 1; i < args.length; i++) {
       const a = args[i];
       if (!afterDoubleDash && a === "--") {
@@ -3037,41 +3661,19 @@ async function main(argv) {
         continue;
       }
       if (!afterDoubleDash && a === "--local") {
-        targets.push(...await discoverLocalBrainDirs());
+        useLocal = true;
         continue;
       }
-      if (!afterDoubleDash && (a === "--recent" || a.startsWith("--recent="))) {
-        const raw = a === "--recent" ? args[++i] : a.slice("--recent=".length);
-        const parsed = raw !== void 0 ? parsePositiveInt(raw) : null;
-        if (parsed === null) {
-          process.stderr.write("Error: --recent must be a positive integer\n");
+      if (!afterDoubleDash) {
+        const winRes = tryConsumeSharedWindowFlag(args, i, windowState, nowMs);
+        if (winRes.kind === "error") {
           process.exitCode = 1;
           return;
         }
-        recent = parsed;
-        continue;
-      }
-      if (!afterDoubleDash && (a === "--since" || a.startsWith("--since="))) {
-        const raw = a === "--since" ? args[++i] : a.slice("--since=".length);
-        const parsed = raw !== void 0 ? parseIsoTimestamp(raw) : null;
-        if (parsed === null) {
-          process.stderr.write("Error: --since must be a valid ISO-8601 date or timestamp\n");
-          process.exitCode = 1;
-          return;
+        if (winRes.kind === "consumed") {
+          i = winRes.nextIndex;
+          continue;
         }
-        sinceMs = parsed;
-        continue;
-      }
-      if (!afterDoubleDash && (a === "--until" || a.startsWith("--until="))) {
-        const raw = a === "--until" ? args[++i] : a.slice("--until=".length);
-        const parsed = raw !== void 0 ? parseIsoTimestamp(raw, true) : null;
-        if (parsed === null) {
-          process.stderr.write("Error: --until must be a valid ISO-8601 date or timestamp\n");
-          process.exitCode = 1;
-          return;
-        }
-        untilMs = parsed;
-        continue;
       }
       if (!afterDoubleDash && a.startsWith("-")) {
         process.stderr.write(`Error: unknown option: ${a}
@@ -3079,16 +3681,15 @@ async function main(argv) {
         process.exitCode = 1;
         return;
       }
-      targets.push(a);
       explicitTargets.push(a);
     }
-    if (targets.length === 0) {
-      printUsage();
+    const windowOpts = finalizeTimeWindow(windowState, nowMs);
+    if (windowOpts === null) {
       process.exitCode = 1;
       return;
     }
-    if (sinceMs !== void 0 && untilMs !== void 0 && sinceMs > untilMs) {
-      process.stderr.write("Error: --since must be earlier than or equal to --until\n");
+    if (!useLocal && explicitTargets.length === 0) {
+      printUsage();
       process.exitCode = 1;
       return;
     }
@@ -3096,14 +3697,33 @@ async function main(argv) {
       process.exitCode = 1;
       return;
     }
+    const targets = [];
+    if (useLocal) {
+      warnInvalidEnvDirs();
+      targets.push(...await discoverLocalBrainDirs());
+    }
+    targets.push(...explicitTargets);
+    if (targets.length === 0) {
+      printUsage();
+      process.exitCode = 1;
+      return;
+    }
     const skippedFiles = [];
-    const opts = { skippedFiles };
-    if (recent !== void 0) opts.recent = recent;
-    if (sinceMs !== void 0) opts.sinceMs = sinceMs;
-    if (untilMs !== void 0) opts.untilMs = untilMs;
+    const opts = { ...windowOpts, skippedFiles };
+    const hasTimeFilter = windowOpts.sinceMs !== void 0 || windowOpts.untilMs !== void 0;
+    const isLocalOnly = useLocal && explicitTargets.length === 0;
     if (splitUsage) {
       const split = await analyzePathsByUsage(targets, opts);
       warnSkippedFiles(skippedFiles);
+      if (split.overall.sessions === 0) {
+        process.stderr.write(
+          formatAnalyzeZeroSessionHint({
+            targets,
+            isLocal: isLocalOnly,
+            hasTimeFilter
+          })
+        );
+      }
       process.stdout.write(
         asJson ? `${JSON.stringify(split, null, 2)}
 ` : `${formatUsageSplitMarkdown(split)}
@@ -3113,6 +3733,15 @@ async function main(argv) {
     }
     const metrics = await analyzePaths(targets, opts);
     warnSkippedFiles(skippedFiles);
+    if (metrics.sessions === 0) {
+      process.stderr.write(
+        formatAnalyzeZeroSessionHint({
+          targets,
+          isLocal: isLocalOnly,
+          hasTimeFilter
+        })
+      );
+    }
     process.stdout.write(
       asJson ? `${JSON.stringify(metrics, null, 2)}
 ` : `${formatMetricsMarkdown(metrics)}
@@ -3124,43 +3753,14 @@ async function main(argv) {
     let beforePath = "";
     let afterPath = "";
     let compareSurfaces = false;
-    let recent;
-    let sinceMs;
-    let untilMs;
     let asJson = false;
+    const windowState = createSharedWindowState();
     for (let i = 1; i < args.length; i++) {
       const a = args[i];
       if (a === "--json") {
         asJson = true;
       } else if (a === "--surfaces") {
         compareSurfaces = true;
-      } else if (a === "--recent" || a.startsWith("--recent=")) {
-        const raw = a === "--recent" ? args[++i] : a.slice("--recent=".length);
-        const parsed = raw !== void 0 ? parsePositiveInt(raw) : null;
-        if (parsed === null) {
-          process.stderr.write("Error: --recent must be a positive integer\n");
-          process.exitCode = 1;
-          return;
-        }
-        recent = parsed;
-      } else if (a === "--since" || a.startsWith("--since=")) {
-        const raw = a === "--since" ? args[++i] : a.slice("--since=".length);
-        const parsed = raw !== void 0 ? parseIsoTimestamp(raw) : null;
-        if (parsed === null) {
-          process.stderr.write("Error: --since must be a valid ISO-8601 date or timestamp\n");
-          process.exitCode = 1;
-          return;
-        }
-        sinceMs = parsed;
-      } else if (a === "--until" || a.startsWith("--until=")) {
-        const raw = a === "--until" ? args[++i] : a.slice("--until=".length);
-        const parsed = raw !== void 0 ? parseIsoTimestamp(raw, true) : null;
-        if (parsed === null) {
-          process.stderr.write("Error: --until must be a valid ISO-8601 date or timestamp\n");
-          process.exitCode = 1;
-          return;
-        }
-        untilMs = parsed;
       } else if (a === "--before" || a.startsWith("--before=")) {
         const val = a === "--before" ? args[++i] : a.slice("--before=".length);
         if (!val || a === "--before" && val.startsWith("-")) {
@@ -3178,14 +3778,23 @@ async function main(argv) {
         }
         afterPath = val;
       } else {
+        const winRes = tryConsumeSharedWindowFlag(args, i, windowState, nowMs);
+        if (winRes.kind === "error") {
+          process.exitCode = 1;
+          return;
+        }
+        if (winRes.kind === "consumed") {
+          i = winRes.nextIndex;
+          continue;
+        }
         process.stderr.write(`Error: unknown option: ${a}
 `);
         process.exitCode = 1;
         return;
       }
     }
-    if (sinceMs !== void 0 && untilMs !== void 0 && sinceMs > untilMs) {
-      process.stderr.write("Error: --since must be earlier than or equal to --until\n");
+    const windowOpts = finalizeTimeWindow(windowState, nowMs);
+    if (windowOpts === null) {
       process.exitCode = 1;
       return;
     }
@@ -3195,20 +3804,37 @@ async function main(argv) {
         process.exitCode = 1;
         return;
       }
-      const geminiRoot = process.env.GEMINI_HOME?.trim() ? path2.resolve(process.env.GEMINI_HOME.trim()) : path2.join(getHomeDir(), ".gemini");
-      const desktopBrain = path2.join(geminiRoot, "antigravity", "brain");
-      const cliBrain = path2.join(geminiRoot, "antigravity-cli", "brain");
+      let surfaceDirs;
+      try {
+        surfaceDirs = resolveSurfaceBrainDirs();
+      } catch (err) {
+        process.stderr.write(
+          `Error: ${err instanceof Error ? err.message : String(err)}
+`
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const { desktopBrain, cliBrain, fromGeminiHome } = surfaceDirs;
       const desktopSkipped = [];
       const cliSkipped = [];
-      const baseOpts2 = {};
-      if (recent !== void 0) baseOpts2.recent = recent;
-      if (sinceMs !== void 0) baseOpts2.sinceMs = sinceMs;
-      if (untilMs !== void 0) baseOpts2.untilMs = untilMs;
+      const baseOpts2 = { ...windowOpts };
       const [desktop, cli] = await Promise.all([
         analyzePaths([desktopBrain], { ...baseOpts2, skippedFiles: desktopSkipped }),
         analyzePaths([cliBrain], { ...baseOpts2, skippedFiles: cliSkipped })
       ]);
       warnSkippedFiles([...desktopSkipped, ...cliSkipped]);
+      const zeroHint = formatSurfacesZeroSessionHint({
+        desktopBrain,
+        cliBrain,
+        desktopSessions: desktop.sessions,
+        cliSessions: cli.sessions,
+        hasTimeFilter: windowOpts.sinceMs !== void 0 || windowOpts.untilMs !== void 0,
+        fromGeminiHome
+      });
+      if (zeroHint) {
+        process.stderr.write(zeroHint);
+      }
       process.stdout.write(
         asJson ? `${JSON.stringify({ desktop, cli }, null, 2)}
 ` : `${formatCompareMarkdown(desktop, cli, {
@@ -3231,10 +3857,7 @@ async function main(argv) {
     }
     const beforeSkipped = [];
     const afterSkipped = [];
-    const baseOpts = {};
-    if (recent !== void 0) baseOpts.recent = recent;
-    if (sinceMs !== void 0) baseOpts.sinceMs = sinceMs;
-    if (untilMs !== void 0) baseOpts.untilMs = untilMs;
+    const baseOpts = { ...windowOpts };
     const [before, after] = await Promise.all([
       analyzePaths([beforePath], { ...baseOpts, skippedFiles: beforeSkipped }),
       analyzePaths([afterPath], { ...baseOpts, skippedFiles: afterSkipped })

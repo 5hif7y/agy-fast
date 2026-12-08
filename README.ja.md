@@ -272,7 +272,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 > **標準 MCP ホスト（Codex、Claude Code など）：** `npx -y agy-fast mcp`（または `node <plugin-dir>/scripts/install.mjs mcp`）で同じサーバーをマウントし、`npx -y agy-fast mcp-config --rules` でホストに依存しないルーティングルールを表示します（またはクイックスタートのスタンドアロン MCP の節を参照）。`dist/mcp-server.mjs` を手作業で配線する必要はありません。任意で `--tools`（ツールのサブセット）や `--schema-compat=minimal`（厳格な JSON Schema サブセットホスト向け。ランタイム検証は不変）を渡せます。
 
 ### 1. `batch_search` — コード・パス・読み取り専用 Git 検索の並行実行
-- **1回の呼び出しで最大20件の混在クエリ：** `text`、`regex`、`glob`、`fuzzy`、読み取り専用の `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`）。クエリごとの `path` によるリポジトリ横断の検索も含みます。
+- **1回の呼び出しで最大20件の混在クエリ：** `text`、`regex`、`glob`、`fuzzy`、読み取り専用の `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`ls-tree`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`、`grep`、`rev-list`、`cat-file`）。クエリごとの `path` によるリポジトリ横断の検索も含みます。
 - **精密な制御：** `fileType`（例：`typescript`、`python`、`gdscript`）や `glob` でフィルタ、`outputMode`（`content` | `files_with_matches` | `count`）の切り替え、行をまたぐ `multiline: true` の有効化（`count` はファイルごとの出現回数を報告）、大文字小文字を区別しないパス照合のための `type: "fuzzy"`、`glob` クエリで新しい順に結果を得る `sortBy: "mtime"` の指定ができます。
 - **堅牢でインライン安全：** `rg` がインストールされていればそれを使い、自動的に Node.js にフォールバックします。LLM がよくする `glob` の間違い（`|` による選択肢や裸のキーワード）を自動復旧し、`≤8.8 KB` の UTF-8 上限を強制します。
 
@@ -282,7 +282,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 - **インライン `verify`：** 書き込み直後にビルド／型チェック／テストコマンドを任意で実行し、ノイズの多いログ（例：Pino/Bunyan の info JSON、Maven のフッター）を除去して、根本原因を予算内に収めます。
 
 ### 3. `quick_outline` — フラットな多言語シンボルアウトライン
-- **1回の呼び出しで最大40ファイル** *（1バッチあたり10–20件を推奨）*：フラットな `paths: string[]` 配列を受け取り、正確な `[startLine, endLine]` のシンボル／セクションマップを抽出します。対象は **TypeScript / JavaScript** *（Fastify/Express のルートやテストブロックを含む）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript (`.gd`)**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown**、**JSON / YAML** です。組み込み `read_file` の並列実行の前に、アウトライン優先の探索が容易になります。*（依存関係ゼロの正規表現／字句ヒューリスティクスによるインデックスであり、完全な AST/LSP ではありません。複雑なマクロや動的構文ではシンボルを取りこぼす場合があるため、完全な文脈には `read_file` と併用する高速な地図として使ってください。）*
+- **1回の呼び出しで最大40ファイル** *（中〜大規模ファイルは1バッチあたり5–8件を推奨。小規模ファイルや `mode: "skeleton"` ではより多く可）*：フラットな `paths: string[]` 配列（および本体なしのシグネチャ骨格を返す任意の `mode: "outline" | "skeleton"`）を受け取り、正確な `[startLine, endLine]` のシンボル／セクションマップを抽出します。対象は **TypeScript / JavaScript** *（Fastify/Express のルートやテストブロックを含む）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript (`.gd`)**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown**、**JSON / YAML** です。組み込み `read_file` の並列実行の前に、アウトライン優先の探索が容易になります。*（依存関係ゼロの正規表現／字句ヒューリスティクスによるインデックスであり、完全な AST/LSP ではありません。複雑なマクロや動的構文ではシンボルを取りこぼす場合があるため、完全な文脈には `read_file` と併用する高速な地図として使ってください。）*
 
 ### 4. `read_slices` — シンボルアウトライン＋対象行スライス
 - **アウトライン＋便乗スライス：** 同じ15形式のアウトライン（ファイルごとに幅優先のウォーターフィリング）に対応し、さらに任意の小さな `[startLine, endLine]` スライスを、`≤8.8 KB` UTF-8 予算の範囲内で1回の呼び出しに含められます。一方で、大きな範囲の読み取り（`>150` 行）は組み込み `read_file` の並列実行へ誘導します。
@@ -290,6 +290,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 ### 5. `run_checks` — ビルド・Lint・テスト・診断の並行ランナー
 - **1回の呼び出しで最大12コマンド：** 独立した非対話型シェルコマンドを、有界なワーカープール（`concurrency: 1..8`）で実行します。コマンドごとのタイムアウト（`1..150 s`、Antigravity の `180 s` MCP 上限の下で呼び出し予算 `150 s` を共有）、ANSI エスケープの除去、許可リスト登録済みバイナリ（`git`、`npm`、`node`、`rg`、`pytest`、`cargo` など）を包む自明な `powershell -Command "..."` ラッパーの透過的な Windows アンラップを行い、PowerShell のコールドスタートのオーバーヘッドを回避します（PowerShell のコマンドレット／エイリアスには触れません）。
 - **Head-Tail 適応型の出力モード：** `compact`（デフォルト）は、成功したコマンドを1行の要約に畳み、大きな失敗には **Head-Tail 折りたたみ** を使って、冒頭の根本原因エラーと末尾の要約／スタックの両方を `≤8.8 KB` インライン上限内に残します。`full` は診断用・監査用スクリプトのために stdout を保持し、上限に達した場合は Head-Tail 折りたたみを行います。
+- **非対話型の `CI=1` デフォルトとウォッチモードのタイムアウトヒント：** `run_checks` と `apply_edits(verify)` は `CI` が未設定のときにデフォルトで `CI=1` を注入し（Vitest/Jest などのランナーがウォッチモードに入らず正常終了するようにするため）、ウォッチ／開発サーバーコマンドがそれでもタイムアウトした場合はウォッチモードのヒントを出力します。`CI=1` はツールの挙動を変えることがあるため（CRA の警告エラー化、Playwright の `forbidOnly`/`retries`、`pnpm install --frozen-lockfile`、Jest スナップショットなど）、ローカルの非 CI 挙動が必要な場合は空の `CI=` で上書きしてください（POSIX は `CI= <cmd>`、`cmd.exe` は `set "CI=" && <cmd>`、PowerShell は `$env:CI=''; <cmd>`、または環境変数で `CI=""` を設定）。
 
 <details>
 <summary>バッチ化された MCP 呼び出しの例（JSON ペイロード）</summary>
@@ -334,6 +335,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | **直接 CLI モード** *（Swarm ワーカーや非 MCP スクリプト向け）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **スタンドアロン MCP stdio サーバー** *（標準 MCP ホスト。`--tools`、`--schema-compat=minimal`、`--cli` を転送）* | `npx -y agy-fast mcp` *（または `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
 | **MCP 設定／汎用ルールの生成** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `npx -y agy-fast mcp-config --rules` *（または `node .../scripts/install.mjs mcp-config`）* |
+| **Worker / Swarm 向け `--cli` ブリーフ出力** *（OS・パス自動対応、`--tools`・`--profile`・`--target` 対応）* | `npx -y agy-fast swarm-brief` *（または `node .../scripts/install.mjs swarm-brief`）* |
 | **クリーンなアンインストール** | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` |
 
 > ローカルリポジトリのクローンからは、`./install.sh <command>`（macOS/Linux）と `.\install.ps1 <command>`（Windows）が同じサブコマンド（`doctor`、`update`、`config`、`uninstall`）を受け付けます。
@@ -362,6 +364,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | `AGY_FAST_HOST` | 例：`cli@1.5.14`、`ide@2.7.0`、`desktop@2.34.0` | 自動検出された Antigravity のホストサーフェスとバージョンを上書き |
 | `AGY_FAST_TOOLS` | カンマ区切りのツール名 *（デフォルト：全5つ）* | 指定した MCP ツールのサブセットだけを公開（`--tools <list>` でも可。例：読み取り専用モードの `batch_search,quick_outline,read_slices`） |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *（デフォルト）* \| `minimal` | 厳格な JSON Schema サブセットホスト向けに、`tools/list` から数値／配列の範囲キーワード（`minimum`／`maximum`／`minItems`／`maxItems`）を除去（`--schema-compat=minimal` でも可。ランタイム検証は不変） |
+| `AGY_FAST_SEARCH_ENGINE` | `auto` *（デフォルト）* \| `rg` \| `node` | `batch_search` の検索エンジンを指定（`node` は純 Node エンジンを強制、`auto` と `rg` は `ripgrep` を優先し利用不可時は自動で Node にフォールバック） |
 
 **更新の適用：** 更新された `rules/AGENTS.md` と `dist/session-start.mjs` は、次の新しいセッションで自動的に有効になります。Antigravity Desktop 2.0 / IDE では、常駐する MCP サーバープロセスをリフレッシュするために、ウィンドウを1回リロードまたは再起動してください。
 

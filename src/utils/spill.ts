@@ -13,11 +13,24 @@ export const SPILL_DEFAULT_MIN_BODY_CHARS = 400;
 export const SPILL_DEFAULT_MIN_BODY_BYTES = 400;
 export const SPILL_HARD_MIN_CONTENT_BYTES = 120;
 export const SPILL_MAX_FOOTER_SHARE = 0.35;
+export const SPILL_CONFIG_MAX_BYTES = 64 * 1024;
 
 /** Strictly linear O(N) filename matcher for rotation (skips unrelated files). */
 export const SPILL_FILENAME_RE = /^spill-\d+-[a-z0-9_-]+-[0-9a-f]+\.txt$/;
 
 const DISABLED_VALUES = new Set(["0", "off", "false", "no"]);
+const ENABLED_VALUES = new Set(["1", "on", "true", "yes"]);
+
+function parseSpillConfigValue(val: unknown): boolean | null {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const normalized = val.trim().toLowerCase();
+    if (!normalized) return null;
+    if (DISABLED_VALUES.has(normalized)) return false;
+    if (ENABLED_VALUES.has(normalized)) return true;
+  }
+  return null;
+}
 
 function getEnvValue(
   env: NodeJS.ProcessEnv,
@@ -40,8 +53,8 @@ export function isSpillEnabled(
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   const raw = getEnvValue(env, "AGY_FAST_SPILL", platform)?.trim().toLowerCase();
-  if (!raw) return true;
-  return !DISABLED_VALUES.has(raw);
+  if (raw) return !DISABLED_VALUES.has(raw);
+  return readSpillConfigEnabled(env, platform);
 }
 
 function getPrivateHomeDir(
@@ -80,6 +93,19 @@ function hasUnsafeControlChars(p: string): boolean {
   return p.includes("\n") || p.includes("\r") || p.includes("\0");
 }
 
+function resolveDefaultSpillPaths(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): ResolvedSpillPaths | null {
+  const home = getPrivateHomeDir(env, platform);
+  if (!home || hasUnsafeControlChars(home)) return null;
+  const base = path.join(path.resolve(home), ".gemini");
+  const cacheParent = path.join(base, "cache");
+  const cacheDir = path.join(cacheParent, "agy-fast");
+  const spillDir = path.join(cacheDir, "spills");
+  return { cacheDir, spillDir, strictDirs: [cacheParent, cacheDir, spillDir] };
+}
+
 function resolveSpillPaths(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -102,13 +128,7 @@ function resolveSpillPaths(
     return { cacheDir, spillDir, strictDirs: [base, cacheParent, cacheDir, spillDir] };
   }
 
-  const home = getPrivateHomeDir(env, platform);
-  if (!home || hasUnsafeControlChars(home)) return null;
-  const base = path.join(path.resolve(home), ".gemini");
-  const cacheParent = path.join(base, "cache");
-  const cacheDir = path.join(cacheParent, "agy-fast");
-  const spillDir = path.join(cacheDir, "spills");
-  return { cacheDir, spillDir, strictDirs: [cacheParent, cacheDir, spillDir] };
+  return resolveDefaultSpillPaths(env, platform);
 }
 
 export function resolveSpillDir(
@@ -185,6 +205,120 @@ function verifyRealDir(
   } catch {
     return false;
   }
+}
+
+function readSafeSpillFlagFromCacheDir(
+  cacheDir: string,
+  strictDirs: string[],
+  platform: NodeJS.Platform,
+): boolean | null {
+  for (const dir of strictDirs) {
+    if (!verifyRealDir(dir, platform, true)) return null;
+  }
+
+  let realCacheDir: string;
+  try {
+    realCacheDir = fs.realpathSync(cacheDir);
+  } catch {
+    return null;
+  }
+  if (!verifyRealDir(realCacheDir, platform, true)) return null;
+
+  const configPath = path.join(realCacheDir, "config.json");
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(configPath);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isFile() || !isOwnedByCurrentUser(st, platform)) {
+    return null;
+  }
+  if (st.size > SPILL_CONFIG_MAX_BYTES) return null;
+
+  let fd: number | undefined;
+  try {
+    const noFollow =
+      platform !== "win32" && typeof fs.constants.O_NOFOLLOW === "number"
+        ? fs.constants.O_NOFOLLOW
+        : 0;
+    fd = fs.openSync(configPath, fs.constants.O_RDONLY | noFollow);
+    const fdStat = fs.fstatSync(fd);
+    if (
+      !fdStat.isFile() ||
+      !isOwnedByCurrentUser(fdStat, platform) ||
+      fdStat.size > SPILL_CONFIG_MAX_BYTES
+    ) {
+      return null;
+    }
+
+    const chunks: Buffer[] = [];
+    const scratch = Buffer.allocUnsafe(4096);
+    let total = 0;
+    while (true) {
+      const n = fs.readSync(fd, scratch, 0, scratch.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > SPILL_CONFIG_MAX_BYTES) return null;
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    const raw = Buffer.concat(chunks, total).toString("utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    return parseSpillConfigValue((parsed as Record<string, unknown>).spill);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
+function readSpillConfigEnabled(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): boolean {
+  const paths = resolveSpillPaths(env, platform);
+  if (!paths) return true;
+
+  const primaryFlag = readSafeSpillFlagFromCacheDir(
+    paths.cacheDir,
+    paths.strictDirs.slice(0, -1),
+    platform,
+  );
+  if (primaryFlag !== null) return primaryFlag;
+
+  const hasCustomCache = Boolean(getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim());
+  const hasGeminiHome = Boolean(getEnvValue(env, "GEMINI_HOME", platform)?.trim());
+  if (!hasCustomCache && hasGeminiHome) {
+    const canonicalPaths = resolveDefaultSpillPaths(env, platform);
+    if (canonicalPaths) {
+      const caseInsensitive = platform === "win32" || platform === "darwin";
+      const canonicalKey = caseInsensitive
+        ? canonicalPaths.cacheDir.toLowerCase()
+        : canonicalPaths.cacheDir;
+      const primaryKey = caseInsensitive
+        ? paths.cacheDir.toLowerCase()
+        : paths.cacheDir;
+      if (canonicalKey !== primaryKey) {
+        const fallbackFlag = readSafeSpillFlagFromCacheDir(
+          canonicalPaths.cacheDir,
+          canonicalPaths.strictDirs.slice(0, -1),
+          platform,
+        );
+        if (fallbackFlag !== null) return fallbackFlag;
+      }
+    }
+  }
+
+  return true;
 }
 
 function ensureSafeSpillDir(

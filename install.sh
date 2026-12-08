@@ -30,11 +30,37 @@ if [ "${NODE_MAJOR}" -lt 20 ]; then
 fi
 
 HAS_SUBCMD=0
-case "${1:-}" in
-  install|update|config|mcp|mcp-config|uninstall|status|doctor|-h|--help)
-    HAS_SUBCMD=1
-    ;;
-esac
+SUBCMD=""
+EXPECT_VAL=0
+for arg in "$@"; do
+  if [ "${EXPECT_VAL}" -eq 1 ]; then
+    EXPECT_VAL=0
+    continue
+  fi
+  case "${arg}" in
+    --)
+      break
+      ;;
+    --target|--project|--bin-shim-dir|--auto-update|--interval|--channel|--repo|--edits-format|--tool-loading|--profile|--spill|--skip-version|--host|--tools|--schema-compat)
+      EXPECT_VAL=1
+      ;;
+    -h|--help)
+      HAS_SUBCMD=1
+      SUBCMD="${arg}"
+      break
+      ;;
+    -*)
+      ;;
+    install|update|config|mcp|mcp-config|swarm-brief|uninstall|status|doctor)
+      HAS_SUBCMD=1
+      SUBCMD="${arg}"
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 
 # In `curl ... | sh`, $0 is the shell name rather than the installer path.
 # Never infer a local plugin from the current workspace in that case.
@@ -66,12 +92,22 @@ if [ -n "$SCRIPT_DIR" ] &&
 fi
 
 # Allow running doctor/status/uninstall directly against an existing install
-if [ "${HAS_SUBCMD}" -eq 1 ] && [ "${1:-}" != "install" ] && [ -n "${DEFAULT_TARGET}" ] && [ -f "${DEFAULT_TARGET}/scripts/install.mjs" ]; then
+if [ "${HAS_SUBCMD}" -eq 1 ] && [ "${SUBCMD}" != "install" ] && [ -n "${DEFAULT_TARGET}" ] && [ -f "${DEFAULT_TARGET}/scripts/install.mjs" ]; then
   exec node "${DEFAULT_TARGET}/scripts/install.mjs" "$@"
 fi
 
 # Remote clone mode when executed via pipe (e.g. curl -fsSL ... | sh)
 REPO_URL="${AGY_FAST_REPO:-${DEFAULT_REPO}}"
+case "${REPO_URL}" in
+  ""|-*)
+    echo "Error: Invalid AGY_FAST_REPO URL: ${REPO_URL}" >&2
+    exit 1
+    ;;
+esac
+if ! node -e 'const u = process.argv[1]; if (!u || !u.trim() || u.trim().startsWith("-") || /[\0\r\n]/.test(u)) process.exit(1);' -- "${REPO_URL}"; then
+  echo "Error: Invalid AGY_FAST_REPO URL: ${REPO_URL}" >&2
+  exit 1
+fi
 
 if ! command -v git >/dev/null 2>&1; then
   echo "Error: git is required for remote installation." >&2
@@ -85,7 +121,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "Cloning agy-fast from ${REPO_URL}..."
-git clone --depth 1 "${REPO_URL}" "${TMP_CLONE}"
+git clone --depth 1 -- "${REPO_URL}" "${TMP_CLONE}"
 
 if [ "${HAS_SUBCMD}" -eq 1 ]; then
   node "${TMP_CLONE}/scripts/install.mjs" "$@"

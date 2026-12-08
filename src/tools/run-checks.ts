@@ -8,13 +8,19 @@ import {
   withValidationExample,
   type CorruptedItem,
 } from "../utils/arg-validation.js";
-import { MCP_CALL_BUDGET_SEC, runShellCommandAsync, type ExecResult } from "../utils/exec-utils.js";
+import { hydrateErrorContext } from "../utils/error-hydrate.js";
+import {
+  MCP_CALL_BUDGET_SEC,
+  buildNonInteractiveCheckEnv,
+  detectWatchModeHint,
+  runShellCommandAsync,
+  type ExecResult,
+} from "../utils/exec-utils.js";
 import { resolvePath } from "../utils/fs-utils.js";
 import {
   DEFAULT_INLINE_MAX_BYTES,
   computeWaterFillBudgets,
   fitSectionsToByteBudget,
-  formatCompactCommandOutputWithMeta,
   formatExitFailureLabel,
   normalizeTerminalOutput,
   prepareCompactCommandOutput,
@@ -43,6 +49,7 @@ export interface RunChecksInput {
   timeoutSec?: number;
   outputMode?: "compact" | "full";
   maxChars?: number;
+  failFast?: boolean;
 }
 
 interface NormalizedCommand {
@@ -55,9 +62,11 @@ interface NormalizedCommand {
 
 interface CheckRunOutcome {
   spec: NormalizedCommand;
-  /** null when the call budget ran out before the command could start. */
+  /** null when the call budget ran out or failFast skipped the command before it could start. */
   result: ExecResult | null;
   passed: boolean;
+  skippedByFailFast?: boolean;
+  cancelledByFailFast?: boolean;
 }
 
 async function mapWithConcurrency<T, R>(
@@ -85,6 +94,7 @@ interface CompactPassEntry {
   index: number;
   compactHeader: string;
   body: string;
+  signalTag?: string;
   fullBlock: string;
   truncated: boolean;
 }
@@ -165,14 +175,36 @@ function shrinkPassBlocks(
       const bodyCharsAvail = shareChars - p.compactHeader.length - 2;
       const bodyBytesAvail = shareBytes - hdrBytes - 2;
       if (bodyCharsAvail >= 8 && bodyBytesAvail >= 8) {
-        const trimmedBody = sliceUtf8Bytes(
-          sliceSafeChars(p.body, bodyCharsAvail - 3),
-          bodyBytesAvail - 3,
-        );
-        shrunk =
-          trimmedBody.length > 0
-            ? `${p.compactHeader}: ${trimmedBody}...`
-            : p.compactHeader;
+        const tag = p.signalTag;
+        const tagBytes = tag ? Buffer.byteLength(tag, "utf8") : 0;
+        const suffixWithSpace = tag ? ` ${tag}` : "";
+        if (
+          tag &&
+          p.body.endsWith(suffixWithSpace) &&
+          bodyCharsAvail >= tag.length + 12 &&
+          bodyBytesAvail >= tagBytes + 12
+        ) {
+          const baseBody = p.body.slice(0, p.body.length - suffixWithSpace.length);
+          const baseCharsAvail = bodyCharsAvail - suffixWithSpace.length;
+          const baseBytesAvail = bodyBytesAvail - tagBytes - 1;
+          const trimmedBase = sliceUtf8Bytes(
+            sliceSafeChars(baseBody, baseCharsAvail - 3),
+            baseBytesAvail - 3,
+          );
+          shrunk =
+            trimmedBase.length > 0
+              ? `${p.compactHeader}: ${trimmedBase}... ${tag}`
+              : `${p.compactHeader}: ${tag}`;
+        } else {
+          const trimmedBody = sliceUtf8Bytes(
+            sliceSafeChars(p.body, bodyCharsAvail - 3),
+            bodyBytesAvail - 3,
+          );
+          shrunk =
+            trimmedBody.length > 0
+              ? `${p.compactHeader}: ${trimmedBody}...`
+              : p.compactHeader;
+        }
       } else if (
         p.compactHeader.length <= shareChars &&
         hdrBytes <= shareBytes
@@ -191,6 +223,47 @@ function shrinkPassBlocks(
     passBytes += Buffer.byteLength(shrunk, "utf8");
   }
   return { passChars, passBytes, truncated };
+}
+
+type DecodedStringCommand =
+  | { kind: "shell" }
+  | { kind: "spec"; spec: CheckCommandSpec }
+  | { kind: "corrupted"; detail: string };
+
+// A JSON object key right after `{` (e.g. `{"name": ...`). Shell group commands
+// (`{ echo a; }`, `{ "cmd" arg; }`) never put a quoted word directly before `:`.
+const JSON_OBJECT_KEY_PREFIX = /^\{\s*"[^"\r\n]*"\s*:/;
+
+/**
+ * Some hosts double-encode nested command objects into JSON strings, e.g.
+ * `commands: ["{\"name\":\"x\",\"command\":\"npm test\"}"]`. Running that text
+ * through the shell fails with exit 127 and is reported as an ordinary check
+ * failure. Recover a valid `{ command }` object; reject other JSON-object text
+ * as serialization corruption; leave every other string as a shell command.
+ */
+export function decodeStringifiedCommandSpec(raw: string): DecodedStringCommand {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+    if (JSON_OBJECT_KEY_PREFIX.test(trimmed)) {
+      return { kind: "corrupted", detail: "received truncated JSON object text" };
+    }
+    return { kind: "shell" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return JSON_OBJECT_KEY_PREFIX.test(trimmed)
+      ? { kind: "corrupted", detail: "received malformed JSON object text" }
+      : { kind: "shell" };
+  }
+  if (!isPlainObject(parsed)) {
+    return { kind: "shell" };
+  }
+  if (typeof parsed.command === "string" && parsed.command.trim()) {
+    return { kind: "spec", spec: parsed as unknown as CheckCommandSpec };
+  }
+  return { kind: "corrupted", detail: "received JSON object text without a 'command' string" };
 }
 
 export async function runChecks(
@@ -247,6 +320,7 @@ export async function runChecks(
   }
 
   const corruptedCommands: CorruptedItem[] = [];
+  const decodedSpecs: Array<CheckCommandSpec | undefined> = [];
   for (let i = 0; i < rawCommands.length; i++) {
     const raw = rawCommands[i];
     if (typeof raw !== "string" && !isPlainObject(raw)) {
@@ -255,6 +329,19 @@ export async function runChecks(
         value: raw,
         expected: "a command string or object ({ name?, command, cwd?, timeoutSec? })",
       });
+      continue;
+    }
+    if (typeof raw === "string") {
+      const decoded = decodeStringifiedCommandSpec(raw);
+      if (decoded.kind === "corrupted") {
+        corruptedCommands.push({
+          label: `commands[${i}]`,
+          value: raw,
+          expected: `a command object (${decoded.detail}; refusing to run JSON text as a shell command)`,
+        });
+      } else if (decoded.kind === "spec") {
+        decodedSpecs[i] = decoded.spec;
+      }
     }
   }
   if (corruptedCommands.length > 0) {
@@ -279,6 +366,14 @@ export async function runChecks(
     return { text: `Error: cwd does not exist: ${baseCwd}`, isError: true };
   }
 
+  if (input.failFast !== undefined && typeof input.failFast !== "boolean") {
+    return {
+      text: "Error: 'failFast' must be a boolean.",
+      isError: true,
+    };
+  }
+  const failFast = input.failFast === true;
+
   const concurrency = clampInt(input.concurrency, 1, 8, 4);
   const defaultTimeoutSec = clampInt(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
   const outputMode = input.outputMode === "full" ? "full" : "compact";
@@ -289,7 +384,8 @@ export async function runChecks(
   for (let i = 0; i < rawCommands.length; i++) {
     const raw = rawCommands[i];
     const spec: CheckCommandSpec =
-      typeof raw === "string" ? { command: raw } : (raw as unknown as CheckCommandSpec);
+      decodedSpecs[i] ??
+      (typeof raw === "string" ? { command: raw } : (raw as unknown as CheckCommandSpec));
     if (!spec || typeof spec.command !== "string" || !spec.command.trim()) {
       return {
         text: withValidationExample(
@@ -331,7 +427,7 @@ export async function runChecks(
     );
     normalized.push({
       index: i,
-      name: spec.name?.trim() || `check-${i + 1}`,
+      name: (typeof spec.name === "string" ? spec.name.trim() : "") || `check-${i + 1}`,
       command: spec.command.trim(),
       cwd: cmdCwd,
       timeoutMs: cmdTimeoutSec * 1000,
@@ -344,29 +440,52 @@ export async function runChecks(
       : MCP_CALL_BUDGET_SEC * 1000;
   const wallStart = performance.now();
   const deadline = wallStart + safeBudgetMs;
+  const abortController = failFast ? new AbortController() : null;
+  const checkEnv = buildNonInteractiveCheckEnv();
   const outcomes = await mapWithConcurrency<NormalizedCommand, CheckRunOutcome>(
     normalized,
     concurrency,
     async (spec) => {
+      if (abortController?.signal.aborted) {
+        return { spec, result: null, passed: false, skippedByFailFast: true };
+      }
       const remainingMs = deadline - performance.now();
       // exec-utils clamps timeouts to >=100ms plus kill grace; avoid starting doomed commands
       if (remainingMs < 100) return { spec, result: null, passed: false };
       const result = await runShellCommandAsync(spec.command, {
         cwd: spec.cwd,
         timeoutMs: Math.min(spec.timeoutMs, remainingMs),
+        env: checkEnv,
+        ...(abortController ? { signal: abortController.signal } : {}),
       });
+      if (result.aborted) {
+        return { spec, result, passed: false, cancelledByFailFast: true };
+      }
       const passed = !result.error && !result.timedOut && result.exitCode === 0;
+      if (!passed && abortController && !abortController.signal.aborted) {
+        abortController.abort();
+      }
       return { spec, result, passed };
     },
   );
   const wallMs = Math.round(performance.now() - wallStart);
 
   const passedCount = outcomes.filter((o) => o.passed).length;
-  const notRunCount = outcomes.filter((o) => !o.result).length;
-  const failedCount = outcomes.length - passedCount - notRunCount;
+  const skippedCount = outcomes.filter((o) => o.skippedByFailFast).length;
+  const cancelledCount = outcomes.filter((o) => o.cancelledByFailFast).length;
+  const notRunCount = outcomes.filter((o) => !o.result && !o.skippedByFailFast).length;
+  const failedCount =
+    outcomes.length - passedCount - skippedCount - cancelledCount - notRunCount;
 
   const counts = [`${passedCount}/${outcomes.length} passed`];
   if (failedCount > 0) counts.push(`${failedCount} failed`);
+  if (cancelledCount > 0 && skippedCount > 0) {
+    counts.push(`${cancelledCount} cancelled, ${skippedCount} skipped (failFast)`);
+  } else if (cancelledCount > 0) {
+    counts.push(`${cancelledCount} cancelled (failFast)`);
+  } else if (skippedCount > 0) {
+    counts.push(`${skippedCount} skipped (failFast)`);
+  }
   if (notRunCount > 0) {
     counts.push(
       `${notRunCount} not run (call time budget of ${Math.round(safeBudgetMs / 1000)}s used up; run them in another call)`,
@@ -384,6 +503,15 @@ export async function runChecks(
     return `${sliceUtf8Bytes(sliceSafeChars(cmd, charCap), byteCap)}...`;
   };
 
+  const flattenOneLineCmd = (cmd: string): string =>
+    cmd.replace(/[\r\n\t]+/g, " ").trim();
+
+  const sanitizeOneLineCmd = (cmd: string): string =>
+    flattenOneLineCmd(cmd).replace(/`/g, "'");
+
+  const MAX_CMD_ECHO_CHARS = 276;
+  const MAX_CMD_ECHO_BYTES = 276;
+
   const formatNotRunBlock = (spec: NormalizedCommand, availChars: number): string => {
     const baseHeader = `## [NOT RUN] ${spec.name}`;
     const notRunBudgetTotal =
@@ -400,7 +528,7 @@ export async function runChecks(
         : `${sliceSafeChars(baseHeader, perNotRunShare - 3)}...`;
     }
     const perNotRunCap = Math.min(180, cmdRoom);
-    const shortCmd = capCmdDisplay(spec.command, perNotRunCap, perNotRunCap);
+    const shortCmd = capCmdDisplay(flattenOneLineCmd(spec.command), perNotRunCap, perNotRunCap);
     return `${baseHeader}\n$ ${shortCmd}`;
   };
 
@@ -410,16 +538,17 @@ export async function runChecks(
     blockCharShare: number,
     blockByteShare: number,
   ): string => {
-    const fullPrefix = `${headerLine}\n$ ${cmd}\n`;
+    const singleLineCmd = flattenOneLineCmd(cmd);
+    const fullPrefix = `${headerLine}\n$ ${singleLineCmd}\n`;
     const headerLineBytes = Buffer.byteLength(headerLine, "utf8");
     const fullPrefixBytes = Buffer.byteLength(fullPrefix, "utf8");
-    const maxPrefixChars = Math.max(
-      headerLine.length + 24,
-      Math.floor(blockCharShare * 0.35),
+    const maxPrefixChars = Math.min(
+      headerLine.length + 280,
+      Math.max(headerLine.length + 24, Math.floor(blockCharShare * 0.35)),
     );
-    const maxPrefixBytes = Math.max(
-      headerLineBytes + 24,
-      Math.floor(blockByteShare * 0.35),
+    const maxPrefixBytes = Math.min(
+      headerLineBytes + 280,
+      Math.max(headerLineBytes + 24, Math.floor(blockByteShare * 0.35)),
     );
     if (fullPrefix.length <= maxPrefixChars && fullPrefixBytes <= maxPrefixBytes) {
       return fullPrefix;
@@ -431,18 +560,66 @@ export async function runChecks(
     }
     const maxCmdChars = Math.max(20, maxPrefixChars - headerLine.length - 4);
     const maxCmdBytes = Math.max(20, maxPrefixBytes - headerLineBytes - 4);
-    const displayCmd = capCmdDisplay(cmd, maxCmdChars, maxCmdBytes);
+    const displayCmd = capCmdDisplay(singleLineCmd, maxCmdChars, maxCmdBytes);
     return `${headerLine}\n$ ${displayCmd}\n`;
   };
 
   const fullModeTip =
     '\nTip: omit outputMode (defaults to "compact") for pass/fail checks to preserve failure logs.';
   const fullModeTipBytes = Buffer.byteLength(fullModeTip, "utf8");
+  const rawTotalOutputBytes = outcomes.reduce(
+    (sum, o) =>
+      sum +
+      (o.result
+        ? Buffer.byteLength(o.result.stdout, "utf8") +
+          Buffer.byteLength(o.result.stderr, "utf8")
+        : 0),
+    0,
+  );
+  const allPassedCleanly =
+    outcomes.length > 0 &&
+    outcomes.every(
+      (o) => o.passed && !o.skippedByFailFast && !o.cancelledByFailFast,
+    );
 
   // Precompute normalized/prepared entries once so optional spill re-budgeting avoids redundant ANSI/folding passes.
   const fullPreparedEntries =
     outputMode === "full"
-      ? outcomes.map(({ spec, result, passed }) => {
+      ? outcomes.map(({ spec, result, passed, skippedByFailFast, cancelledByFailFast }) => {
+          if (skippedByFailFast) {
+            const headerLine = `- [SKIPPED] ${spec.name}`;
+            const safeCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
+            const rawBody = "skipped (failFast)";
+            const fullBlock = `${headerLine} (\`${safeCmd}\`): ${rawBody}`;
+            return {
+              notRun: false as const,
+              isFailFastStop: true as const,
+              spec,
+              headerLine,
+              fullPrefix: "",
+              rawBody,
+              fullBlock,
+              charSize: fullBlock.length,
+              byteSize: Buffer.byteLength(fullBlock, "utf8"),
+            };
+          }
+          if (cancelledByFailFast && result) {
+            const headerLine = `- [CANCELLED ${result.durationMs}ms] ${spec.name}`;
+            const safeCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
+            const rawBody = "cancelled (failFast)";
+            const fullBlock = `${headerLine} (\`${safeCmd}\`): ${rawBody}`;
+            return {
+              notRun: false as const,
+              isFailFastStop: true as const,
+              spec,
+              headerLine,
+              fullPrefix: "",
+              rawBody,
+              fullBlock,
+              charSize: fullBlock.length,
+              byteSize: Buffer.byteLength(fullBlock, "utf8"),
+            };
+          }
           if (!result) {
             return { notRun: true as const, spec };
           }
@@ -454,20 +631,29 @@ export async function runChecks(
                 ? "PASS"
                 : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
           const headerLine = `## [${badge}] ${spec.name} (${result.durationMs}ms)`;
-          const fullPrefix = `${headerLine}\n$ ${spec.command}\n`;
+          const echoCmd = capCmdDisplay(
+            flattenOneLineCmd(spec.command),
+            MAX_CMD_ECHO_CHARS,
+            MAX_CMD_ECHO_BYTES,
+          );
+          const fullPrefix = `${headerLine}\n$ ${echoCmd}\n`;
           const combined = [
             normalizeTerminalOutput(result.stdout),
             normalizeTerminalOutput(result.stderr),
           ]
             .filter(Boolean)
             .join("\n");
-          const rawBody = result.error
+          const baseBody = result.error
             ? `spawn error: ${result.error}`
             : combined || "(no output)";
+          const watchHint = result.timedOut ? detectWatchModeHint(spec.command) : null;
+          const rawBody = watchHint ? `${baseBody}\n${watchHint}` : baseBody;
           const fullBlock = `${fullPrefix}${rawBody}`;
           return {
             notRun: false as const,
+            isFailFastStop: false as const,
             spec,
+            echoCmd,
             headerLine,
             fullPrefix,
             rawBody,
@@ -487,10 +673,21 @@ export async function runChecks(
         !entry.notRun &&
         entry.rawBody !== "(no output)",
     );
+  const cleanUsageTip = !allPassedCleanly
+    ? null
+    : outcomes.length === 1 && outputMode === "full" && hasPassingOutputInFullMode
+      ? '\nTip: use run_command for 1 command or stdout probes; omit outputMode ("compact") for pass/fail checks.'
+      : outcomes.length > 1 && outputMode === "full" && hasPassingOutputInFullMode
+        ? '\nTip: omit outputMode (defaults to "compact") for pass/fail checks; reserve "full" for exit-0 warnings.'
+        : outcomes.length === 1 && outputMode !== "full" && rawTotalOutputBytes <= 10_240
+          ? '\nTip: for 1 lightweight command, prefer run_command; reserve run_checks for >=2 commands or >10KB noisy logs.'
+          : null;
+  const cleanTipBytes = cleanUsageTip ? Buffer.byteLength(cleanUsageTip, "utf8") : 0;
 
   interface CompactFailEntry {
     index: number;
     spec: NormalizedCommand;
+    echoCmd: string;
     badgeLine: string;
     header: string;
     prepared: PreparedCompactCommandOutput;
@@ -505,23 +702,55 @@ export async function runChecks(
     compactPassPrepared = [];
     compactFailPrepared = [];
     for (let i = 0; i < outcomes.length; i++) {
-      const { spec, result, passed } = outcomes[i]!;
+      const { spec, result, passed, skippedByFailFast, cancelledByFailFast } = outcomes[i]!;
+      if (skippedByFailFast) {
+        const compactHeader = `- [SKIPPED] ${spec.name}`;
+        const safeCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
+        const body = "skipped (failFast)";
+        compactPassPrepared.push({
+          index: i,
+          compactHeader,
+          body,
+          fullBlock: `${compactHeader} (\`${safeCmd}\`): ${body}`,
+          truncated: false,
+        });
+        continue;
+      }
+      if (cancelledByFailFast && result) {
+        const compactHeader = `- [CANCELLED ${result.durationMs}ms] ${spec.name}`;
+        const safeCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
+        const body = "cancelled (failFast)";
+        compactPassPrepared.push({
+          index: i,
+          compactHeader,
+          body,
+          fullBlock: `${compactHeader} (\`${safeCmd}\`): ${body}`,
+          truncated: false,
+        });
+        continue;
+      }
       if (!result) continue;
       if (passed) {
-        const meta = formatCompactCommandOutputWithMeta({
+        const preparedPass = prepareCompactCommandOutput({
           stdout: result.stdout,
           stderr: result.stderr,
           exitCode: result.exitCode,
           timedOut: result.timedOut,
           error: result.error,
-          maxChars: 300,
         });
+        const meta = renderPreparedCompactCommandOutput(preparedPass, 300);
         const compactHeader = `- [PASS ${result.durationMs}ms] ${spec.name}`;
-        const fullBlock = `${compactHeader} (\`${spec.command}\`): ${meta.text}`;
+        const safePassCmd = capCmdDisplay(sanitizeOneLineCmd(spec.command), 120, 120);
+        const fullBlock = `${compactHeader} (\`${safePassCmd}\`): ${meta.text}`;
+        const signalTag =
+          preparedPass.passSignals && meta.text.endsWith(`[${preparedPass.passSignals}]`)
+            ? `[${preparedPass.passSignals}]`
+            : undefined;
         compactPassPrepared.push({
           index: i,
           compactHeader,
           body: meta.text,
+          ...(signalTag ? { signalTag } : {}),
           fullBlock,
           truncated: meta.truncated,
         });
@@ -534,10 +763,15 @@ export async function runChecks(
           ? "TIMEOUT"
           : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
       const badgeLine = `## [${badge} ${result.durationMs}ms] ${spec.name}`;
-      const header = `${badgeLine}\n$ ${spec.command}\n`;
+      const echoCmd = capCmdDisplay(
+        flattenOneLineCmd(spec.command),
+        MAX_CMD_ECHO_CHARS,
+        MAX_CMD_ECHO_BYTES,
+      );
+      const header = `${badgeLine}\n$ ${echoCmd}\n`;
 
       // Prepare & fold ONCE per failing command to measure true folded size
-      const prepared = prepareCompactCommandOutput({
+      const rawPrepared = prepareCompactCommandOutput({
         stdout: result.stdout,
         stderr: result.stderr,
         exitCode: result.exitCode,
@@ -545,11 +779,16 @@ export async function runChecks(
         timedOut: result.timedOut,
         error: result.error,
       });
+      const watchHint = result.timedOut ? detectWatchModeHint(spec.command) : null;
+      const prepared = watchHint
+        ? { ...rawPrepared, bodyText: `${rawPrepared.bodyText}\n${watchHint}` }
+        : rawPrepared;
       const pass1Ceiling = Math.max(maxChars, prepared.bodyText.length + 256);
       const pass1Meta = renderPreparedCompactCommandOutput(prepared, pass1Ceiling);
       compactFailPrepared.push({
         index: i,
         spec,
+        echoCmd,
         badgeLine,
         header,
         prepared,
@@ -560,10 +799,23 @@ export async function runChecks(
     }
   }
 
+  interface RenderedCheckOutput {
+    text: string;
+    truncated: boolean;
+    bodyBudget: number;
+    bodyByteBudget: number;
+    hydrateState: {
+      blocks: string[];
+      failRendered: Array<{ entry: CompactFailEntry; body: string }>;
+      targetMaxChars: number;
+      targetMaxBytes: number;
+    } | null;
+  }
+
   const renderOutput = (
     targetMaxChars: number,
     targetMaxBytes: number,
-  ): { text: string; truncated: boolean; bodyBudget: number; bodyByteBudget: number } => {
+  ): RenderedCheckOutput => {
     const bodyBudget = Math.max(0, targetMaxChars - summaryHeader.length - separator.length);
     const bodyByteBudget = Math.max(
       0,
@@ -580,11 +832,12 @@ export async function runChecks(
     let truncated = false;
     let fullModeTruncated = false;
     let blocks: string[];
+    const failRendered: Array<{ entry: CompactFailEntry; body: string }> = [];
 
     if (outputMode === "full" && fullPreparedEntries) {
       // True water-filling in full mode (short/empty commands donate 100% of unused budget
       // to rich commands) combined with single-pass Head-Tail folding + header capping.
-      const rawEntries = fullPreparedEntries.map((entry) => {
+      const initialRawEntries = fullPreparedEntries.map((entry) => {
         if (entry.notRun) {
           const block = formatNotRunBlock(entry.spec, availChars);
           return {
@@ -596,6 +849,31 @@ export async function runChecks(
         }
         return entry;
       });
+
+      const initialRawChars = initialRawEntries.reduce((sum, e) => sum + e.charSize, 0);
+      const initialRawBytes = initialRawEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      const needsFailFastCollapse =
+        initialRawChars > availChars || initialRawBytes > availBytes;
+
+      // Collapse verbose [SKIPPED]/[CANCELLED] command echoes BEFORE water-fill
+      // budgeting when the batch overflows so they never starve [FAIL] diagnostics.
+      const rawEntries = needsFailFastCollapse
+        ? initialRawEntries.map((entry) => {
+            if (!entry.notRun && entry.isFailFastStop) {
+              const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
+              if (compactLine !== entry.fullBlock) {
+                truncated = true;
+              }
+              return {
+                ...entry,
+                fullBlock: compactLine,
+                charSize: compactLine.length,
+                byteSize: Buffer.byteLength(compactLine, "utf8"),
+              };
+            }
+            return entry;
+          })
+        : initialRawEntries;
 
       const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
@@ -627,9 +905,19 @@ export async function runChecks(
         }
         truncated = true;
         fullModeTruncated = true;
+        if (entry.isFailFastStop) {
+          const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
+          if (
+            compactLine.length <= charShare &&
+            Buffer.byteLength(compactLine, "utf8") <= byteShare
+          ) {
+            return compactLine;
+          }
+          return sliceUtf8Bytes(sliceSafeChars(compactLine, charShare), byteShare);
+        }
         const prefix = formatCmdHeaderPrefix(
           entry.headerLine,
-          entry.spec.command,
+          entry.echoCmd,
           charShare,
           byteShare,
         );
@@ -660,8 +948,8 @@ export async function runChecks(
       let passBytes = 0;
 
       for (let i = 0; i < outcomes.length; i++) {
-        const { spec, result } = outcomes[i]!;
-        if (!result) {
+        const { spec, result, skippedByFailFast } = outcomes[i]!;
+        if (!result && !skippedByFailFast) {
           const block = formatNotRunBlock(spec, availChars);
           blocks[i] = block;
           notRunChars += block.length;
@@ -761,11 +1049,19 @@ export async function runChecks(
           if (entry.pass1Truncated) truncated = true;
           const blockCharBudget = charBlockBudgets[j] ?? 0;
           const blockByteBudget = byteBlockBudgets[j] ?? 0;
+          if (
+            entry.pass1Block.length <= blockCharBudget &&
+            Buffer.byteLength(entry.pass1Block, "utf8") <= blockByteBudget
+          ) {
+            blocks[entry.index] = entry.pass1Block;
+            failRendered.push({ entry, body: entry.pass1Body });
+            continue;
+          }
           const pass1BodyBytes = Buffer.byteLength(entry.pass1Body, "utf8");
 
           const effectiveHeader = formatCmdHeaderPrefix(
             entry.badgeLine,
-            entry.spec.command,
+            entry.echoCmd,
             blockCharBudget,
             blockByteBudget,
           );
@@ -779,6 +1075,7 @@ export async function runChecks(
             pass1BodyBytes <= allowedBodyBytes
           ) {
             blocks[entry.index] = `${effectiveHeader}${entry.pass1Body}`;
+            failRendered.push({ entry, body: entry.pass1Body });
             continue;
           }
 
@@ -831,6 +1128,7 @@ export async function runChecks(
           }
 
           blocks[entry.index] = `${effectiveHeader}${compactedBody}`;
+          failRendered.push({ entry, body: compactedBody });
         }
       } else if (
         passEntries.length > 0 &&
@@ -873,6 +1171,15 @@ export async function runChecks(
       Buffer.byteLength(assembled, "utf8") + fullModeTipBytes <= targetMaxBytes
     ) {
       assembled = `${assembled}${fullModeTip}`;
+    } else if (
+      cleanUsageTip !== null &&
+      !truncated &&
+      bodyBudget >= 400 + cleanUsageTip.length &&
+      bodyByteBudget >= 400 + cleanTipBytes &&
+      assembled.length + cleanUsageTip.length <= targetMaxChars &&
+      Buffer.byteLength(assembled, "utf8") + cleanTipBytes <= targetMaxBytes
+    ) {
+      assembled = `${assembled}${cleanUsageTip}`;
     }
     let text = truncateWithNotice(assembled, targetMaxChars);
     if (text !== assembled) truncated = true;
@@ -889,7 +1196,77 @@ export async function runChecks(
       if (hardByteClamped !== text) truncated = true;
       text = hardByteClamped;
     }
-    return { text, truncated, bodyBudget, bodyByteBudget };
+    return {
+      text,
+      truncated,
+      bodyBudget,
+      bodyByteBudget,
+      hydrateState:
+        outputMode !== "full" &&
+        failRendered.length > 0 &&
+        fittedBlocks === rawJoined &&
+        text === assembled
+          ? { blocks, failRendered, targetMaxChars, targetMaxBytes }
+          : null,
+    };
+  };
+
+  // Inline error-context hydration runs AT MOST ONCE on the final chosen render (never twice
+  // during spill re-render), strictly using leftover budget >= 140 chars & >= 140 UTF-8 bytes
+  // after all failure blocks and spill footers so diagnostics are never evicted.
+  const applyErrorHydration = (rendered: RenderedCheckOutput): string => {
+    const state = rendered.hydrateState;
+    if (!state) return rendered.text;
+    let remainingChars = state.targetMaxChars - rendered.text.length;
+    let remainingBytes =
+      state.targetMaxBytes - Buffer.byteLength(rendered.text, "utf8");
+    if (remainingChars < 140 || remainingBytes < 140) return rendered.text;
+
+    const blocksCopy = [...state.blocks];
+    let anyHydrated = false;
+    for (let k = 0; k < state.failRendered.length; k++) {
+      if (remainingChars < 140 || remainingBytes < 140) break;
+      const { entry, body } = state.failRendered[k]!;
+      const remainingFails = state.failRendered.length - k;
+      const charCap =
+        remainingFails > 1
+          ? Math.min(
+              remainingChars - 1,
+              Math.max(360, Math.floor((remainingChars - 1) / remainingFails)),
+            )
+          : remainingChars - 1;
+      const byteCap =
+        remainingFails > 1
+          ? Math.min(
+              remainingBytes - 1,
+              Math.max(360, Math.floor((remainingBytes - 1) / remainingFails)),
+            )
+          : remainingBytes - 1;
+      const hydrated = hydrateErrorContext(body, {
+        cwd: entry.spec.cwd || baseCwd,
+        maxExtraChars: charCap,
+        maxExtraBytes: byteCap,
+      });
+      if (!hydrated) continue;
+      const addChars = 1 + hydrated.length;
+      const addBytes = 1 + Buffer.byteLength(hydrated, "utf8");
+      if (addChars <= remainingChars && addBytes <= remainingBytes) {
+        blocksCopy[entry.index] = `${blocksCopy[entry.index]}\n${hydrated}`;
+        remainingChars -= addChars;
+        remainingBytes -= addBytes;
+        anyHydrated = true;
+      }
+    }
+
+    if (!anyHydrated) return rendered.text;
+    const candidate = `${summaryHeader}${separator}${blocksCopy.filter((b) => b.length > 0).join(separator)}`;
+    if (
+      candidate.length <= state.targetMaxChars &&
+      Buffer.byteLength(candidate, "utf8") <= state.targetMaxBytes
+    ) {
+      return candidate;
+    }
+    return rendered.text;
   };
 
   const initial = renderOutput(maxChars, maxBytes);
@@ -910,7 +1287,8 @@ export async function runChecks(
           maxChars - reservation.footerChars,
           maxBytes - reservation.footerBytes,
         );
-        const withFooter = `${reduced.text}${footer}`;
+        const hydratedReduced = applyErrorHydration(reduced);
+        const withFooter = `${hydratedReduced}${footer}`;
         if (
           withFooter.length <= maxChars &&
           Buffer.byteLength(withFooter, "utf8") <= maxBytes
@@ -921,7 +1299,7 @@ export async function runChecks(
     }
   }
 
-  return { text: initial.text, isError: false };
+  return { text: applyErrorHydration(initial), isError: false };
 }
 
 function buildRunChecksSpillContent(
@@ -929,7 +1307,17 @@ function buildRunChecksSpillContent(
   outcomes: CheckRunOutcome[],
 ): string {
   const sections: string[] = [summaryHeader];
-  for (const { spec, result, passed } of outcomes) {
+  for (const { spec, result, passed, skippedByFailFast, cancelledByFailFast } of outcomes) {
+    if (skippedByFailFast) {
+      sections.push(`- [SKIPPED] ${spec.name} (\`${spec.command}\`): skipped (failFast)`);
+      continue;
+    }
+    if (cancelledByFailFast && result) {
+      sections.push(
+        `- [CANCELLED ${result.durationMs}ms] ${spec.name} (\`${spec.command}\`): cancelled (failFast)`,
+      );
+      continue;
+    }
     if (!result) {
       sections.push(`## [NOT RUN] ${spec.name}\n$ ${spec.command}`);
       continue;

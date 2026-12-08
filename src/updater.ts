@@ -5,15 +5,53 @@ import {
   parseUpdateChannel,
   runPluginUpdate,
   skipUpdateVersion,
+  validateRepoUrl,
   type UpdateChannel,
 } from "./utils/updater-core.js";
 
-function requireFlagValue(args: string[], idx: number, flag: string): string {
-  const next = args[idx + 1];
-  if (!next || next.startsWith("-")) {
+const CONTROL_CHAR_RE = /[\0\r\n]/;
+
+function matchFlag(arg: string, flag: string): boolean {
+  return arg === flag || arg.startsWith(`${flag}=`);
+}
+
+function consumeFlagValue(
+  args: string[],
+  idx: number,
+  flag: string,
+): { value: string; nextIdx: number } {
+  const arg = args[idx]!;
+  const isEquals = arg.startsWith(`${flag}=`);
+  const value = isEquals ? arg.slice(flag.length + 1) : args[idx + 1];
+  const nextIdx = isEquals ? idx : idx + 1;
+  if (value === undefined || !value.trim() || (!isEquals && value.startsWith("-"))) {
     throw new Error(`Missing value after ${flag}`);
   }
-  return next;
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new Error(`Invalid control character in value for ${flag}`);
+  }
+  return { value, nextIdx };
+}
+
+function printUpdaterHelp(): void {
+  process.stdout.write(
+    [
+      "Usage: node dist/updater.mjs [options]",
+      "",
+      "Options:",
+      "  --check                    Check for available updates without installing",
+      "  --force                    Bypass check interval / skipped version checks",
+      "  --background               Run silently in background mode",
+      "  --json                     Emit structured JSON result on stdout",
+      "  --plugin-dir <dir>         Target installed plugin directory",
+      "  --channel <release|main>   Override update channel for this run",
+      "  --repo <url>               Override git repository URL for this run",
+      "  --skip-version <semver>    Skip notifications for a specific release version",
+      "  --clear-skip               Clear skipped version preference",
+      "  -h, --help                 Show this help message",
+      "",
+    ].join("\n"),
+  );
 }
 
 function parseCliArgs(argv: string[]): {
@@ -22,6 +60,7 @@ function parseCliArgs(argv: string[]): {
   checkOnly: boolean;
   force: boolean;
   json: boolean;
+  help: boolean;
   skipVersion?: string;
   clearSkip: boolean;
   channel?: UpdateChannel;
@@ -37,6 +76,7 @@ function parseCliArgs(argv: string[]): {
   let checkOnly = false;
   let force = false;
   let json = false;
+  let help = false;
   let skipVersion: string | undefined;
   let clearSkip = false;
   let channel: UpdateChannel | undefined;
@@ -44,7 +84,9 @@ function parseCliArgs(argv: string[]): {
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "--background") {
+    if (a === "--help" || a === "-h") {
+      help = true;
+    } else if (a === "--background") {
       background = true;
     } else if (a === "--check") {
       checkOnly = true;
@@ -54,21 +96,28 @@ function parseCliArgs(argv: string[]): {
       json = true;
     } else if (a === "--clear-skip") {
       clearSkip = true;
-    } else if (a === "--skip-version") {
-      skipVersion = requireFlagValue(args, i, "--skip-version");
-      i++;
-    } else if (a === "--plugin-dir") {
-      pluginDir = path.resolve(requireFlagValue(args, i, "--plugin-dir"));
-      i++;
-    } else if (a === "--channel") {
-      const val = requireFlagValue(args, i, "--channel");
-      const parsed = parseUpdateChannel(val);
+    } else if (matchFlag(a, "--skip-version")) {
+      const { value, nextIdx } = consumeFlagValue(args, i, "--skip-version");
+      const trimmed = value.trim();
+      if (trimmed.startsWith("-")) {
+        throw new Error("Missing value after --skip-version");
+      }
+      skipVersion = trimmed;
+      i = nextIdx;
+    } else if (matchFlag(a, "--plugin-dir")) {
+      const { value, nextIdx } = consumeFlagValue(args, i, "--plugin-dir");
+      pluginDir = path.resolve(value);
+      i = nextIdx;
+    } else if (matchFlag(a, "--channel")) {
+      const { value, nextIdx } = consumeFlagValue(args, i, "--channel");
+      const parsed = parseUpdateChannel(value);
       if (!parsed) throw new Error(`Invalid --channel value (expected 'release' or 'main')`);
       channel = parsed;
-      i++;
-    } else if (a === "--repo") {
-      repoUrl = requireFlagValue(args, i, "--repo");
-      i++;
+      i = nextIdx;
+    } else if (matchFlag(a, "--repo")) {
+      const { value, nextIdx } = consumeFlagValue(args, i, "--repo");
+      repoUrl = validateRepoUrl(value);
+      i = nextIdx;
     } else {
       throw new Error(`Unknown updater option: ${a}`);
     }
@@ -80,6 +129,7 @@ function parseCliArgs(argv: string[]): {
     checkOnly,
     force,
     json,
+    help,
     skipVersion,
     clearSkip,
     channel,
@@ -89,6 +139,11 @@ function parseCliArgs(argv: string[]): {
 
 async function main(): Promise<void> {
   const opts = parseCliArgs(process.argv);
+
+  if (opts.help) {
+    printUpdaterHelp();
+    return;
+  }
 
   if (opts.clearSkip) {
     await clearSkippedVersion(process.env, opts.pluginDir);

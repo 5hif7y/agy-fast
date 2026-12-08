@@ -31,6 +31,8 @@ export const UPDATER_OPTIONAL_FILES = [
   "assets/architecture-dark.svg",
   "assets/architecture-zh-light.svg",
   "assets/architecture-zh-dark.svg",
+  "assets/sponsor-qoder-light.svg",
+  "assets/sponsor-qoder-dark.svg",
   "README.md",
   "README.zh-CN.md",
   "README.zh-TW.md",
@@ -40,11 +42,13 @@ export const UPDATER_OPTIONAL_FILES = [
   "docs/ANALYSIS_REPORT.zh-CN.md",
   "docs/SAFETY_MONITOR_ANALYSIS.md",
   "docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md",
+  "docs/TERMUX.md",
 ] as const;
 
 export type AutoUpdateMode = "auto" | "notify" | "off";
 export type UpdateChannel = "release" | "main";
 export type ToolLoadingMode = "eager" | "lazy";
+export type ToolProfile = "full" | "readonly" | "minimal";
 export type InstallKind = "copied" | "git-clone" | "git-dirty" | "symlink" | "dev-source";
 
 export const EAGER_MCP_TOOLS = [
@@ -55,6 +59,15 @@ export const EAGER_MCP_TOOLS = [
   "run_checks",
 ] as const;
 
+export const TOOL_PROFILES: Record<
+  ToolProfile,
+  readonly (typeof EAGER_MCP_TOOLS)[number][]
+> = {
+  full: ["batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks"],
+  readonly: ["batch_search", "quick_outline", "read_slices"],
+  minimal: ["batch_search", "apply_edits", "run_checks"],
+};
+
 export interface UpdaterConfig {
   autoUpdate?: AutoUpdateMode;
   checkIntervalHours?: number;
@@ -62,6 +75,7 @@ export interface UpdaterConfig {
   repoUrl?: string;
   editsFormat?: "auto" | "array" | "string";
   toolLoading?: ToolLoadingMode;
+  toolProfile?: ToolProfile;
 }
 
 export interface ResolvedUpdaterSettings {
@@ -71,6 +85,7 @@ export interface ResolvedUpdaterSettings {
   channel: UpdateChannel;
   repoUrl: string;
   toolLoading: ToolLoadingMode;
+  toolProfile: ToolProfile;
 }
 
 export interface UpdateState {
@@ -773,9 +788,17 @@ export function parseToolLoadingMode(raw: unknown): ToolLoadingMode | null {
   return null;
 }
 
+export function parseToolProfile(raw: unknown): ToolProfile | null {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  if (v === "full" || v === "readonly" || v === "minimal") return v;
+  return null;
+}
+
 export async function applyToolLoadingToMcpConfig(
   pluginDir: string,
   mode: ToolLoadingMode,
+  profile: ToolProfile = "full",
 ): Promise<boolean> {
   const mcpPath = path.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonFile<Record<string, unknown>>(mcpPath);
@@ -789,11 +812,32 @@ export async function applyToolLoadingToMcpConfig(
     return false;
   }
   const fastObj = fast as Record<string, unknown>;
+  const enabledTools = TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
+
+  if (Array.isArray(fastObj.args)) {
+    const cleanedArgs: unknown[] = [];
+    for (let i = 0; i < fastObj.args.length; i++) {
+      const arg = fastObj.args[i];
+      if (arg === "--tools") {
+        if (i + 1 < fastObj.args.length) i++;
+        continue;
+      }
+      if (typeof arg === "string" && arg.startsWith("--tools=")) {
+        continue;
+      }
+      cleanedArgs.push(arg);
+    }
+    if (profile !== "full") {
+      cleanedArgs.push("--tools", enabledTools.join(","));
+    }
+    fastObj.args = cleanedArgs;
+  }
+
   if (mode === "lazy") {
     delete fastObj.tools;
   } else {
     const toolsMap: Record<string, { eager: boolean }> = {};
-    for (const tool of EAGER_MCP_TOOLS) {
+    for (const tool of enabledTools) {
       toolsMap[tool] = { eager: true };
     }
     fastObj.tools = toolsMap;
@@ -827,6 +871,10 @@ export async function resolveUpdaterSettings(
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
   const toolLoading: ToolLoadingMode = envToolLoading ?? cfgToolLoading ?? "eager";
 
+  const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
+  const cfgToolProfile = parseToolProfile(cfg.toolProfile);
+  const toolProfile: ToolProfile = envToolProfile ?? cfgToolProfile ?? "full";
+
   const repoUrl =
     env.AGY_FAST_REPO?.trim() || cfg.repoUrl?.trim() || DEFAULT_REPO_URL;
 
@@ -837,6 +885,7 @@ export async function resolveUpdaterSettings(
     channel,
     repoUrl,
     toolLoading,
+    toolProfile,
   };
 }
 
@@ -1051,9 +1100,20 @@ function sanitizeGithubHtmlUrl(raw: unknown, fallback?: string): string | undefi
   return fallback;
 }
 
+export function isValidRepoUrlFormat(trimmed: string): boolean {
+  if (!trimmed || trimmed.startsWith("-") || /[\0\r\n]/.test(trimmed)) {
+    return false;
+  }
+  if (/^(?:https?|ssh|git):\/\/\S+$/i.test(trimmed)) return true;
+  if (/^file:\/\/.+$/i.test(trimmed)) return true;
+  if (/^[^@\s/:]+@[^:\s/]+:\S+$/.test(trimmed)) return true;
+  if (/^(?:\/|\.\.?[\\/]|~[\\/]|[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) return true;
+  return false;
+}
+
 export function validateRepoUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.startsWith("-") || /[\0\r\n]/.test(trimmed)) {
+  if (!isValidRepoUrlFormat(trimmed)) {
     throw new Error(`Invalid update repository URL: ${rawUrl}`);
   }
   return trimmed;
@@ -1309,7 +1369,13 @@ export async function verifyStagedPlugin(stagingDir: string): Promise<{
   // Live MCP handshake smoke test on staged bundle before replacing live files
   const mcpPath = path.join(stagingDir, "dist", "mcp-server.mjs");
   const cleanMcpEnv = { ...process.env };
-  delete cleanMcpEnv.AGY_FAST_TOOLS;
+  if (process.platform === "win32") {
+    for (const key of Object.keys(cleanMcpEnv)) {
+      if (key.toUpperCase() === "AGY_FAST_TOOLS") delete cleanMcpEnv[key];
+    }
+  } else {
+    delete cleanMcpEnv.AGY_FAST_TOOLS;
+  }
   const smokeOk = await new Promise<boolean>((resolve) => {
     const child = spawn(process.execPath, [mcpPath], {
       stdio: ["pipe", "pipe", "ignore"],
@@ -1763,10 +1829,15 @@ export async function runPluginUpdate(
 
     let checksumVerified = false;
     const requireChecksums = isChecksumsRequired(env);
-    if (remote.version !== null) {
-      let checksumsText: string | null = null;
-      if (typeof opts.checksumsText === "string") {
-        checksumsText = opts.checksumsText;
+    let checksumsText: string | null =
+      typeof opts.checksumsText === "string" ? opts.checksumsText : null;
+    if (checksumsText === null) {
+      if (remote.version === null) {
+        if (requireChecksums) {
+          throw new Error(
+            `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1), but ref '${remote.ref}' has no release tag or SHA256SUMS.txt asset.`,
+          );
+        }
       } else if (extractGithubSlug(safeRepoUrl)) {
         const assetRes = await fetchReleaseChecksumsAsset({
           repoUrl: safeRepoUrl,
@@ -1788,19 +1859,19 @@ export async function runPluginUpdate(
           `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1), but update source '${safeRepoUrl}' does not publish GitHub release checksums.`,
         );
       }
+    }
 
-      if (checksumsText !== null) {
-        const sumCheck = await verifyStagedChecksums(stagingDir, checksumsText, {
-          tag: remote.ref,
-          commitSha: effectiveCommitSha,
-        });
-        if (!sumCheck.ok) {
-          throw new Error(
-            `Security check failed: ${sumCheck.reason || "SHA256SUMS.txt verification failed"}`,
-          );
-        }
-        checksumVerified = true;
+    if (checksumsText !== null) {
+      const sumCheck = await verifyStagedChecksums(stagingDir, checksumsText, {
+        ...(remote.version !== null ? { tag: remote.ref } : {}),
+        commitSha: effectiveCommitSha,
+      });
+      if (!sumCheck.ok) {
+        throw new Error(
+          `Security check failed: ${sumCheck.reason || "SHA256SUMS.txt verification failed"}`,
+        );
       }
+      checksumVerified = true;
     }
 
     const stagedCheck = await verifyStagedPlugin(stagingDir);
@@ -1876,7 +1947,11 @@ export async function runPluginUpdate(
         );
       }
     } else {
-      await applyToolLoadingToMcpConfig(stagingDir, settings.toolLoading);
+      await applyToolLoadingToMcpConfig(
+        stagingDir,
+        settings.toolLoading,
+        settings.toolProfile,
+      );
       await syncRuntimeFilesAtomically(stagingDir, pluginDir);
     }
 

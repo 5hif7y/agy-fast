@@ -3511,4 +3511,183 @@ describe("apply_edits", () => {
       /Whitespace mismatch at L75000-L75001 \(\+4 more\): file uses tabs \(\\t\), target used spaces\./,
     );
   });
+
+  it("hydrates +-2 source lines on verify failure in leftover budget without exceeding 8800B", async () => {
+    const hydrateDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-edit-hydrate-"));
+    try {
+      const targetFile = path.join(hydrateDir, "calc.ts");
+      await fs.writeFile(
+        targetFile,
+        [
+          "export function add(a: number, b: number) {",
+          "  const x = a + 1;",
+          "  const broken: number = 1;",
+          "  return x + broken + b;",
+          "}",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const nodeBin = JSON.stringify(process.execPath);
+      const res = await runApplyEdits({
+        cwd: hydrateDir,
+        edits: [
+          {
+            path: "calc.ts",
+            hunks: [
+              {
+                target: "const broken: number = 1;",
+                replacement: "const broken: number = 'oops';",
+              },
+            ],
+          },
+        ],
+        verify: `${nodeBin} -e "console.error('calc.ts(3,9): error TS2322: Type string is not assignable to type number.'); process.exit(1)"`,
+      });
+      assert.equal(res.isError, false);
+      assert.ok(Buffer.byteLength(res.text, "utf8") <= 8_800);
+      assert.match(res.text, /\[VERIFY FAIL \(exit 1\)/);
+      assert.match(res.text, /Source context:\n@ calc\.ts:1-5/);
+      assert.match(res.text, /> 3:   const broken: number = 'oops';/);
+    } finally {
+      await fs.rm(hydrateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses hunk edits on GB18030/GBK files with actionable gb18030 error and leaves bytes untouched bit-for-bit", async () => {
+    const gbkDir = path.join(tmpDir, "gbk-guard");
+    await fs.mkdir(gbkDir, { recursive: true });
+    // Exact GB18030 bytes: "测试" = B2 E2 CA D4, "计算" = BC C6 CB E3
+    const gbkBytes = Buffer.concat([
+      Buffer.from("# ", "ascii"),
+      Buffer.from([0xb2, 0xe2, 0xca, 0xd4]),
+      Buffer.from("\ndef calc():\n    # ", "ascii"),
+      Buffer.from([0xbc, 0xc6, 0xcb, 0xe3]),
+      Buffer.from("\n    return 1\n", "ascii"),
+    ]);
+    const gbkPath = path.join(gbkDir, "legacy.py");
+    const utf8SiblingPath = path.join(gbkDir, "sibling.py");
+    await fs.writeFile(gbkPath, gbkBytes);
+    await fs.writeFile(utf8SiblingPath, "def ok():\n    return 1\n", "utf8");
+
+    // 1. Atomic mode refuses ASCII-target hunk edit on GB18030 file and leaves all files untouched
+    const atomicAscii = await runApplyEdits({
+      cwd: gbkDir,
+      edits: [
+        {
+          path: "legacy.py",
+          hunks: [{ target: "return 1", replacement: "return 2" }],
+        },
+        {
+          path: "sibling.py",
+          hunks: [{ target: "return 1", replacement: "return 2" }],
+        },
+      ],
+    });
+    assert.equal(atomicAscii.isError, true);
+    assert.match(
+      atomicAscii.text,
+      /legacy\.py: File is not valid UTF-8 \(detected gb18030 \/ legacy encoding\); refusing to modify to prevent silent encoding corruption/,
+    );
+    assert.deepEqual(await fs.readFile(gbkPath), gbkBytes);
+    assert.equal(await fs.readFile(utf8SiblingPath, "utf8"), "def ok():\n    return 1\n");
+
+    // 2. Chinese-target hunk edit on GB18030 file is also refused with bytes untouched
+    const atomicCjk = await runApplyEdits({
+      cwd: gbkDir,
+      edits: [
+        {
+          path: "legacy.py",
+          hunks: [{ target: "# 测试", replacement: "# 修改" }],
+        },
+      ],
+    });
+    assert.equal(atomicCjk.isError, true);
+    assert.match(atomicCjk.text, /detected gb18030 \/ legacy encoding/);
+    assert.deepEqual(await fs.readFile(gbkPath), gbkBytes);
+
+    // 3. bestEffort mode edits valid UTF-8 sibling while refusing GB18030 file bit-for-bit untouched
+    const bestEffortRes = await runApplyEdits({
+      cwd: gbkDir,
+      bestEffort: true,
+      edits: [
+        {
+          path: "legacy.py",
+          hunks: [{ target: "return 1", replacement: "return 2" }],
+        },
+        {
+          path: "sibling.py",
+          hunks: [{ target: "return 1", replacement: "return 2" }],
+        },
+      ],
+    });
+    assert.equal(bestEffortRes.isError, true);
+    assert.match(bestEffortRes.text, /detected gb18030 \/ legacy encoding/);
+    assert.deepEqual(await fs.readFile(gbkPath), gbkBytes);
+    assert.equal(await fs.readFile(utf8SiblingPath, "utf8"), "def ok():\n    return 2\n");
+  });
+
+  it("defaults CI=1, preserves empty CI='', and appends watch-mode hint on inline verify timeout", async () => {
+    const f = path.join(tmpDir, "verify-ci.js");
+    const hangScript = path.join(tmpDir, "verify-hang.js");
+    await fs.writeFile(f, "export const v = 1;\n", "utf8");
+    await fs.writeFile(hangScript, "setTimeout(() => {}, 5000);\n", "utf8");
+    const nodeBin = JSON.stringify(process.execPath);
+
+    const prevCI = process.env.CI;
+    try {
+      delete process.env.CI;
+      const ciRes = await runApplyEdits({
+        cwd: tmpDir,
+        edits: [
+          { path: "verify-ci.js", hunks: [{ target: "v = 1", replacement: "v = 2" }] },
+        ],
+        verify: `${nodeBin} -e "console.log('VERIFY_CI=' + process.env.CI)"`,
+      });
+      assert.equal(ciRes.isError, false);
+      assert.match(ciRes.text, /Verify \[PASS/);
+      assert.match(ciRes.text, /VERIFY_CI=1/);
+
+      process.env.CI = "";
+      const emptyCiRes = await runApplyEdits({
+        cwd: tmpDir,
+        edits: [
+          { path: "verify-ci.js", hunks: [{ target: "v = 2", replacement: "v = 3" }] },
+        ],
+        verify: `${nodeBin} -e "console.log('VERIFY_CI=' + JSON.stringify(process.env.CI))"`,
+      });
+      assert.equal(emptyCiRes.isError, false);
+      assert.match(emptyCiRes.text, /Verify \[PASS/);
+      assert.match(emptyCiRes.text, /VERIFY_CI=""/);
+    } finally {
+      if (prevCI === undefined) delete process.env.CI;
+      else process.env.CI = prevCI;
+    }
+
+    const timeoutRes = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [
+        { path: "verify-ci.js", hunks: [{ target: "v = 3", replacement: "v = 4" }] },
+      ],
+      verify: `${nodeBin} verify-hang.js --watch`,
+      verifyTimeoutSec: 1,
+    });
+    assert.equal(timeoutRes.isError, false);
+    assert.match(timeoutRes.text, /Verify \[TIMEOUT/);
+    assert.match(timeoutRes.text, /Hint: command looks like a watch\/dev-server process/);
+
+    const afterDashTimeoutRes = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [
+        { path: "verify-ci.js", hunks: [{ target: "v = 4", replacement: "v = 5" }] },
+      ],
+      verify: `${nodeBin} verify-hang.js -- --watch`,
+      verifyTimeoutSec: 1,
+    });
+    assert.equal(afterDashTimeoutRes.isError, false);
+    assert.match(afterDashTimeoutRes.text, /Verify \[TIMEOUT/);
+    assert.doesNotMatch(
+      afterDashTimeoutRes.text,
+      /Hint: command looks like a watch\/dev-server process/,
+    );
+  });
 });

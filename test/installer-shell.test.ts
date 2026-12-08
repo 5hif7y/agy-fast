@@ -123,6 +123,14 @@ test("explicit and installed shell invocations forward mcp and mcp-config withou
     assert.equal(mcpRes.status, 0, mcpRes.stderr);
     assert.deepEqual(JSON.parse(mcpRes.stdout), ["mcp", "--schema-compat=minimal"]);
 
+    const swarmBriefRes = spawnSync("sh", [localShell, "swarm-brief", "--profile", "readonly", "--quiet"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(swarmBriefRes.status, 0, swarmBriefRes.stderr);
+    assert.deepEqual(JSON.parse(swarmBriefRes.stdout), ["swarm-brief", "--profile", "readonly", "--quiet"]);
+
     // Non-subcommand invocations must still default to `install`
     const flagRes = spawnSync("sh", [localShell, "--project", project], {
       cwd: project,
@@ -149,6 +157,101 @@ test("explicit and installed shell invocations forward mcp and mcp-config withou
     assert.equal(pipedInstalledRes.status, 0, pipedInstalledRes.stderr);
     assert.deepEqual(JSON.parse(pipedInstalledRes.stdout), ["mcp-config", "--quiet"]);
     assert.doesNotMatch(pipedInstalledRes.stderr, /REMOTE_CLONE_ATTEMPT/);
+
+    // Flags before a subcommand still detect the subcommand instead of prepending install
+    const leadingFlagRes = spawnSync("sh", [localShell, "--quiet", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(leadingFlagRes.status, 0, leadingFlagRes.stderr);
+    assert.deepEqual(JSON.parse(leadingFlagRes.stdout), ["--quiet", "doctor"]);
+
+    // Value flags consuming a word matching a subcommand name still default to install
+    const valueFlagRes = spawnSync("sh", [localShell, "--project", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(valueFlagRes.status, 0, valueFlagRes.stderr);
+    assert.deepEqual(JSON.parse(valueFlagRes.stdout), ["install", "--project", "doctor"]);
+
+    // --profile consumes its value accurately for subcommand detection
+    const profileBeforeSubcmd = spawnSync("sh", [localShell, "--profile", "readonly", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(profileBeforeSubcmd.status, 0, profileBeforeSubcmd.stderr);
+    assert.deepEqual(JSON.parse(profileBeforeSubcmd.stdout), ["--profile", "readonly", "doctor"]);
+
+    const profileEqualsBeforeSubcmd = spawnSync("sh", [localShell, "--profile=readonly", "config"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(profileEqualsBeforeSubcmd.status, 0, profileEqualsBeforeSubcmd.stderr);
+    assert.deepEqual(JSON.parse(profileEqualsBeforeSubcmd.stdout), ["--profile=readonly", "config"]);
+
+    const profileInstallDefault = spawnSync("sh", [localShell, "--profile", "readonly"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(profileInstallDefault.status, 0, profileInstallDefault.stderr);
+    assert.deepEqual(JSON.parse(profileInstallDefault.stdout), ["install", "--profile", "readonly"]);
+
+    const profileValueMatchesSubcmd = spawnSync("sh", [localShell, "--profile", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(profileValueMatchesSubcmd.status, 0, profileValueMatchesSubcmd.stderr);
+    assert.deepEqual(JSON.parse(profileValueMatchesSubcmd.stdout), ["install", "--profile", "doctor"]);
+
+    // --spill consumes its value accurately for subcommand detection
+    const spillBeforeSubcmd = spawnSync("sh", [localShell, "--spill", "off", "config"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(spillBeforeSubcmd.status, 0, spillBeforeSubcmd.stderr);
+    assert.deepEqual(JSON.parse(spillBeforeSubcmd.stdout), ["--spill", "off", "config"]);
+
+    const spillEqualsBeforeSubcmd = spawnSync("sh", [localShell, "--spill=off", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(spillEqualsBeforeSubcmd.status, 0, spillEqualsBeforeSubcmd.stderr);
+    assert.deepEqual(JSON.parse(spillEqualsBeforeSubcmd.stdout), ["--spill=off", "doctor"]);
+
+    const spillInstallDefault = spawnSync("sh", [localShell, "--spill", "off"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(spillInstallDefault.status, 0, spillInstallDefault.stderr);
+    assert.deepEqual(JSON.parse(spillInstallDefault.stdout), ["install", "--spill", "off"]);
+  });
+});
+
+test("piped install rejects dash-prefixed AGY_FAST_REPO before invoking git and passes -- to git clone", posixOnly, async () => {
+  await withFixture(async ({ project, env }) => {
+    const source = await fs.readFile(INSTALL_SH, "utf8");
+    assert.match(source, /git clone --depth 1 -- "\$\{REPO_URL\}" "\$\{TMP_CLONE\}"/);
+
+    for (const badRepo of ["--upload-pack=evil", "--version", "-bad"]) {
+      const res = spawnSync("sh", ["-s"], {
+        cwd: project,
+        env: { ...env, AGY_FAST_REPO: badRepo },
+        input: source,
+        encoding: "utf8",
+      });
+      assert.equal(res.status, 1, `Expected exit 1 for AGY_FAST_REPO=${badRepo}`);
+      assert.match(res.stderr, /Invalid AGY_FAST_REPO URL/);
+      assert.doesNotMatch(res.stderr, /REMOTE_CLONE_ATTEMPT/);
+    }
   });
 });
 
