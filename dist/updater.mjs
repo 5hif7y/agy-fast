@@ -3,7 +3,7 @@
 
 
 // src/updater.ts
-import path3 from "node:path";
+import path4 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/utils/updater-core.ts
@@ -11,13 +11,116 @@ import crypto from "node:crypto";
 import { spawn as spawn2 } from "node:child_process";
 import { promises as fs2, realpathSync } from "node:fs";
 import os2 from "node:os";
-import path2 from "node:path";
+import path3 from "node:path";
 
 // src/utils/exec-utils.ts
 import { spawn, spawnSync } from "node:child_process";
+import path2 from "node:path";
+
+// src/utils/search-binary.ts
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+function getHomeDirSafe(env = process.env, platform = process.platform) {
+  try {
+    if (platform === "win32") {
+      const driveHome = env.HOMEDRIVE && env.HOMEPATH ? `${env.HOMEDRIVE}${env.HOMEPATH}` : "";
+      return env.USERPROFILE || driveHome || env.HOME || os.homedir();
+    }
+    return env.HOME || env.USERPROFILE || os.homedir();
+  } catch {
+    return "";
+  }
+}
+function getEnvPathKeyAndValue(env, platform = process.platform) {
+  if (platform !== "win32") {
+    return { key: "PATH", value: env.PATH ?? "" };
+  }
+  const keys = Object.keys(env);
+  let matchedKey;
+  for (let i = keys.length - 1; i >= 0; i--) {
+    const k = keys[i];
+    if (k.toUpperCase() === "PATH") {
+      if (env[k] !== void 0) {
+        return { key: k, value: env[k] };
+      }
+      if (matchedKey === void 0) {
+        matchedKey = k;
+      }
+    }
+  }
+  return { key: matchedKey ?? "PATH", value: "" };
+}
+var cachedEnrichedPathKey = null;
+var cachedEnrichedPathValue = null;
+function buildEnrichedPath(env = process.env, platform = process.platform) {
+  const { value: rawPath } = getEnvPathKeyAndValue(env, platform);
+  if (rawPath.trim() === "") return rawPath;
+  const home = getHomeDirSafe(env, platform);
+  const cacheKey = `${platform}|${rawPath}|${home}|${process.execPath}`;
+  if (cachedEnrichedPathKey === cacheKey && cachedEnrichedPathValue !== null) {
+    return cachedEnrichedPathValue;
+  }
+  const delim = platform === "win32" ? ";" : ":";
+  const existing = rawPath.split(delim).filter(Boolean);
+  const compareNorm = (p) => {
+    const cleaned = p.trim().replace(/^"+|"+$/g, "").trim();
+    if (!cleaned) return "";
+    return platform === "win32" || platform === "darwin" ? path.resolve(cleaned).toLowerCase() : path.resolve(cleaned);
+  };
+  const seen = new Set(existing.map(compareNorm).filter(Boolean));
+  const result = [...existing];
+  const addDir = (dir) => {
+    if (!dir) return;
+    const norm = compareNorm(dir);
+    if (!norm || seen.has(norm)) return;
+    try {
+      if (!fs.statSync(dir).isDirectory()) return;
+    } catch {
+      return;
+    }
+    seen.add(norm);
+    result.push(dir);
+  };
+  addDir(path.dirname(process.execPath));
+  if (platform !== "win32") {
+    for (const stdDir of [
+      home ? path.join(home, ".local", "bin") : "",
+      home ? path.join(home, ".cargo", "bin") : "",
+      home ? path.join(home, ".volta", "bin") : "",
+      home ? path.join(home, ".bun", "bin") : "",
+      "/opt/homebrew/bin",
+      "/opt/homebrew/sbin",
+      "/usr/local/bin"
+    ]) {
+      addDir(stdDir);
+    }
+  }
+  cachedEnrichedPathKey = cacheKey;
+  cachedEnrichedPathValue = result.join(delim);
+  return cachedEnrichedPathValue;
+}
+function buildSpawnEnv(env, platform = process.platform) {
+  const { key: pathKey, value: current } = getEnvPathKeyAndValue(env, platform);
+  const pathKeys = platform === "win32" ? Object.keys(env).filter((k) => k.toUpperCase() === "PATH") : [];
+  const hasDuplicatePathKeys = pathKeys.length > 1;
+  const enriched = current.trim() === "" ? current : buildEnrichedPath(env, platform);
+  if (!hasDuplicatePathKeys && enriched === current) {
+    return env;
+  }
+  const next = { ...env };
+  if (platform === "win32") {
+    for (const k of pathKeys) {
+      if (k !== pathKey) {
+        delete next[k];
+      }
+    }
+  }
+  next[pathKey] = enriched;
+  return next;
+}
+
+// src/utils/exec-utils.ts
 var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 var WINDOWS_CODEPAGE_LABELS = {
   866: "ibm866",
@@ -69,7 +172,7 @@ function getWindowsSystem32Binary(name) {
   const systemRoot = process.env.SystemRoot || process.env.WINDIR || "";
   if (systemRoot) {
     return {
-      bin: path.join(systemRoot, "System32", name),
+      bin: path2.join(systemRoot, "System32", name),
       cwd: systemRoot
     };
   }
@@ -210,104 +313,6 @@ function withNonInteractiveGitEnv(baseEnv, platform = process.platform) {
     result.GCM_INTERACTIVE = "never";
   }
   return result;
-}
-function getHomeDirSafe(env = process.env, platform = process.platform) {
-  try {
-    if (platform === "win32") {
-      const driveHome = env.HOMEDRIVE && env.HOMEPATH ? `${env.HOMEDRIVE}${env.HOMEPATH}` : "";
-      return env.USERPROFILE || driveHome || env.HOME || os.homedir();
-    }
-    return env.HOME || env.USERPROFILE || os.homedir();
-  } catch {
-    return "";
-  }
-}
-function getEnvPathKeyAndValue(env, platform = process.platform) {
-  if (platform !== "win32") {
-    return { key: "PATH", value: env.PATH ?? "" };
-  }
-  const keys = Object.keys(env);
-  let matchedKey;
-  for (let i = keys.length - 1; i >= 0; i--) {
-    const k = keys[i];
-    if (k.toUpperCase() === "PATH") {
-      if (env[k] !== void 0) {
-        return { key: k, value: env[k] };
-      }
-      if (matchedKey === void 0) {
-        matchedKey = k;
-      }
-    }
-  }
-  return { key: matchedKey ?? "PATH", value: "" };
-}
-var cachedEnrichedPathKey = null;
-var cachedEnrichedPathValue = null;
-function buildEnrichedPath(env = process.env, platform = process.platform) {
-  const { value: rawPath } = getEnvPathKeyAndValue(env, platform);
-  if (rawPath.trim() === "") return rawPath;
-  const home = getHomeDirSafe(env, platform);
-  const cacheKey = `${platform}|${rawPath}|${home}|${process.execPath}`;
-  if (cachedEnrichedPathKey === cacheKey && cachedEnrichedPathValue !== null) {
-    return cachedEnrichedPathValue;
-  }
-  const delim = platform === "win32" ? ";" : ":";
-  const existing = rawPath.split(delim).filter(Boolean);
-  const compareNorm = (p) => {
-    const cleaned = p.trim().replace(/^"+|"+$/g, "").trim();
-    if (!cleaned) return "";
-    return platform === "win32" || platform === "darwin" ? path.resolve(cleaned).toLowerCase() : path.resolve(cleaned);
-  };
-  const seen = new Set(existing.map(compareNorm).filter(Boolean));
-  const result = [...existing];
-  const addDir = (dir) => {
-    if (!dir) return;
-    const norm = compareNorm(dir);
-    if (!norm || seen.has(norm)) return;
-    try {
-      if (!fs.statSync(dir).isDirectory()) return;
-    } catch {
-      return;
-    }
-    seen.add(norm);
-    result.push(dir);
-  };
-  addDir(path.dirname(process.execPath));
-  if (platform !== "win32") {
-    for (const stdDir of [
-      home ? path.join(home, ".local", "bin") : "",
-      home ? path.join(home, ".cargo", "bin") : "",
-      home ? path.join(home, ".volta", "bin") : "",
-      home ? path.join(home, ".bun", "bin") : "",
-      "/opt/homebrew/bin",
-      "/opt/homebrew/sbin",
-      "/usr/local/bin"
-    ]) {
-      addDir(stdDir);
-    }
-  }
-  cachedEnrichedPathKey = cacheKey;
-  cachedEnrichedPathValue = result.join(delim);
-  return cachedEnrichedPathValue;
-}
-function buildSpawnEnv(env, platform = process.platform) {
-  const { key: pathKey, value: current } = getEnvPathKeyAndValue(env, platform);
-  const pathKeys = platform === "win32" ? Object.keys(env).filter((k) => k.toUpperCase() === "PATH") : [];
-  const hasDuplicatePathKeys = pathKeys.length > 1;
-  const enriched = current.trim() === "" ? current : buildEnrichedPath(env, platform);
-  if (!hasDuplicatePathKeys && enriched === current) {
-    return env;
-  }
-  const next = { ...env };
-  if (platform === "win32") {
-    for (const k of pathKeys) {
-      if (k !== pathKey) {
-        delete next[k];
-      }
-    }
-  }
-  next[pathKey] = enriched;
-  return next;
 }
 function spawnAndCollect(commandOrBin, args, shell, options) {
   if (options.signal?.aborted) {
@@ -453,7 +458,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
 }
 
 // src/utils/updater-core.ts
-var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
+var DEFAULT_REPO_URL = "git@github.com:5hif7y/agy-fast.git";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
 var LOCK_STALE_MS = 10 * 60 * 1e3;
 var UPDATER_RUNTIME_FILES = [
@@ -514,14 +519,14 @@ function getHomeDir(env = process.env, platform = process.platform) {
   return env.HOME?.trim() || env.USERPROFILE?.trim() || os2.homedir();
 }
 function canonicalizePathForStateKey(targetPath, platform = process.platform) {
-  const resolved = path2.resolve(targetPath);
+  const resolved = path3.resolve(targetPath);
   const tail = [];
   let cur = resolved;
   let canonical = resolved;
   while (true) {
     try {
       const real = typeof realpathSync.native === "function" ? realpathSync.native(cur) : realpathSync(cur);
-      canonical = tail.length > 0 ? path2.join(real, ...tail.reverse()) : real;
+      canonical = tail.length > 0 ? path3.join(real, ...tail.reverse()) : real;
       break;
     } catch (err) {
       const code = err?.code;
@@ -529,24 +534,24 @@ function canonicalizePathForStateKey(targetPath, platform = process.platform) {
         canonical = resolved;
         break;
       }
-      const parent = path2.dirname(cur);
+      const parent = path3.dirname(cur);
       if (parent === cur) {
         canonical = resolved;
         break;
       }
-      tail.push(path2.basename(cur));
+      tail.push(path3.basename(cur));
       cur = parent;
     }
   }
-  const normalized = path2.resolve(canonical);
+  const normalized = path3.resolve(canonical);
   return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
 }
 function getUpdaterPaths(env = process.env, pluginDir) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const cacheDir = custom ? path2.resolve(custom) : path2.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
+  const cacheDir = custom ? path3.resolve(custom) : path3.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
   let stateDir = cacheDir;
   if (!custom && pluginDir && pluginDir.trim()) {
-    const defaultGlobalPluginDir = path2.join(
+    const defaultGlobalPluginDir = path3.join(
       getHomeDir(env),
       ".gemini",
       "config",
@@ -557,14 +562,14 @@ function getUpdaterPaths(env = process.env, pluginDir) {
     const canonDefault = canonicalizePathForStateKey(defaultGlobalPluginDir);
     if (canonPlugin !== canonDefault) {
       const installKey = crypto.createHash("sha256").update(canonPlugin).digest("hex").slice(0, 16);
-      stateDir = path2.join(cacheDir, "installs", installKey);
+      stateDir = path3.join(cacheDir, "installs", installKey);
     }
   }
   return {
     cacheDir,
-    stateFile: path2.join(stateDir, "update-state.json"),
-    configFile: path2.join(cacheDir, "config.json"),
-    lockFile: path2.join(stateDir, "update.lock")
+    stateFile: path3.join(stateDir, "update-state.json"),
+    configFile: path3.join(cacheDir, "config.json"),
+    lockFile: path3.join(stateDir, "update.lock")
   };
 }
 function parseSemver(raw) {
@@ -775,7 +780,7 @@ async function verifyStagedChecksums(stagingDir, checksumsText, expected) {
     if (!SHA256_HEX_RE.test(expectedHex)) {
       return { ok: false, verifiedCount, reason: `Invalid SHA-256 digest for ${relPath}` };
     }
-    const fullPath = path2.join(stagingDir, relPath);
+    const fullPath = path3.join(stagingDir, relPath);
     let buf;
     try {
       buf = await fs2.readFile(fullPath);
@@ -905,7 +910,7 @@ async function readJsonFile(filePath) {
 }
 var tmpWriteSeq = 0;
 async function writeJsonAtomically(filePath, data) {
-  await fs2.mkdir(path2.dirname(filePath), { recursive: true });
+  await fs2.mkdir(path3.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++tmpWriteSeq}`;
   await fs2.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
 `, "utf8");
@@ -976,7 +981,7 @@ function parseToolProfile(raw) {
   return null;
 }
 async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full") {
-  const mcpPath = path2.join(pluginDir, "mcp_config.json");
+  const mcpPath = path3.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonFile(mcpPath);
   if (!cfg) return false;
   const servers = cfg.mcpServers;
@@ -1049,7 +1054,7 @@ async function resolveUpdaterSettings(env = process.env) {
 }
 async function readInstalledVersion(pluginDir) {
   const manifest = await readJsonFile(
-    path2.join(pluginDir, "plugin.json")
+    path3.join(pluginDir, "plugin.json")
   );
   if (manifest && typeof manifest.version === "string" && manifest.version.trim()) {
     return manifest.version.trim();
@@ -1065,16 +1070,16 @@ async function pathExists(p) {
   }
 }
 async function detectInstallKind(pluginDir) {
-  const resolved = path2.resolve(pluginDir);
+  const resolved = path3.resolve(pluginDir);
   try {
     const lst = await fs2.lstat(resolved);
     if (lst.isSymbolicLink()) return "symlink";
   } catch {
     return "copied";
   }
-  const norm = resolved.split(path2.sep).join("/").toLowerCase();
+  const norm = resolved.split(path3.sep).join("/").toLowerCase();
   const isPluginInstallDir = norm.endsWith("/plugins/agy-fast") || norm.includes("/plugins/agy-fast/");
-  const hasGit = await pathExists(path2.join(resolved, ".git"));
+  const hasGit = await pathExists(path3.join(resolved, ".git"));
   if (hasGit) {
     const statusRes = await execBinaryAsync("git", ["status", "--porcelain"], {
       cwd: resolved,
@@ -1089,7 +1094,7 @@ async function detectInstallKind(pluginDir) {
     }
     return "git-clone";
   }
-  if (!isPluginInstallDir && await pathExists(path2.join(resolved, "src"))) {
+  if (!isPluginInstallDir && await pathExists(path3.join(resolved, "src"))) {
     return "dev-source";
   }
   return "copied";
@@ -1332,17 +1337,17 @@ async function fetchLatestRemoteVersion(opts) {
 }
 async function verifyStagedPlugin(stagingDir) {
   for (const rel of UPDATER_RUNTIME_FILES) {
-    if (!await pathExists(path2.join(stagingDir, rel))) {
+    if (!await pathExists(path3.join(stagingDir, rel))) {
       return { ok: false, version: "0.0.0", reason: `Missing required file: ${rel}` };
     }
   }
   const manifest = await readJsonFile(
-    path2.join(stagingDir, "plugin.json")
+    path3.join(stagingDir, "plugin.json")
   );
   if (!manifest || manifest.name !== "agy-fast" || typeof manifest.version !== "string" || !parseSemver(manifest.version)) {
     return { ok: false, version: "0.0.0", reason: "Invalid staged plugin.json manifest" };
   }
-  const mcpPath = path2.join(stagingDir, "dist", "mcp-server.mjs");
+  const mcpPath = path3.join(stagingDir, "dist", "mcp-server.mjs");
   const cleanMcpEnv = { ...process.env };
   if (process.platform === "win32") {
     for (const key of Object.keys(cleanMcpEnv)) {
@@ -1418,16 +1423,16 @@ async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
   const runtimeWithoutManifest = UPDATER_RUNTIME_FILES.filter((rel) => rel !== "plugin.json");
   const toCopy = [...runtimeWithoutManifest];
   for (const opt of UPDATER_OPTIONAL_FILES) {
-    if (await pathExists(path2.join(srcRoot, opt))) {
+    if (await pathExists(path3.join(srcRoot, opt))) {
       toCopy.push(opt);
     }
   }
   toCopy.push("plugin.json");
   let seq = 0;
   for (const rel of toCopy) {
-    const src = path2.join(srcRoot, rel);
-    const dst = path2.join(dstRoot, rel);
-    await fs2.mkdir(path2.dirname(dst), { recursive: true });
+    const src = path3.join(srcRoot, rel);
+    const dst = path3.join(dstRoot, rel);
+    await fs2.mkdir(path3.dirname(dst), { recursive: true });
     const tmp = `${dst}.agy-tmp.${process.pid}.${seq++}`;
     try {
       await fs2.copyFile(src, tmp);
@@ -1458,7 +1463,7 @@ function isProcessDead(pid) {
   }
 }
 async function acquireUpdateLock(lockPath) {
-  await fs2.mkdir(path2.dirname(lockPath), { recursive: true });
+  await fs2.mkdir(path3.dirname(lockPath), { recursive: true });
   const token = `${process.pid}-${Date.now()}-${++tmpWriteSeq}-${Math.random().toString(36).slice(2, 10)}`;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -1513,7 +1518,7 @@ async function releaseUpdateLock(lockPath, token) {
 }
 async function runPluginUpdate(opts) {
   const env = opts.env ?? process.env;
-  const pluginDir = path2.resolve(opts.pluginDir);
+  const pluginDir = path3.resolve(opts.pluginDir);
   const paths = getUpdaterPaths(env, pluginDir);
   const settings = await resolveUpdaterSettings(env);
   const repoUrl = opts.repoUrl?.trim() || settings.repoUrl;
@@ -1644,7 +1649,7 @@ async function runPluginUpdate(opts) {
         message: remote.version ? `Update available: v${currentVersion} -> v${remote.version}${reason ? ` (${reason})` : ""}.` : `Update available on branch '${remote.ref}'${reason ? ` (${reason})` : ""}.`
       };
     }
-    stagingDir = path2.join(
+    stagingDir = path3.join(
       paths.cacheDir,
       `staging-${process.pid}-${Date.now()}`
     );
@@ -1925,8 +1930,8 @@ function printUpdaterHelp() {
 }
 function parseCliArgs(argv) {
   const args = argv.slice(2);
-  const defaultPluginDir = path3.resolve(
-    path3.dirname(fileURLToPath(import.meta.url)),
+  const defaultPluginDir = path4.resolve(
+    path4.dirname(fileURLToPath(import.meta.url)),
     ".."
   );
   let pluginDir = defaultPluginDir;
@@ -1963,7 +1968,7 @@ function parseCliArgs(argv) {
       i = nextIdx;
     } else if (matchFlag(a, "--plugin-dir")) {
       const { value, nextIdx } = consumeFlagValue(args, i, "--plugin-dir");
-      pluginDir = path3.resolve(value);
+      pluginDir = path4.resolve(value);
       i = nextIdx;
     } else if (matchFlag(a, "--channel")) {
       const { value, nextIdx } = consumeFlagValue(args, i, "--channel");

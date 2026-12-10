@@ -85,6 +85,7 @@ function hasNetworkDisconnectError(error, content) {
 var PLAN_MODE_TOOLS = /* @__PURE__ */ new Set(["enter_plan_mode", "exit_plan_mode"]);
 var PLAN_MODE_NOTICE_RE = /\[plan review(?: due)?\]|Plan mode is (?:on|off):/i;
 var READONLY_SIMPLE_CMDS = /* @__PURE__ */ new Set([
+  "grepper",
   "rg",
   "grep",
   "egrep",
