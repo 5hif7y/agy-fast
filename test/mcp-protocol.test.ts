@@ -2646,6 +2646,19 @@ describe("MCP Stdio Server end-to-end", () => {
         child.on("error", reject);
         child.on("close", (code) => resolve(code));
       });
+      const initReady = new Promise<void>((resolve, reject) => {
+        let buf = "";
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for initialize response")), 5000);
+        const onData = (chunk: Buffer) => {
+          buf += chunk.toString("utf8");
+          if (buf.includes("\n")) {
+            clearTimeout(timer);
+            child.stdout.off("data", onData);
+            resolve();
+          }
+        };
+        child.stdout.on("data", onData);
+      });
 
       child.stdin.write(
         `${JSON.stringify({
@@ -2655,6 +2668,7 @@ describe("MCP Stdio Server end-to-end", () => {
           params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0.0" } },
         })}\n`,
       );
+      await initReady;
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
       child.stdin.write(
         `${JSON.stringify({
