@@ -3421,6 +3421,11 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const emitJson = Boolean(doctorOpts.json);
   const printText = !quiet && !emitJson;
   const nodeVer = checkNodeVersion();
+  const explicitGrepperRaw = process.env.AGY_FAST_GREPPER_PATH?.trim() || "";
+  const explicitGrepper =
+    explicitGrepperRaw && (await isExecutableFile(explicitGrepperRaw))
+      ? path.resolve(explicitGrepperRaw)
+      : null;
   const explicitRgRaw = process.env.AGY_FAST_RG_PATH?.trim() || "";
   const explicitRg =
     explicitRgRaw && (await isExecutableFile(explicitRgRaw))
@@ -3438,6 +3443,9 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     return "";
   })();
   const hasEmptyPathIsolation = rawEnvPath.trim() === "";
+  const hasPathGrepper =
+    !explicitGrepperRaw && !hasEmptyPathIsolation && hasCommand("grepper", ["--version"]);
+  const hasGrepper = Boolean(explicitGrepper) || hasPathGrepper;
   const hasPathRg = !explicitRgRaw && !hasEmptyPathIsolation && hasCommand("rg", ["--version"]);
   const bundledRg =
     !explicitRgRaw && !hasEmptyPathIsolation && !hasPathRg
@@ -3450,6 +3458,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const report = {
     ok: false,
     nodeVersion: nodeVer,
+    grepper: hasGrepper,
     ripgrep: hasRg,
     agyCli: hasAgy,
     targetDir,
@@ -3774,14 +3783,27 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     console.log(`  - Version     : v${installedVersion}`);
     console.log(`  - Node.js     : v${nodeVer} (OK)`);
     console.log(
+      `  - grepper     : ${
+        explicitGrepper
+          ? `available via AGY_FAST_GREPPER_PATH (${explicitGrepper})`
+          : hasPathGrepper
+            ? "available (primary fast search active)"
+            : "not found (falls back to rg / Node.js)"
+      }`,
+    );
+    console.log(
       `  - ripgrep (rg): ${
         explicitRg
           ? `available via AGY_FAST_RG_PATH (${explicitRg})`
           : hasPathRg
-            ? "available (fast search active)"
+            ? hasGrepper
+              ? "available (secondary fallback)"
+              : "available (fast search active)"
             : bundledRg
               ? `available via IDE bundle (${bundledRg})`
-              : "not found (automatic Node.js fallback active)"
+              : hasGrepper
+                ? "not found (grepper active)"
+                : "not found (automatic Node.js fallback active)"
       }`,
     );
     const mcpMismatchDetails = [];

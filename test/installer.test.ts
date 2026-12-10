@@ -1140,6 +1140,7 @@ describe("installer", () => {
         for (const k of Object.keys(res)) {
           if (k.toLowerCase() === "path") delete res[k];
         }
+        delete res.AGY_FAST_GREPPER_PATH;
         delete res.AGY_FAST_RG_PATH;
         delete res.AGY_FAST_IDE_ROOT;
         delete res.AGY_FAST_DISABLE_BUNDLED_RG;
@@ -1195,6 +1196,22 @@ describe("installer", () => {
         { env: makeCleanPathEnv({ AGY_FAST_RG_PATH: customRgBin }), encoding: "utf8" },
       );
       assert.match(explicitRgOut, /available via AGY_FAST_RG_PATH/);
+
+      const customGrepperBin = path.join(
+        modeHome,
+        process.platform === "win32" ? "grepper-custom.exe" : "grepper-custom",
+      );
+      if (process.platform === "win32") {
+        await fs.copyFile(process.execPath, customGrepperBin);
+      } else {
+        await fs.writeFile(customGrepperBin, "#!/bin/sh\necho 'grepper 0.0.1'\n", { mode: 0o755 });
+      }
+      const explicitGrepperOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--no-acp"],
+        { env: makeCleanPathEnv({ AGY_FAST_GREPPER_PATH: customGrepperBin }), encoding: "utf8" },
+      );
+      assert.match(explicitGrepperOut, /available via AGY_FAST_GREPPER_PATH/);
 
       // 6. `update --check --channel main --repo ...` must NOT persist channel/repoUrl into config.json
       const updaterCfgPath = path.join(modeHome, ".gemini", "cache", "agy-fast", "config.json");

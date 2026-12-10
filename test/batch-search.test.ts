@@ -3465,10 +3465,12 @@ describe("batch_search", () => {
     }
   });
 
-  it("routes AGY_FAST_SEARCH_ENGINE=auto|rg|node keeping ripgrep default for single-file and multi-file regex", async () => {
+  it("routes AGY_FAST_SEARCH_ENGINE=auto|grepper|rg|node with grepper-first default and clean fallbacks", async () => {
     assert.equal(parseSearchEngineMode(undefined), "auto");
     assert.equal(parseSearchEngineMode(""), "auto");
     assert.equal(parseSearchEngineMode("  AUTO "), "auto");
+    assert.equal(parseSearchEngineMode("grepper"), "grepper");
+    assert.equal(parseSearchEngineMode(" GREPPER "), "grepper");
     assert.equal(parseSearchEngineMode("rg"), "rg");
     assert.equal(parseSearchEngineMode(" NODE "), "node");
     assert.equal(parseSearchEngineMode("unknown"), "auto");
@@ -3477,14 +3479,15 @@ describe("batch_search", () => {
     const prevEngine = process.env.AGY_FAST_SEARCH_ENGINE;
     const prevPath = process.env.PATH;
     const prevRgPath = process.env.AGY_FAST_RG_PATH;
+    const prevGrepperPath = process.env.AGY_FAST_GREPPER_PATH;
     try {
       await fs.writeFile(path.join(engDir, "single.ts"), 'export const val = "FOO_BAR";\n', "utf8");
       await fs.writeFile(path.join(engDir, "other.ts"), 'export const other = "foo_baz";\n', "utf8");
 
       const hasRg = await isRipgrepAvailable();
 
-      // 1. auto (default), rg, and unknown (fail-open to auto) keep ripgrep as default for single-file and multi-file searches
-      for (const mode of [undefined, "auto", "rg", "invalid-mode"] as const) {
+      // 1. auto (default), grepper, rg, and unknown (fail-open to auto) keep native engine as default
+      for (const mode of [undefined, "auto", "grepper", "rg", "invalid-mode"] as const) {
         if (mode === undefined) delete process.env.AGY_FAST_SEARCH_ENGINE;
         else process.env.AGY_FAST_SEARCH_ENGINE = mode;
 
@@ -3556,10 +3559,11 @@ describe("batch_search", () => {
       });
       assert.match(nodeBadRegex.text, /ERROR:/);
 
-      // 3. Missing rg executable falls back cleanly to Node.js in auto and rg modes
+      // 3. Missing native executable falls back cleanly to Node.js in auto, grepper, and rg modes
       process.env.PATH = "";
       delete process.env.AGY_FAST_RG_PATH;
-      for (const fallbackMode of ["auto", "rg"] as const) {
+      delete process.env.AGY_FAST_GREPPER_PATH;
+      for (const fallbackMode of ["auto", "grepper", "rg"] as const) {
         process.env.AGY_FAST_SEARCH_ENGINE = fallbackMode;
         const missingRg = await runBatchSearch({
           cwd: engDir,
@@ -3579,6 +3583,8 @@ describe("batch_search", () => {
       else process.env.PATH = prevPath;
       if (prevRgPath === undefined) delete process.env.AGY_FAST_RG_PATH;
       else process.env.AGY_FAST_RG_PATH = prevRgPath;
+      if (prevGrepperPath === undefined) delete process.env.AGY_FAST_GREPPER_PATH;
+      else process.env.AGY_FAST_GREPPER_PATH = prevGrepperPath;
       await fs.rm(engDir, { recursive: true, force: true });
     }
   });
@@ -3586,6 +3592,7 @@ describe("batch_search", () => {
   it("classifies ripgrep exit code 2 stderr across locales, OS codes, and fatal errors", () => {
     assert.deepEqual(classifyRgExit2Stderr(""), { kind: "empty" });
     assert.deepEqual(classifyRgExit2Stderr("  \n  "), { kind: "empty" });
+    assert.deepEqual(classifyRgExit2Stderr("grepper: unrecognized flag --nope"), { kind: "fatal" });
 
     // Broken symlinks / vanished files (ENOENT / os error 2)
     assert.deepEqual(

@@ -34,7 +34,9 @@ import {
   resetWindowsShellCache,
   resolveBundledRipgrepBinary,
   resolveExplicitWindowsPowerShellExecPath,
+  resolveGrepperBinary,
   resolveRipgrepBinary,
+  resolveSearchBinary,
   resolveWindowsCommandPathSync,
   resolveWindowsPowerShell,
   runPowerShellScript,
@@ -3812,6 +3814,39 @@ describe("run_checks", () => {
       assert.equal(
         resolveRipgrepBinary({ PATH: pathDir, AGY_FAST_RG_PATH: customRg, HOME: fakeHome, USERPROFILE: fakeHome }),
         path.resolve(customRg),
+      );
+
+      // 1a. resolveSearchBinary prefers grepper over rg in auto mode and honors AGY_FAST_GREPPER_PATH / explicit preference
+      const grepperBinName = process.platform === "win32" ? "grepper.exe" : "grepper";
+      const pathGrepper = path.join(pathDir, grepperBinName);
+      if (process.platform === "win32") {
+        await fs.copyFile(process.execPath, pathGrepper);
+      } else {
+        await fs.writeFile(pathGrepper, "#!/bin/sh\necho 'grepper 0.0.1'\n", { mode: 0o755 });
+      }
+      assert.equal(
+        resolveGrepperBinary({ PATH: pathDir, HOME: fakeHome, USERPROFILE: fakeHome }),
+        pathGrepper,
+      );
+      assert.deepEqual(
+        resolveSearchBinary({ PATH: pathDir, HOME: fakeHome, USERPROFILE: fakeHome }, process.platform, "auto"),
+        { engine: "grepper", bin: pathGrepper },
+      );
+      assert.deepEqual(
+        resolveSearchBinary({ PATH: pathDir, HOME: fakeHome, USERPROFILE: fakeHome }, process.platform, "rg"),
+        { engine: "rg", bin: pathRg },
+      );
+      assert.deepEqual(
+        resolveSearchBinary(
+          { PATH: pathDir, AGY_FAST_GREPPER_PATH: customRg, HOME: fakeHome, USERPROFILE: fakeHome },
+          process.platform,
+          "auto",
+        ),
+        { engine: "grepper", bin: path.resolve(customRg) },
+      );
+      assert.equal(
+        resolveGrepperBinary({ PATH: "", HOME: fakeHome, USERPROFILE: fakeHome }),
+        null,
       );
 
       // 1b. Quoted PATH entries (common on Windows, e.g. `"C:\Program Files\rg"`) are stripped before lookup

@@ -48,6 +48,7 @@ const TOOL_ALIASES: Record<string, CliCanonicalTool> = {
 
 const UNKNOWN_COMMAND_HINTS: Record<string, string> = {
   grep: "Use 'search' instead (e.g. --cli search --regex \"<pattern>\" --path <dir>).",
+  grepper: "Use 'search' instead (e.g. --cli search --regex \"<pattern>\" --path <dir>).",
   rg: "Use 'search' instead (e.g. --cli search --regex \"<pattern>\" --path <dir>).",
   ripgrep: "Use 'search' instead (e.g. --cli search --regex \"<pattern>\" --path <dir>).",
   find: "Use 'search' instead (e.g. --cli search --glob \"*.ts\" --path <dir>).",
@@ -415,6 +416,7 @@ const MISUSED_FLAG_HINTS: Partial<Record<CliCanonicalTool, Record<string, string
   batch_search: {
     "--queries":
       "Pass queries via --text/--regex/--glob/--fuzzy/--git flags (or --symbol/--related) or UTF-8 JSON (--from-file / --json / --stdin).",
+    "--grepper": "Use --regex <pattern> (or -r) for regex search, or --text <pattern> for literal search.",
     "--rg": "Use --regex <pattern> (or -r) for regex search, or --text <pattern> for literal search.",
     "-e": "Use --regex <pattern> (or -r) instead.",
     "--regexp": "Use --regex <pattern> (or -r) instead.",

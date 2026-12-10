@@ -186,6 +186,7 @@ const PLAN_MODE_TOOLS = new Set(["enter_plan_mode", "exit_plan_mode"]);
 const PLAN_MODE_NOTICE_RE = /\[plan review(?: due)?\]|Plan mode is (?:on|off):/i;
 
 const READONLY_SIMPLE_CMDS = new Set([
+  "grepper",
   "rg",
   "grep",
   "egrep",
