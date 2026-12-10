@@ -4,10 +4,10 @@
   "description": "Policy-compliant latency and tool-call accelerator plugin for Google Antigravity",
   "type": "module",
   "author": "inkwhite <714395048@qq.com>",
-  "homepage": "https://github.com/INK-Q/agy-fast#readme",
+  "homepage": "https://github.com/5hif7y/agy-fast#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/INK-Q/agy-fast.git"
+    "url": "git@github.com:5hif7y/agy-fast.git"
   },
   "license": "MIT",
   "engines": {

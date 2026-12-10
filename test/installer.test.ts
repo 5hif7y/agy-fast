@@ -1799,7 +1799,7 @@ describe("installer", () => {
         );
         const cleared = JSON.parse(clearedOut);
         assert.equal(cleared.saved.repoUrl, undefined, `repoUrl should be removed for --repo=${resetTok}`);
-        assert.equal(cleared.effective.repoUrl, "https://github.com/INK-Q/agy-fast.git");
+        assert.equal(cleared.effective.repoUrl, "git@github.com:5hif7y/agy-fast.git");
         const diskCfg = JSON.parse(await fs.readFile(cfgPath, "utf8"));
         assert.equal("repoUrl" in diskCfg, false);
       }
@@ -1827,7 +1827,7 @@ describe("installer", () => {
         autoUpdate: "notify",
         checkIntervalHours: 4,
         channel: "release",
-        repoUrl: "https://github.com/INK-Q/agy-fast.git",
+        repoUrl: "git@github.com:5hif7y/agy-fast.git",
         editsFormat: "auto",
         toolLoading: "eager",
         toolProfile: "full",

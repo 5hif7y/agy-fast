@@ -8,10 +8,10 @@ set -eu
 #   ./install.sh doctor
 #   ./install.sh uninstall
 # Remote usage:
-#   curl -fsSL https://raw.githubusercontent.com/INK-Q/agy-fast/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/5hif7y/agy-fast/main/install.sh | sh
 
 PLUGIN_NAME="agy-fast"
-DEFAULT_REPO="https://github.com/INK-Q/agy-fast.git"
+DEFAULT_REPO="git@github.com:5hif7y/agy-fast.git"
 if [ -n "${HOME:-}" ]; then
   DEFAULT_TARGET="${HOME}/.gemini/config/plugins/${PLUGIN_NAME}"
 else
